@@ -18,6 +18,7 @@ const brokerDirectory = 'bridges/sol/broker/windows';
 const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs',
   'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs'];
 const maxRequestsPerHour = 1000;
+const maxBrokerBundleBytes = 320000;
 export const NEW_INSTALL_REQUESTS_PER_HOUR = 100;
 export const LEGACY_REQUESTS_PER_HOUR = 24;
 
@@ -44,8 +45,10 @@ function parseRequestsPerHour(value) {
 }
 
 export function brokerBundle(sources) {
-  return Buffer.from(JSON.stringify(Object.fromEntries(brokerFiles.map(name => [name,
+  const bundle = Buffer.from(JSON.stringify(Object.fromEntries(brokerFiles.map(name => [name,
     sources.get(`${brokerDirectory}/${name}`).toString('base64')]))));
+  if (bundle.length > maxBrokerBundleBytes) throw Error('The reviewed broker source bundle exceeds its transport limit.');
+  return bundle;
 }
 
 function printableJson(value, indent) {

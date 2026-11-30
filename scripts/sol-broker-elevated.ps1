@@ -80,7 +80,7 @@ function Read-VerifiedBrokerBundle {
     if ($bundleItem.PSIsContainer) { throw 'The broker source bundle must be a regular file.' }
     $stream = [IO.File]::Open($bundleItem.FullName, 'Open', 'Read', 'Read')
     try {
-        if ($stream.Length -lt 1 -or $stream.Length -gt 200000) { throw 'The broker source bundle has an invalid size.' }
+        if ($stream.Length -lt 1 -or $stream.Length -gt 320000) { throw 'The broker source bundle has an invalid size.' }
         $reader = [IO.BinaryReader]::new($stream)
         $bytes = $reader.ReadBytes([int]$stream.Length)
     }
