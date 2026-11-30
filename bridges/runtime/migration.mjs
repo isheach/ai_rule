@@ -243,6 +243,9 @@ export function retireLegacyMcp({ configFile, names, defaultRepo }) {
     if (!names.includes(name)) return true;
     const instance = instanceFromServerName(name);
     if (!instance) throw Error('Only existing ai_rule standalone DSH registrations can be retired by this command.');
+    if (section.split(/\r?\n/).slice(1).some(line => line.trim() && !/^(?:command|args|cwd|startup_timeout_sec|tool_timeout_sec|enabled|env_vars)\s*=/.test(line))) {
+      throw Error('This section contains settings outside the recognized ai_rule registration.');
+    }
     let args;
     try { args = JSON.parse(section.match(/^args\s*=\s*(\[[^\r\n]*\])\s*$/m)?.[1]); } catch { throw Error('The legacy registration arguments could not be verified.'); }
     const entry = path.join(defaultRepo, 'bridges', 'dsh', 'server.mjs');

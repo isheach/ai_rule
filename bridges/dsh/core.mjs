@@ -71,7 +71,7 @@ export function redact(value) {
   for (const [key, val] of Object.entries(process.env)) {
     if (/(?:TOKEN|SECRET|PASSWORD|API_KEY)/i.test(key) && val && val.length >= 8) text = text.split(val).join('[REDACTED]');
   }
-  return text.replace(/\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+  return text.replace(/\b(?:sk-|oc_sk_|ghp_|github_pat_)[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
     .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
     .replace(/([?&](?:token|api_key|key)=)[^&\s"']+/gi, '$1[REDACTED]');
 }

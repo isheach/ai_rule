@@ -83,7 +83,7 @@ const tools = [
   },
   {
     name: 'set_pool_schedule',
-    description: 'Set the schedule mode for this verified root, including its running DSH workers.',
+    description: 'Set the schedule mode for this verified root. Managed runtime tasks retain the schedule fixed when they were admitted.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['context'],
       oneOf: [{ required: ['enabled'] }, { required: ['scheduleMode'] }],
@@ -129,7 +129,7 @@ const tools = [
   },
   {
     name: 'cancel_pool_task',
-    description: 'Cancel only a backend child owned by this stdio server and only for this context root. Non-owner requests are read-only snapshots; no kill, finish or lease mutation.',
+    description: 'Cancel existing work under its original owner. Managed tasks require the current controller epoch.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['context'], properties: locatorProperties },
     annotations: { readOnlyHint: false, destructiveHint: true }
   },
@@ -214,6 +214,7 @@ export async function startPoolServer({
     }
     if (name === 'get_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).get(args.idempotencyKey);
     if (name === 'claim_workbuddy_dsf_dispatch') {
+      if (runtime) throw Error('The managed runtime accepts new WorkBuddy tasks directly. Finish the original legacy handoff before cutover.');
       return service.workBuddyFor(rootId).claim(args, () => service.scheduleStatus(rootId));
     }
     if (name === 'finish_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).finish(args);
@@ -227,6 +228,7 @@ export async function startPoolServer({
     delete task.purpose;
     delete task.backend;
     if (name === 'start_pool_task' || name === 'run_pool_task') {
+      if (!runtime && loadPoolConfig(configPath).runtime_config) throw Error('This pool has cut over to the managed runtime. Reconnect the MCP client before submitting another task.');
       const plan = resolveDispatch({
         source: 'subscription',
         ...(purpose === undefined ? {} : { purpose }),

@@ -41,7 +41,7 @@ const TOOLS = [
   }, [], true),
   tool('transfer_sol_dsf_controller', 'Transfer a managed API Sol DSF to another verified Sol session.', { dsfId: text, controllerEpoch: { type: 'integer' }, targetContext: text, targetSource: source, commandId: text }, ['dsfId', 'controllerEpoch', 'targetContext', 'targetSource', 'commandId']),
   tool('get_sol_schedule', 'Read the DSH root pool schedule and current phase.', {}, [], true),
-  tool('set_sol_schedule', 'Apply an explicitly requested root-pool schedule mode, including to active DSH workers in this root.', { scheduleMode: scheduleModeProperty }, ['scheduleMode']),
+  tool('set_sol_schedule', 'Set the requested root-pool mode. Managed runtime tasks retain the day and route policy fixed at admission.', { scheduleMode: scheduleModeProperty }, ['scheduleMode']),
   tool('start_sol_coordination', `Start API Sol coordination for an early task ID or later intervention. Keep the returned task ID and the original idempotency key. ${DSH_SCOPE_DESCRIPTION}`, handoff, requireHandoff),
   tool('run_sol_coordination', `Start and wait for one API Sol coordination. ${preferRun('start_sol_coordination', 'wait_sol_coordination')} Recover an interrupted call with the original idempotency key. ${DSH_SCOPE_DESCRIPTION}`, handoff, requireHandoff),
   tool('get_sol_coordination', 'Read the original API coordination receipt by its root-scoped idempotency key.', task, ['idempotencyKey'], true),

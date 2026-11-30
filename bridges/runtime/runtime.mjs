@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import fs from 'node:fs';
 import { AdmissionCode, PreAdmissionRejection } from '../dsh/routing.mjs';
 import { redact } from '../dsh/core.mjs';
 import { schedulePolicySnapshot } from '../dsh/schedule.mjs';
@@ -17,7 +18,6 @@ export const PENDING = new Set(['queued', 'wait_quota']);
 export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const POOL = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
-const idSafe = /^[A-Za-z0-9_.:-]{1,100}$/;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const dates = value => new Date(value).toISOString();
 const own = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
@@ -66,7 +66,7 @@ export class DshRuntime extends EventEmitter {
     this.store = store;
     this.broker = broker;
     this.worker = worker;
-    this.workspaceRoot = workspaceRoot;
+    this.workspaceRoot = fs.realpathSync.native(workspaceRoot);
     this.allowWrite = allowWrite;
     this.calendar = calendar;
     this.clock = clock;
@@ -204,6 +204,9 @@ export class DshRuntime extends EventEmitter {
     const id = dsfId ?? sessionId;
     const prepared = preparePoolTask({ workspaceRoot: this.workspaceRoot,
       allowWrite: this.allowWrite && rawIdentity.allow_write !== false }, input, identity.scope);
+    if (redact(prepared.task.prompt) !== prepared.task.prompt || redact(prepared.task.idempotencyKey) !== prepared.task.idempotencyKey) {
+      throw new RuntimeError('TASK_SECRET', 'Remove a probable credential from the task before submitting.');
+    }
     const prior = values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === prepared.key);
     const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash]);
     if (prior) {
@@ -548,7 +551,7 @@ export class DshRuntime extends EventEmitter {
     const old = account_id && own(this.state.accounts, account_id);
     if (account_id && !old) throw new RuntimeError('ACCOUNT_NOT_FOUND', 'The account is unavailable.', 404);
     if (!old?.credential_version && apiKey === undefined) throw new RuntimeError('KEY_REQUIRED', 'A key is needed to add or import this account.');
-    if (apiKey !== undefined && (typeof apiKey !== 'string' || !/^[\x21-\x7e]{12,512}$/.test(apiKey)
+    if (apiKey !== undefined && (typeof apiKey !== 'string' || !/^(?:oc_sk_|sk-)[A-Za-z0-9_-]{8,506}$/.test(apiKey)
       || extra_usage_disabled !== true || apiKey === name || apiKey === pool_id)) {
       throw new RuntimeError('CREDENTIAL_INVALID', 'Provide a valid key and confirm OpenCode Extra Usage is disabled.');
     }
@@ -564,7 +567,7 @@ export class DshRuntime extends EventEmitter {
       throw conflict('ACCOUNT_UPDATE_PENDING', 'Another credential operation for this account is still pending.');
     }
     const account = { id: accountId, name: safeName(name ?? old?.name), provider: PROVIDER, pool_id: pool, max_parallel: parallel,
-      credential_ref: old?.credential_ref ?? `ocg_${accountId.replaceAll('-', '')}`,
+      credential_ref: old?.credential_ref ?? existing?.pending?.credential_ref ?? `ocg_${randomUUID().replaceAll('-', '')}`,
       credential_version: (old?.credential_version ?? 0) + (apiKey === undefined ? 0 : 1),
       extra_usage_disabled: apiKey === undefined ? old.extra_usage_disabled : true };
     if (apiKey !== undefined) {

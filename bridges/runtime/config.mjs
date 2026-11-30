@@ -42,6 +42,10 @@ export function loadRuntimeConfig(filename) {
   const port = config.port ?? 47831;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('port must be a nonprivileged local port.');
   const sol = config.sol_config ? loadSolConfig(absolute(config.sol_config, 'sol_config')) : null;
+  if (sol && (real(sol.pool.workspace_root) !== workspaceRoot || physicalPath(sol.pool.pool_root) !== physicalPath(pool.pool_root)
+    || sol.pool.allow_write !== pool.allow_write || real(sol.pool.schedule_config) !== real(pool.schedule_config))) {
+    throw Error('The Sol and DSH runtime configurations must share one approved workspace, permission mode, pool and calendar.');
+  }
   const workbuddyProbeCwd = config.workbuddy_probe_cwd ? real(absolute(config.workbuddy_probe_cwd, 'workbuddy_probe_cwd')) : workspaceRoot;
   if (!contains(workspaceRoot, workbuddyProbeCwd) || !fs.statSync(workbuddyProbeCwd).isDirectory()) throw Error('WorkBuddy readiness must use an approved workspace directory.');
   return { file, stateDir, poolFile, pool, workspaceRoot, port, sol, workbuddyProbeCwd, calendar: loadSchedule(pool.schedule_config) };

@@ -39,6 +39,7 @@ function reply(res, status, value, type = 'application/json; charset=utf-8', hea
 export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
   const host = `127.0.0.1:${port}`;
   const origin = `http://${host}`;
+  const cookieName = `dsh_console_${port}=`;
   const tickets = new Map(), sessions = new Map(), proxies = new Map(), streams = new Set();
   let runtime;
   let sol;
@@ -62,8 +63,8 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     return id;
   }
   function browserSession(req) {
-    const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('dsh_console='));
-    const session = cookie && sessions.get(cookie.slice('dsh_console='.length));
+    const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(cookieName));
+    const session = cookie && sessions.get(cookie.slice(cookieName.length));
     if (!session || session.expire <= clock()) throw browserError('LOGIN_REQUIRED', 'Open the local console from its launcher.', 401);
     return session;
   }
@@ -98,7 +99,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body) || body.model !== 'deepseek-v4.1-flash' || !Array.isArray(body.messages)
       || 'previous_response_id' in body || 'api_key' in body || 'base_url' in body) throw browserError('MODEL_DENIED', 'The worker requested an unsupported model or protocol.', 400);
     if (body.stream === true) body.stream_options = { ...body.stream_options, include_usage: true };
-    const work = runtime.infer(entry.control, body, 'openai-chat-completions', AbortSignal.timeout(145000));
+    const work = runtime.infer(entry.control, body, 'openai-chat-completions', AbortSignal.timeout(195000));
     entry.pending.add(work);
     try {
       const result = await work;
@@ -158,7 +159,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     if (route === '/api/session' && req.method === 'POST') {
       verifyOrigin(req, true);
       const body = await readJson(req, 2048);
-      return reply(res, 200, { ready: true }, undefined, { 'set-cookie': `dsh_console=${exchange(body?.ticket)}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=43200` });
+      return reply(res, 200, { ready: true }, undefined, { 'set-cookie': `${cookieName}${exchange(body?.ticket)}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=43200` });
     }
     if (route === '/api/snapshot' && req.method === 'GET') {
       verifyOrigin(req);
@@ -187,7 +188,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     }
     return reply(res, 404, { error: { code: 'NOT_FOUND', message: 'Local route not found.' } });
   }
-  const server = http.createServer({ requestTimeout: 160000, headersTimeout: 12000, maxHeaderSize: 12000 }, (req, res) => {
+  const server = http.createServer({ requestTimeout: 210000, headersTimeout: 12000, maxHeaderSize: 12000 }, (req, res) => {
     void serve(req, res).catch(error => {
       if (res.headersSent || res.destroyed) { if (!res.destroyed) res.end(); return; }
       const safe = error instanceof RuntimeError;

@@ -399,6 +399,7 @@ export class PoolService {
   }
 
   async submit(rootId, args) {
+    if (this.config.runtime_config) throw Error('Managed DSH tasks use the local runtime client.');
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
     const prepared = this._prepare(args, rootId);
     const mapKey = `${rootId}:${prepared.key}`;

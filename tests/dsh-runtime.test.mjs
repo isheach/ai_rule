@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DshRuntime } from '../bridges/runtime/runtime.mjs';
-import { attachLegacyImporter, scanLegacy } from '../bridges/runtime/migration.mjs';
+import { attachLegacyImporter, retireLegacyMcp, scanLegacy } from '../bridges/runtime/migration.mjs';
 import { RuntimeStore } from '../bridges/runtime/store.mjs';
 import { combineUsage, normalizeUsage, usageFromResponse } from '../bridges/runtime/usage.mjs';
 import { RuntimeClient } from '../bridges/runtime/client.mjs';
@@ -37,7 +37,7 @@ const eventually = async read => {
 };
 
 function fixture(t) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rule-runtime-test-')));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ai-rule-runtime-test-'));
   const workspace = path.join(root, 'project');
   const stateDir = path.join(root, 'state');
   fs.mkdirSync(workspace);
@@ -299,8 +299,8 @@ test('schedule mutations freeze admitted modes and migrations import safe histor
   fs.writeFileSync(path.join(f.poolRoot, 'bindings.json'), JSON.stringify({ schema: 3, roots: {}, schedule_choices: { [root]: 3 } }));
   fs.writeFileSync(path.join(receiptDir, 'RUN_RECEIPT.json'), JSON.stringify({ task_id: oldTask, status: 'completed', permission_mode: 'read-only',
     cwd: f.workspace, answer: 'retained checkpoint', session_id: randomUUID(), started_at: '2026-11-20T10:00:00Z', finished_at: '2026-11-20T10:01:00Z' }));
-  const runtime = new DshRuntime({ store: new RuntimeStore(f.stateDir), ...f, workspaceRoot: f.workspace, calendar: loadSchedule(calendarFile),
-    clock: () => Date.parse('2026-11-30T11:00:00Z') });
+  let now = Date.parse('2026-11-30T11:00:00Z');
+  const runtime = new DshRuntime({ store: new RuntimeStore(f.stateDir), ...f, workspaceRoot: f.workspace, calendar: loadSchedule(calendarFile), clock: () => now });
   t.after(() => runtime.close());
   attachLegacyImporter(runtime, f.config);
   const plan = scanLegacy(f.config);
@@ -319,6 +319,10 @@ test('schedule mutations freeze admitted modes and migrations import safe histor
   await command(runtime, 'set-schedule', { scope: 'runtime', mode: 2 });
   assert.equal(runtime.schedule().mode, 2);
   assert.equal(runtime.state.tasks[dispatch.task_id].schedule_mode, 1);
+  assert.equal(runtime.state.tasks[dispatch.task_id].backend, 'dsh');
+  now = Date.parse('2026-11-30T02:00:00Z');
+  const peak = runtime.submit(actor(), task(f.workspace, 'accepted-at-peak'));
+  assert.equal(peak.backend, 'workbuddy-dsf');
   assert.equal(runtime.state.tasks[dispatch.task_id].backend, 'dsh');
   assert.equal(f.calls.length, 0);
   fs.writeFileSync(path.join(legacy, 'dsh', 'active.lock'), '{}');
@@ -429,4 +433,27 @@ console.log(JSON.stringify({type:'final', reason:{kind:'completed'},text:'proof 
   assert.equal(f.calls[0].session_id, start.dsf_id);
   assert.equal(f.calls[0].protocol, 'openai-chat-completions');
   assert.equal(fs.readFileSync(path.join(f.stateDir, 'state.json'), 'utf8').includes(fakeSecret), false);
+});
+
+
+test('retirement removes only a recognized redundant registration and keeps its backup', t => {
+  const f = fixture(t);
+  const configFile = path.join(f.root, 'codex.toml');
+  const repo = file('..');
+  const standalone = path.join(repo, 'bridges', 'dsh', 'server.mjs');
+  const start = '# BEGIN isheach/ai_rule managed';
+  const end = '# END isheach/ai_rule managed';
+  const fileBefore = [
+    '[mcp_servers.external]', 'command = "elsewhere"', '', start,
+    '[mcp_servers.dsh-opencode-go]', `args = ${JSON.stringify([standalone])}`, 'enabled = true', '',
+    '[mcp_servers.sol-coordinator]', 'command = "node"', '', end, ''
+  ].join('\n');
+  fs.writeFileSync(configFile, fileBefore);
+  assert.deepEqual(retireLegacyMcp({ configFile, names: ['dsh-opencode-go'], defaultRepo: repo }), { removed: ['dsh-opencode-go'], changed: true });
+  const fileAfter = fs.readFileSync(configFile, 'utf8');
+  assert.ok(fileAfter.includes('[mcp_servers.external]'));
+  assert.ok(fileAfter.includes('[mcp_servers.sol-coordinator]'));
+  assert.equal(fileAfter.includes('[mcp_servers.dsh-opencode-go]'), false);
+  assert.equal(fs.readFileSync(`${configFile}.pre-dsh-runtime.bak`, 'utf8'), fileBefore);
+  assert.deepEqual(retireLegacyMcp({ configFile, names: ['dsh-opencode-go'], defaultRepo: repo }), { removed: [], changed: false });
 });
