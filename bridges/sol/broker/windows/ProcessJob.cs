@@ -171,7 +171,7 @@ namespace AiRule.Sol.Windows
             {
                 if (!Program.IsInstalledExe()) return false;
                 using (var current = WindowsIdentity.GetCurrent())
-                    if (current.User == null || current.IsSystem || current.User.Equals(WindowsPipe.ServiceSid) || HasAdmin(current)) return false;
+                    if (current.User == null || current.IsSystem || current.User.Equals(WindowsPipe.ServiceSid) || WindowsPipe.HasAdmin(current)) return false;
                 using (var pipe = WindowsPipe.ConnectAuthenticated(false, true).GetAwaiter().GetResult())
                 using (var timeout = new System.Threading.CancellationTokenSource(Protocol.IoTimeoutMs))
                 {

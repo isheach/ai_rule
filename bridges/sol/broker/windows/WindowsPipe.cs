@@ -112,7 +112,7 @@ namespace AiRule.Sol.Windows
             catch { pipe.Dispose(); throw; }
         }
 
-        private static bool HasAdmin(WindowsIdentity identity)
+        internal static bool HasAdmin(WindowsIdentity identity)
         {
             return identity.Groups != null && identity.Groups.Any(group => group.Equals(Administrators));
         }
