@@ -13,6 +13,10 @@
 
 Terra 专家任务使用与 Sol 相同的已选中间来源。纯写作可直接返回文本；主机操作/验收、绘图或图像生成与识别只通过实际提供的 CUA/图像工具或项目预注册动作，限定范围的 CUA 完成后关闭，不虚构工具动作。API 仅在用户明确选择后使用，付费调用只在授权后执行。
 
+## 常驻运行时和控制台
+
+[DSH 运行时安装与迁移](docs/dsh-runtime.md) 将现有根池与 API Sol 接入同一六槽调度域。控制台可查看活动与闲置 DSF、重命名、管理 OpenCode Go 账号、核对用量与缓存、切换峰谷。首次使用按需启动，聊天和面板可独立关闭。
+
 ## Windows 安装
 
 在运行 Codex 和 DSH 的普通 Windows 账户中操作，准备 Git、Node 22 或更新版本及能正常运行的 DSH headless 配置。DSH 所用路由为 `opencode-go / deepseek-v4.1-flash / max`。将示例的 `$sourceRoot` 设为要安装的本机源码副本的绝对路径。按未合并的 PR 或指定提交安装时，先获取并核对该提交。 [固定源码修订](docs/sol-coordinator.md#固定源码修订)

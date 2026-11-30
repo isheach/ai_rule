@@ -8,7 +8,8 @@ import { prepareElevation } from '../scripts/sol-setup.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const brokerDirectory = 'bridges/sol/broker/windows';
-const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'Program.cs'];
+const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs',
+  'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs'];
 const bootstrapPath = 'scripts/sol-broker-elevated.ps1';
 const read = relative => fs.readFileSync(path.join(repo, relative), 'utf8');
 const install = read(`${brokerDirectory}/install.ps1`);

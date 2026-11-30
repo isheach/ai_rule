@@ -11,6 +11,7 @@ auth.json
 *.log
 *.jsonl
 runtime/
+!/bridges/runtime/
 logs/
 backups/
 ai-rule-backups/

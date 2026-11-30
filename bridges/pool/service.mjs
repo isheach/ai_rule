@@ -16,7 +16,7 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'sche
 const FAILURE = new Set(['failed', 'timed_out', 'cancelled', 'schedule_stopped', 'refused', 'unknown', 'unknown_after_disconnect', 'not_accepted']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-const CONFIG_KEYS = new Set(['pool_root', 'dsh_entry', 'schedule_config', 'workspace_root', 'allow_write', 'binding_cap', 'running_cap', 'ttl_hours', 'hy4_manifest', 'fallback_authorization_ref', 'context_dir']);
+const CONFIG_KEYS = new Set(['pool_root', 'dsh_entry', 'schedule_config', 'workspace_root', 'allow_write', 'binding_cap', 'running_cap', 'ttl_hours', 'hy4_manifest', 'fallback_authorization_ref', 'context_dir', 'runtime_config']);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const real = value => (fs.realpathSync.native || fs.realpathSync)(value);
 const isInside = (base, value) => {
@@ -49,6 +49,9 @@ export function validatePoolConfig(value) {
   }
   if (value.ttl_hours !== undefined && (typeof value.ttl_hours !== 'number' || !Number.isFinite(value.ttl_hours) || value.ttl_hours <= 0)) {
     throw Error('config ttl_hours must be positive');
+  }
+  if (value.runtime_config !== undefined && (typeof value.runtime_config !== 'string' || !path.isAbsolute(value.runtime_config) || !fs.existsSync(value.runtime_config))) {
+    throw Error('config runtime_config must be an existing absolute file');
   }
   if (value.context_dir !== undefined && (typeof value.context_dir !== 'string' || !path.isAbsolute(value.context_dir))) throw Error('config context_dir must be an absolute path');
   if (value.hy4_manifest !== undefined) {
@@ -84,6 +87,92 @@ function routingView(decision) {
     command_count: decision.command_count ?? 0,
     fallback: decision.fallback
   };
+}
+
+export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Task arguments must be an object.');
+  const allowed = new Set(['prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability', 'authorizationNote', 'sessionId', 'workBuddyContinuationKey', 'writes', 'writeScopes', 'commands']);
+  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, `Unknown task field: ${key}`);
+  if (typeof args.prompt !== 'string' || !args.prompt.trim() || Buffer.byteLength(args.prompt) > 60000) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'prompt must contain 1..60000 UTF-8 bytes.');
+  }
+  if (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd must be an absolute path.');
+  if (typeof args.idempotencyKey !== 'string' || !/^[A-Za-z0-9_.:-]{1,100}$/.test(args.idempotencyKey)) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'idempotencyKey must contain 1..100 safe ASCII characters.');
+  }
+  let cwd;
+  try { cwd = real(args.cwd); } catch { throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd must be an existing directory.'); }
+  if (!fs.statSync(cwd).isDirectory() || !isInside(workspaceRoot, cwd)) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd is outside the approved workspace root.');
+  }
+  const capability = args.capability ?? 'default';
+  const permissionMode = args.permissionMode ?? (capability === 'default' && allowWrite ? 'workspace-write' : 'read-only');
+  if (!['read-only', 'workspace-write'].includes(permissionMode)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'permissionMode must be read-only or workspace-write.');
+  if (!['default', 'text-only', 'workspace-read', 'workspace-write'].includes(capability)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Invalid capability.');
+  const wantsWrite = permissionMode === 'workspace-write' || capability === 'workspace-write';
+  if (wantsWrite && !allowWrite) {
+    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'This DSH pool is configured read-only.');
+  }
+  if (args.authorizationNote !== undefined && (typeof args.authorizationNote !== 'string' || args.authorizationNote.length > 2000)) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'authorizationNote must be a string of at most 2000 characters.');
+  }
+  if (capability === 'workspace-write' && permissionMode !== 'workspace-write') {
+    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'workspace-write capability requires permissionMode workspace-write.');
+  }
+  if (permissionMode === 'workspace-write' && !['default', 'workspace-write'].includes(capability)) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'This capability requires read-only permission.');
+  }
+  if (capability === 'workspace-write' && !args.authorizationNote?.trim()) {
+    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Explicit workspace-write capability requires a per-task authorizationNote.');
+  }
+  let authorization;
+  try {
+    authorization = normalizeTaskAuthorization({
+      cwd, permissionMode, capability,
+      writes: args.writes, writeScopes: args.writeScopes, commands: args.commands
+    });
+  } catch (error) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, error.message);
+  }
+  const timeoutMs = args.timeoutMs ?? DSH_TIMEOUT_MS.default;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < DSH_TIMEOUT_MS.minimum || timeoutMs > DSH_TIMEOUT_MS.maximum) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS,
+      `timeoutMs must be an integer ${DSH_TIMEOUT_MS.minimum}..${DSH_TIMEOUT_MS.maximum}.`);
+  }
+  if (args.sessionId !== undefined && (typeof args.sessionId !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(args.sessionId))) {
+    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Invalid sessionId.');
+  }
+  validateWorkBuddyContinuation(args);
+  const task = {
+    prompt: args.prompt, cwd, idempotencyKey: args.idempotencyKey,
+    timeoutMs, permissionMode,
+    writes: authorization.writes,
+    writeScopes: authorization.writeScopes,
+    commands: authorization.commands
+  };
+  if (args.authorizationNote !== undefined) task.authorizationNote = args.authorizationNote;
+  if (args.sessionId !== undefined) task.sessionId = args.sessionId;
+  if (args.workBuddyContinuationKey !== undefined) task.workBuddyContinuationKey = args.workBuddyContinuationKey;
+  if (capability !== 'default') task.capability = capability;
+  const options = {
+    sessionMode: 'DSH', taskCapability: capability,
+    allowWorkspaceWrite: allowWrite && wantsWrite
+  };
+  const metadata = safeWriteMetadata(task);
+  const requestIdentity = {
+    schema: 2,
+    prompt_sha256: sha256(String(task.prompt ?? '')), cwd, idempotencyKey: task.idempotencyKey,
+    timeoutMs: task.timeoutMs, permissionMode, sessionId: task.sessionId ?? null,
+    capability, task_capability: capability, authorization_note: task.authorizationNote ?? null,
+    write_scopes: task.writeScopes, writes: task.writes, commands: task.commands,
+    metadata, root: rootId, session_mode: 'DSH', requested_backend: 'dsh',
+    ...(task.workBuddyContinuationKey === undefined ? {} : { workbuddy_continuation_key: task.workBuddyContinuationKey })
+  };
+  const requestHash = sha256(JSON.stringify(requestIdentity));
+  const legacyHash = args.permissionMode === undefined && permissionMode === 'workspace-write'
+    ? sha256(JSON.stringify({ ...requestIdentity, permissionMode: 'read-only' }))
+    : null;
+  return { task, options, requestHash, legacyHash, key: task.idempotencyKey };
 }
 
 export class PoolService {
@@ -198,89 +287,7 @@ export class PoolService {
   }
 
   _prepare(args, rootId) {
-    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Task arguments must be an object.');
-    const allowed = new Set(['prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability', 'authorizationNote', 'sessionId', 'workBuddyContinuationKey', 'writes', 'writeScopes', 'commands']);
-    for (const key of Object.keys(args)) if (!allowed.has(key)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, `Unknown task field: ${key}`);
-    if (typeof args.prompt !== 'string' || !args.prompt.trim() || Buffer.byteLength(args.prompt) > 60000) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'prompt must contain 1..60000 UTF-8 bytes.');
-    }
-    if (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd must be an absolute path.');
-    if (typeof args.idempotencyKey !== 'string' || !/^[A-Za-z0-9_.:-]{1,100}$/.test(args.idempotencyKey)) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'idempotencyKey must contain 1..100 safe ASCII characters.');
-    }
-    let cwd;
-    try { cwd = real(args.cwd); } catch { throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd must be an existing directory.'); }
-    if (!fs.statSync(cwd).isDirectory() || !isInside(this.workspaceRoot, cwd)) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd is outside the approved workspace root.');
-    }
-    const capability = args.capability ?? 'default';
-    const permissionMode = args.permissionMode ?? (capability === 'default' && this.allowWrite ? 'workspace-write' : 'read-only');
-    if (!['read-only', 'workspace-write'].includes(permissionMode)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'permissionMode must be read-only or workspace-write.');
-    if (!['default', 'text-only', 'workspace-read', 'workspace-write'].includes(capability)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Invalid capability.');
-    const wantsWrite = permissionMode === 'workspace-write' || capability === 'workspace-write';
-    if (wantsWrite && !this.allowWrite) {
-      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'This DSH pool is configured read-only.');
-    }
-    if (args.authorizationNote !== undefined && (typeof args.authorizationNote !== 'string' || args.authorizationNote.length > 2000)) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'authorizationNote must be a string of at most 2000 characters.');
-    }
-    if (capability === 'workspace-write' && permissionMode !== 'workspace-write') {
-      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'workspace-write capability requires permissionMode workspace-write.');
-    }
-    if (permissionMode === 'workspace-write' && !['default', 'workspace-write'].includes(capability)) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'This capability requires read-only permission.');
-    }
-    if (capability === 'workspace-write' && !args.authorizationNote?.trim()) {
-      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Explicit workspace-write capability requires a per-task authorizationNote.');
-    }
-    let authorization;
-    try {
-      authorization = normalizeTaskAuthorization({
-        cwd, permissionMode, capability,
-        writes: args.writes, writeScopes: args.writeScopes, commands: args.commands
-      });
-    } catch (error) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, error.message);
-    }
-    const timeoutMs = args.timeoutMs ?? DSH_TIMEOUT_MS.default;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < DSH_TIMEOUT_MS.minimum || timeoutMs > DSH_TIMEOUT_MS.maximum) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS,
-        `timeoutMs must be an integer ${DSH_TIMEOUT_MS.minimum}..${DSH_TIMEOUT_MS.maximum}.`);
-    }
-    if (args.sessionId !== undefined && (typeof args.sessionId !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(args.sessionId))) {
-      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Invalid sessionId.');
-    }
-    validateWorkBuddyContinuation(args);
-    const task = {
-      prompt: args.prompt, cwd, idempotencyKey: args.idempotencyKey,
-      timeoutMs, permissionMode,
-      writes: authorization.writes,
-      writeScopes: authorization.writeScopes,
-      commands: authorization.commands
-    };
-    if (args.authorizationNote !== undefined) task.authorizationNote = args.authorizationNote;
-    if (args.sessionId !== undefined) task.sessionId = args.sessionId;
-    if (args.workBuddyContinuationKey !== undefined) task.workBuddyContinuationKey = args.workBuddyContinuationKey;
-    if (capability !== 'default') task.capability = capability;
-    const options = {
-      sessionMode: 'DSH', taskCapability: capability,
-      allowWorkspaceWrite: this.allowWrite && wantsWrite
-    };
-    const metadata = safeWriteMetadata(task);
-    const requestIdentity = {
-      schema: 2,
-      prompt_sha256: sha256(String(task.prompt ?? '')), cwd, idempotencyKey: task.idempotencyKey,
-      timeoutMs: task.timeoutMs, permissionMode, sessionId: task.sessionId ?? null,
-      capability, task_capability: capability, authorization_note: task.authorizationNote ?? null,
-      write_scopes: task.writeScopes, writes: task.writes, commands: task.commands,
-      metadata, root: rootId, session_mode: 'DSH', requested_backend: 'dsh',
-      ...(task.workBuddyContinuationKey === undefined ? {} : { workbuddy_continuation_key: task.workBuddyContinuationKey })
-    };
-    const requestHash = sha256(JSON.stringify(requestIdentity));
-    const legacyHash = args.permissionMode === undefined && permissionMode === 'workspace-write'
-      ? sha256(JSON.stringify({ ...requestIdentity, permissionMode: 'read-only' }))
-      : null;
-    return { task, options, requestHash, legacyHash, key: task.idempotencyKey };
+    return preparePoolTask(this, args, rootId);
   }
 
   _decisionPath(rootId, key) {
@@ -392,6 +399,7 @@ export class PoolService {
   }
 
   async submit(rootId, args) {
+    if (this.config.runtime_config) throw Error('Managed DSH tasks use the local runtime client.');
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
     const prepared = this._prepare(args, rootId);
     const mapKey = `${rootId}:${prepared.key}`;

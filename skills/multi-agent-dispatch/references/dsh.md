@@ -1,4 +1,4 @@
-<!-- ai-rule-managed: 2026-11-23.luna-peer-api-r1 -->
+<!-- ai-rule-managed: 2026-11-30.dsh-runtime-console-r1 -->
 # DSH 派发与日程
 
 DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF 执行。A 是原生 Sol 的显式模式；WorkBuddy DSF 是另一个显式底层，仅在用户选择或既有模式 2 峰时交接时使用，不是全新默认或自动回退。
@@ -15,6 +15,12 @@ DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF �
 | 已明确配置的独立 ACP 组合入口 | 订阅 Sol 使用该入口既有的显式日历及预准入策略 | `run/start_routed_task` 提交，`get_routed_decision` 读决定，`get/wait/cancel_routed_task` 用原键找回受理任务。 |
 
 同根可并发独立任务，每个任务使用自己的键。传统实例各自串行，宿主可区分的不同实例可以并行。宿主无法区分同名工具时，使用支持的服务器作用域、独立 profile 或报告限制。根池已启用但上下文无法核验时，报告具体阻塞。首次、入口变化或异常时查看本机状态，日常续等无需重复探测。
+
+## 常驻运行时
+
+启用 `runtime_config` 后，原两个 MCP 注册共用同一个按需启动的本机 runtime。保存 `dsf_id`、`task_id`、原键和 `controller_epoch`。继续或取消现有 DSF 时传当前 `controllerEpoch`，继续另用新任务键。根池可在已核验的 Codex 根直接为实际订阅 Sol 签发上下文。跨会话或来源交接使用 `transfer_pool_controller` 或 `transfer_sol_dsf_controller` 和目标的已验证上下文。原正在工作的任务继续执行，查已知 DSF ID 和原回执。详细安装、迁移与本机用户接管见 [常驻运行时](../../../docs/dsh-runtime.md)。
+
+控制台可保存名称、账号和未来任务的模式。日程更新作用于新的受理请求。等待额度的任务保留原账号。已受理任务若仍可能有旧 worker 活动，按原回执核实，随后才重启或改绑定。
 
 ## 任务参数和恢复
 
@@ -34,6 +40,6 @@ DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF �
 模式 2 和 3 使用注册或内置日历。内置峰时是工作日 UTC+8 09:00–12:00、14:00–18:00。DSH 谷时按任务预算加 60 秒检查。模式 2 的预算拒绝保持原状态，模式 3 按同一 HY4 规则判断是否有符合条件的预准入拒绝。在运行中遇峰时由 DSH 所有者应用硬停，`schedule_stopped` 是原任务终态。
 
 - “关闭峰谷”选择 1，“开启峰谷”或“按原峰谷”选择 3。旧布尔选项 `false` 和 `true` 对应 1 和 3。每次只传当前 schema 支持的一种参数。
-- 根池用 `set_pool_schedule` 持久化已验证根的 `scheduleMode`，用 `get_pool_status` 查有效状态。API 路径用 `set_sol_schedule` 与 `get_sol_schedule` 操作所配根池。更新应用于同根的运行中 DSH。
+- 根池用 `set_pool_schedule` 持久化已验证根的 `scheduleMode`，用 `get_pool_status` 查有效状态。API 路径用 `set_sol_schedule` 与 `get_sol_schedule` 操作所配根池。传统根池将更新应用于同根的运行中 DSH。常驻运行时按已受理时的日程完成原任务。
 - 传统入口把选择保存在会话，提交传 `scheduleMode`，用 `set_dsh_task_schedule` 和原 `taskId` 更新该会话仍在运行的任务。用 `get_dsh_schedule_status` 查看活动或预览指定模式。旧提交参数是 `scheduleEnabled`，更新参数是 `enabled`。
 - 独立 ACP 组合入口的 DSH 派发要求显式配置日历，使用原峰谷准入。独立传统 DSH 服务按已加载工具执行，其本身没有 HY4 适配器。

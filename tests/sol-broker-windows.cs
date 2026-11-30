@@ -53,9 +53,10 @@ namespace AiRule.Sol.Windows
                 TestLunaPolicy(args[1]);
                 TestQuota(args[1]);
                 TestUpstream().GetAwaiter().GetResult();
+                TestOpenCodeGo(args[1]).GetAwaiter().GetResult();
                 TestRate(args[1]);
                 TestPipes().GetAwaiter().GetResult();
-                Console.WriteLine("Windows broker offline policy, quota, transport, rate and native pipe tests passed.");
+                Console.WriteLine("Windows broker offline policy, quota, OpenCode Go, transport, rate and native pipe tests passed.");
                 return 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
@@ -401,6 +402,78 @@ namespace AiRule.Sol.Windows
                 Check(Protocol.Parse(await upstream.Request(policy, body, key, new CancellationToken(true)))["code"].Equals("UPSTREAM_UNSENT"), "A pre-send stop must have a distinct safe code.");
             }
             Check(handler.Calls == 5, "Every permitted request should send exactly one HTTP exchange in this test.");
+        }
+
+        private static async Task TestOpenCodeGo(string directory)
+        {
+            const string account = "ocg_offline-profile";
+            const string keyText = "oc_sk_offline-opencode-fixture";
+            const string otherKey = "oc_sk_offline-opencode-rotated";
+            const string session = "fdc1a45f-002a-4c39-a420-55102313ccac";
+            const string meter = "{\"status\":\"ok\",\"percent\":37,\"resetsAt\":\"2026-11-30T14:00:00Z\"}";
+            string usage = "{\"usage\":{\"rolling\":" + meter + ",\"weekly\":" + meter + ",\"monthly\":" + meter + "}}";
+            const string chat = "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"test phrase\"}]," +
+                "\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"max\",\"thinking\":{\"type\":\"enabled\"}}";
+            byte[] key = OpenCodeGo.CredentialBytes(keyText);
+            byte[] second = OpenCodeGo.CredentialBytes(otherKey);
+            byte[] payload = OpenCodeGo.ValidateChatRequest(Parse(chat), key, session);
+            Reject(() => OpenCodeGo.ValidateChatRequest(Parse(chat.Replace("deepseek-v4.1-flash", "another-model")), key, session), "Go must enforce its fixed model.");
+            Reject(() => OpenCodeGo.ValidateChatRequest(Parse(chat.Replace("test phrase", keyText)), key, session), "Go must reject its credential in a model prompt.");
+            string credentials = Path.Combine(directory, "opencode-go-test");
+            Directory.CreateDirectory(credentials);
+            try
+            {
+                var state = new BrokerState(credentials);
+                Check(state.ProvisionOpenCodeGoKey(account, 0, key) == 1, "An initial key must claim version one.");
+                Check(state.ProvisionOpenCodeGoKey(account, 0, key) == 1, "Repeated provisioning must keep the immutable version.");
+                Check(state.ProvisionOpenCodeGoKey(account, 1, second) == 2, "Rotation must create a new version.");
+                Check(new BrokerState(credentials).OpenCodeGoKey(account, 1).SequenceEqual(key), "An old binding must keep its original value.");
+                Check(new BrokerState(credentials).OpenCodeGoKey(account, 2).SequenceEqual(second), "A new binding must open its pinned version.");
+                var latin = System.Text.Encoding.GetEncoding(28591);
+                Check(Directory.GetFiles(credentials).Length == 2 && Directory.GetFiles(credentials).All(file =>
+                    !latin.GetString(File.ReadAllBytes(file)).Contains(keyText) && !latin.GetString(File.ReadAllBytes(file)).Contains(otherKey)),
+                    "Credential files must contain only encrypted bytes.");
+            }
+            finally { Directory.Delete(credentials, true); }
+
+            var handler = new GoTransport { Inspect = request =>
+            {
+                Check(request.Headers.Authorization.Parameter == keyText, "The upstream alone receives the bearer key.");
+                if (request.Method == HttpMethod.Get)
+                    Check(request.RequestUri.AbsoluteUri == "https://opencode.ai/inference/go/v1/usage", "Usage must target the fixed read-only path.");
+                else
+                    Check(request.RequestUri.AbsoluteUri == "https://opencode.ai/inference/go/openai/v1/chat/completions" &&
+                        request.Headers.GetValues("x-opencode-session").Single() == session, "Inference must keep the official path and stable session.");
+            } };
+            using (var transport = new OpenCodeGoUpstream(handler))
+            {
+                handler.Reply = () => Reply(HttpStatusCode.OK, usage, null);
+                var meters = Protocol.Parse(await transport.Usage(key, CancellationToken.None));
+                Check(meters["ok"].Equals(true) && Protocol.Object(Protocol.Object(meters["body"])["usage"]).Count == 3,
+                    "A verified usage check must expose the real windows only.");
+                handler.Reply = () => GoStream("data: {\"usage\":{\"prompt_tokens\":10}}\n\ndata: [DONE]\n\n");
+                var result = Protocol.Parse(await transport.Infer(payload, key, session, CancellationToken.None));
+                Check(result["ok"].Equals(true) && result["content_type"].Equals("text/event-stream"), "A terminal SSE envelope must reach the worker.");
+                handler.Reply = () => GoStream("data: {\"value\":\"" + keyText + "\"}\n\ndata: [DONE]\n\n");
+                var denied = await transport.Infer(payload, key, session, CancellationToken.None);
+                Check(Protocol.Parse(denied)["ok"].Equals(false) && !Protocol.Utf8.GetString(denied).Contains(keyText), "An echoed key must be withheld.");
+            }
+        }
+
+        private static HttpResponseMessage GoStream(string content)
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(content, Protocol.Utf8, "text/event-stream") };
+        }
+
+        private sealed class GoTransport : HttpMessageHandler
+        {
+            internal Action<HttpRequestMessage> Inspect;
+            internal Func<HttpResponseMessage> Reply;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
+            {
+                Inspect(request);
+                return Task.FromResult(Reply());
+            }
         }
 
         private static HttpResponseMessage Reply(HttpStatusCode status, string content, string requestId)

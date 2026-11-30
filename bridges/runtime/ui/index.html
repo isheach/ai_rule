@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>DSH 运行控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="stage">
+    <section class="console" id="console" aria-label="DSH 运行控制台">
+      <header class="titlebar" id="titlebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">D</span>
+          <div><h1>DSH 运行控制台</h1><p>本地会话与账号管理 <span class="drag-hint">· 拖动标题栏移动</span></p></div>
+        </div>
+        <div class="window-actions">
+          <button class="icon-button" id="popup" type="button" title="在独立窗口中打开" aria-label="在独立窗口中打开">↗</button>
+          <button class="icon-button" id="collapse" type="button" title="收起面板" aria-label="收起面板" aria-expanded="true" aria-controls="console-body">−</button>
+        </div>
+      </header>
+
+      <div id="console-body">
+        <div class="summary">
+          <div class="connection"><span class="status-dot" id="connection-dot"></span><div><span id="connection-label">正在连接本地服务</span><small id="connection-detail">等待状态快照</small></div></div>
+          <div class="summary-stats">
+            <div><span>活动槽位</span><strong id="active-count">—</strong></div>
+            <div><span>闲置会话</span><strong id="idle-count">—</strong></div>
+            <div><span>账号</span><strong id="account-count">—</strong></div>
+          </div>
+        </div>
+
+        <div class="dashboard">
+          <section class="sessions" aria-labelledby="sessions-heading">
+            <div class="section-head"><div><span class="eyebrow">SESSIONS</span><h2 id="sessions-heading">DSF 会话</h2><p>查看协调者、绑定及实际用量</p></div><span class="section-caption">实时状态</span></div>
+            <div class="list-heading"><h3>活动与待确认 <span id="active-list-count" class="count">—</span></h3><span>独立滚动</span></div>
+            <div id="active-list" class="session-list" role="region" aria-label="活动与待确认会话列表" tabindex="0"><p class="empty">正在读取会话…</p></div>
+            <div class="list-heading idle-heading"><h3>闲置 <span id="idle-list-count" class="count">—</span></h3><span>独立滚动</span></div>
+            <div id="idle-list" class="session-list idle-list" role="region" aria-label="闲置会话列表" tabindex="0"><p class="empty">正在读取会话…</p></div>
+          </section>
+
+          <aside class="sidebar">
+            <section class="side-section" aria-labelledby="accounts-heading">
+              <div class="section-head compact"><div><span class="eyebrow">ACCOUNTS</span><h2 id="accounts-heading">OpenCode Go 账号</h2><p>百分比为已用额度 · 由本地服务提供</p></div><button class="button small" id="add-account" type="button" disabled>＋ 添加</button></div>
+              <div id="account-list" class="account-list"><p class="empty">正在读取账号…</p></div>
+              <p class="footnote" id="account-footnote">密钥仅在提交时发送，不会在面板中回显。</p>
+            </section>
+            <section class="side-section schedule-section" aria-labelledby="schedule-heading">
+              <div class="section-head compact"><div><span class="eyebrow">SCHEDULE</span><h2 id="schedule-heading">峰谷模式</h2><p>按作用范围查看与设置</p></div></div>
+              <div id="schedule-list"><p class="empty">正在读取模式…</p></div>
+            </section>
+          </aside>
+        </div>
+        <footer><span><span class="footer-dot"></span>本地控制台</span><span id="revision">等待快照</span></footer>
+      </div>
+      <div id="message" class="message" role="status" aria-live="polite" hidden></div>
+    </section>
+  </main>
+
+  <dialog id="rename-dialog" aria-labelledby="rename-title">
+    <form id="rename-form">
+      <div class="dialog-heading"><div><span class="eyebrow">SESSION NAME</span><h2 id="rename-title">修改会话名称</h2></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <p class="dialog-description">名称由本地服务保存。</p>
+      <label class="field">名称<input id="rename-name" name="name" maxlength="80" required autocomplete="off"></label>
+      <p class="dialog-message" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="button close-dialog" type="button">取消</button><button class="button primary" type="submit">保存名称</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="account-dialog" aria-labelledby="account-title">
+    <form id="account-form">
+      <div class="dialog-heading"><div><span class="eyebrow">OPENCODE GO</span><h2 id="account-title">添加账号</h2></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <p class="dialog-description" id="account-description">添加本机 OpenCode Go 账号。</p>
+      <label class="field">显示名称<input id="account-name" name="name" maxlength="80" required autocomplete="off"></label>
+      <div class="field-row"><label class="field">账号池 ID <span>可选</span><input id="account-pool" name="pool_id" placeholder="opencode-go" maxlength="48" pattern="[a-z0-9][a-z0-9_.\-]{0,47}" title="使用小写字母、数字、点、下划线或连字符" autocomplete="off"></label><label class="field">最大并行数 <span>1–6，可选</span><input id="account-parallel" name="max_parallel" type="number" min="1" max="6" step="1" inputmode="numeric"></label></div>
+      <p class="key-note">同一订阅请使用同一个账号池；独立订阅可填写不同的池 ID。留空使用默认池。</p>
+      <label class="field">API 密钥 <span id="key-optional"></span><input id="account-key" name="api_key" type="password" minlength="12" maxlength="512" autocomplete="new-password" spellcheck="false"></label>
+      <p class="key-note">密钥不会回显；提交后立即清除输入框。已有密钥不可查看。</p>
+      <div id="extra-usage-confirmation"><label class="checkbox-field"><input id="extra-usage-disabled" type="checkbox"> <span>我已在 OpenCode 控制台确认关闭 Extra Usage。</span></label><p class="key-note">本控制台不会开启 Extra Usage；服务收到余额或额度耗尽反馈时会停止派单。</p></div>
+      <p class="dialog-message" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="button close-dialog" type="button">取消</button><button class="button primary" type="submit">保存账号</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

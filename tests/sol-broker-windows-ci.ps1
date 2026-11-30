@@ -305,6 +305,19 @@ try {
     $statusJson = '{"op":"status"}'
     Assert-Status 'Authorized native status before enrollment' (Invoke-TestUser $allowed $exe 'client' $statusJson) $false
     Assert-Status 'Authorized Node status before enrollment' (Invoke-TestUser $allowed $node ('"{0}"' -f $nodeFixture)) $false
+    $goStatusJson = '{"op":"opencode_go.status","protocol":"opencode-go-credential"}'
+    $goStatus = Invoke-TestUser $allowed $exe 'client' $goStatusJson
+    $goEnvelope = $goStatus.Output | ConvertFrom-Json
+    if ($goStatus.Status -ne 0 -or $goEnvelope.ok -ne $true -or $goEnvelope.body.ready -ne $true -or
+        $goEnvelope.body.provider -cne 'opencode-go' -or $goEnvelope.body.model -cne 'deepseek-v4.1-flash') {
+        throw 'The approved SID did not receive the protected OpenCode Go readiness projection.'
+    }
+    $goDenied = Invoke-TestUser $unlisted $exe 'client' $goStatusJson
+    $goError = $goDenied.Output | ConvertFrom-Json
+    if ($goDenied.Status -ne 0 -or $goError.ok -or $goError.status -ne 403 -or $goError.code -ne 'BROKER_FORBIDDEN') {
+        throw 'The Go provision pipe did not reject the unlisted Windows SID.'
+    }
+    Write-Output 'OpenCode Go broker readiness and distinct SID enforcement passed without an upstream request.'
 
     $denied = Invoke-TestUser $unlisted $exe 'client' $statusJson
     $errorEnvelope = $denied.Output | ConvertFrom-Json

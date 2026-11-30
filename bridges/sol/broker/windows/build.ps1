@@ -14,7 +14,7 @@ $dotNet = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework 
 if ($dotNet.Release -lt 528040) { throw 'The Sol broker requires .NET Framework 4.8 or later.' }
 $framework = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
-$sources = @('Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'Program.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sources = @('Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 if ($TestSource) { $sources += (Resolve-Path -LiteralPath $TestSource).Path }
 $references = @('System.dll', 'System.Core.dll', 'System.Net.Http.dll', 'System.Runtime.Serialization.dll',
     'System.Security.dll', 'System.ServiceProcess.dll', 'System.Web.Extensions.dll', 'System.Xml.dll') |

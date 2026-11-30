@@ -9,6 +9,7 @@ import { COORDINATOR_MODES, EXECUTION_BACKENDS, EXECUTION_PERMISSIONS, loadSolCo
 import { ResponsesClient } from './responses.mjs';
 import { SolService } from './service.mjs';
 import { PURPOSES } from '../dispatch.mjs';
+import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const text = { type: 'string' };
@@ -16,7 +17,7 @@ const choices = (...values) => ({ type: 'string', enum: values });
 const source = choices(...COORDINATOR_MODES);
 const task = { idempotencyKey: text, taskId: text };
 const handoff = {
-  ...task, coordinatorMode: source, backend: choices(...EXECUTION_BACKENDS), purpose: choices(...PURPOSES), goal: text, cwd: text,
+  ...task, dsfId: text, controllerEpoch: { type: 'integer', minimum: 0 }, coordinatorMode: source, backend: choices(...EXECUTION_BACKENDS), purpose: choices(...PURPOSES), goal: text, cwd: text,
   permissionMode: choices(...EXECUTION_PERMISSIONS), authorizationNote: text, constraints: text, contextSummary: text,
   acceptance: text, acceptTerraCharges: { type: 'boolean', description: 'Explicit billing consent for a specialist API Terra task. Required before the protected Terra client sends a response.' },
   acceptPeerCharges: { type: 'boolean', description: 'Explicit billing consent for Sol to call available Terra or Luna collaborators when this API coordination needs one. No calls are made merely by enabling consent.' },
@@ -38,8 +39,9 @@ const TOOLS = [
   tool('resolve_layer_dispatch', 'Resolve the layered model route for this root without a model call. Omit purpose for general/coordinating work; omit backend to use the purpose default (DSH or Terra).', {
     purpose: choices(...PURPOSES), backend: choices(...EXECUTION_BACKENDS)
   }, [], true),
+  tool('transfer_sol_dsf_controller', 'Transfer a managed API Sol DSF to another verified Sol session.', { dsfId: text, controllerEpoch: { type: 'integer' }, targetContext: text, targetSource: source, commandId: text }, ['dsfId', 'controllerEpoch', 'targetContext', 'targetSource', 'commandId']),
   tool('get_sol_schedule', 'Read the DSH root pool schedule and current phase.', {}, [], true),
-  tool('set_sol_schedule', 'Apply an explicitly requested root-pool schedule mode, including to active DSH workers in this root.', { scheduleMode: scheduleModeProperty }, ['scheduleMode']),
+  tool('set_sol_schedule', 'Set the requested root-pool mode. Managed runtime tasks retain the day and route policy fixed at admission.', { scheduleMode: scheduleModeProperty }, ['scheduleMode']),
   tool('start_sol_coordination', `Start API Sol coordination for an early task ID or later intervention. Keep the returned task ID and the original idempotency key. ${DSH_SCOPE_DESCRIPTION}`, handoff, requireHandoff),
   tool('run_sol_coordination', `Start and wait for one API Sol coordination. ${preferRun('start_sol_coordination', 'wait_sol_coordination')} Recover an interrupted call with the original idempotency key. ${DSH_SCOPE_DESCRIPTION}`, handoff, requireHandoff),
   tool('get_sol_coordination', 'Read the original API coordination receipt by its root-scoped idempotency key.', task, ['idempotencyKey'], true),
@@ -62,6 +64,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
   discardLegacyEnvironment(config);
   const responses = new ResponsesClient({ config, callBroker });
   const service = new SolService({ config, responses, clock, dispatch });
+  const runtime = config.pool.runtime_config ? new RuntimeClient(config.pool.runtime_config) : null;
   const runs = new Map();
   let initialized = false;
   let input = '';
@@ -75,7 +78,9 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     const selected = TOOLS.find(tool => tool.name === name);
     if (!selected) throw Error('Unknown Sol coordinator tool.');
     validate(selected, args);
-    const { rootId } = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot });
+    const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot });
+    const { rootId } = contextRecord;
+    const identity = identityFor(contextRecord, 'api', config.pool.allow_write);
     const { context, idempotencyKey: key, taskId } = args;
     if (name === 'get_sol_coordinator_mode') return service.mode(rootId);
     if (name === 'set_sol_coordinator_mode') return service.setMode(rootId, args.mode);
@@ -83,8 +88,21 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
       ...(args.purpose === undefined ? {} : { purpose: args.purpose }),
       ...(args.backend === undefined ? {} : { backend: args.backend })
     });
-    if (name === 'get_sol_schedule') return service.schedule(rootId);
-    if (name === 'set_sol_schedule') return service.setSchedule(rootId, args.scheduleMode);
+    if (name === 'get_sol_schedule') return runtime ? (await runtime.call('status', identity)).schedule : service.schedule(rootId);
+    if (name === 'set_sol_schedule') return runtime ? (await runtime.call('setSchedule', identity, { mode: args.scheduleMode })).schedule : service.setSchedule(rootId, args.scheduleMode);
+    if (name === 'transfer_sol_dsf_controller') {
+      if (!runtime) throw Error('Managed runtime setup is required before transferring a DSF.');
+      const target = resolveContext({ config: args.targetSource === 'api' ? config.contextConfig : config.pool,
+        reference: args.targetContext, purpose: args.targetSource === 'api' ? SERVICE : 'dsh-root-pool', sessionsRoot });
+      return runtime.call('transfer', identity, { dsfId: args.dsfId, controllerEpoch: args.controllerEpoch,
+        target: identityFor(target, args.targetSource), commandId: args.commandId });
+    }
+    const lifecycle = { get_sol_coordination: 'get', wait_sol_coordination: 'wait', cancel_sol_coordination: 'cancel' }[name];
+    if (runtime && lifecycle && service.journal.get(rootId, key)?.requested_backend !== 'Terra') {
+      const waitMs = args.waitMs ?? WAIT_MS.default;
+      validateWaitMs(waitMs);
+      return runtime.call('sol', identity, { action: lifecycle, idempotencyKey: key, taskId, waitMs });
+    }
     if (name === 'get_sol_coordination') return service.get(rootId, key, taskId);
     if (name === 'cancel_sol_coordination') return service.cancel(rootId, key, taskId);
     if (name === 'wait_sol_coordination') {
@@ -94,7 +112,17 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     }
     const taskArgs = { ...args };
     delete taskArgs.context;
-    const started = await service.start(rootId, taskArgs);
+    const managed = runtime && (args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra';
+    const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs }) : await service.start(rootId, taskArgs);
+    if (managed && name === 'run_sol_coordination' && started.status === 'running' && !started.replayed) {
+      const deadline = Date.now() + started.timeout_ms + 12000;
+      let result = started;
+      while (result.status === 'running' && !closing && Date.now() < deadline) {
+        result = await runtime.call('sol', identity, { action: 'wait', idempotencyKey: key, taskId: result.task_id,
+          waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) });
+      }
+      return result;
+    }
     if (name !== 'run_sol_coordination' || started.status !== 'running' || started.replayed) return started;
     runs.set(id, { rootId, key, taskId: started.task_id });
     try { return await service.wait(rootId, key, started.task_id, started.timeout_ms + 12000); }

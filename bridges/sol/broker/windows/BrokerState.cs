@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 
 namespace AiRule.Sol.Windows
 {
@@ -12,6 +13,8 @@ namespace AiRule.Sol.Windows
     {
         private const long AuditLimit = 256 * 1024;
         private static readonly byte[] Entropy = Protocol.Utf8.GetBytes("ai_rule.sol_broker.credential.v1");
+        private static readonly Regex OpenCodeAccountRef = new Regex(@"\Aocg_[A-Za-z0-9_-]{8,80}\z", RegexOptions.CultureInvariant);
+        private const int MaxOpenCodeGoVersions = 1000;
         private readonly string directory;
         private readonly object gate = new object();
 
@@ -56,6 +59,141 @@ namespace AiRule.Sol.Windows
         {
             if (!Protocol.ValidKey(key)) throw new InvalidDataException();
             lock (gate) AtomicWrite("credential.dpapi", Protect(key));
+        }
+
+        internal static bool ValidOpenCodeAccountRef(string value)
+        {
+            return value != null && OpenCodeAccountRef.IsMatch(value);
+        }
+
+        internal byte[] OpenCodeGoKey(string accountRef, int version)
+        {
+            ValidateOpenCodeVersion(accountRef, version);
+            lock (gate)
+            {
+                string filename = OpenCodeGoFilename(accountRef, version);
+                if (!File.Exists(filename)) return null;
+                byte[] protectedKey = ReadKnown(filename, Protocol.MaxKeyBytes + 2048);
+                byte[] key = null;
+                try
+                {
+                    key = ProtectedData.Unprotect(protectedKey, OpenCodeEntropy(accountRef, version), DataProtectionScope.CurrentUser);
+                    if (!Protocol.ValidOpenCodeGoKey(key)) throw new CryptographicException();
+                    return key;
+                }
+                catch
+                {
+                    if (key != null) Array.Clear(key, 0, key.Length);
+                    throw;
+                }
+                finally { Array.Clear(protectedKey, 0, protectedKey.Length); }
+            }
+        }
+
+        internal bool HasOpenCodeGoCredential(string accountRef, int version)
+        {
+            byte[] key = OpenCodeGoKey(accountRef, version);
+            if (key == null) return false;
+            Array.Clear(key, 0, key.Length);
+            return true;
+        }
+
+        internal int ExistingOpenCodeGoProvision(string accountRef, int expectedVersion, byte[] key)
+        {
+            ValidateOpenCodeProvision(accountRef, expectedVersion, key);
+            int version = expectedVersion + 1;
+            lock (gate)
+            {
+                string target = OpenCodeGoFilename(accountRef, version);
+                if (File.Exists(target))
+                {
+                    byte[] stored = OpenCodeGoKey(accountRef, version);
+                    if (stored == null) throw new InvalidDataException();
+                    try
+                    {
+                        if (ConstantTimeEquals(stored, key)) return version;
+                        throw new BrokerException("OPENCODE_GO_VERSION_CONFLICT");
+                    }
+                    finally { Array.Clear(stored, 0, stored.Length); }
+                }
+                if (LatestOpenCodeGoVersion(accountRef) != expectedVersion)
+                    throw new BrokerException("OPENCODE_GO_VERSION_CONFLICT");
+                return 0;
+            }
+        }
+
+        internal int ProvisionOpenCodeGoKey(string accountRef, int expectedVersion, byte[] key)
+        {
+            ValidateOpenCodeProvision(accountRef, expectedVersion, key);
+            int version = expectedVersion + 1;
+            lock (gate)
+            {
+                string target = OpenCodeGoFilename(accountRef, version);
+                if (File.Exists(target))
+                {
+                    byte[] stored = OpenCodeGoKey(accountRef, version);
+                    if (stored == null) throw new InvalidDataException();
+                    try
+                    {
+                        if (ConstantTimeEquals(stored, key)) return version;
+                        throw new BrokerException("OPENCODE_GO_VERSION_CONFLICT");
+                    }
+                    finally { Array.Clear(stored, 0, stored.Length); }
+                }
+                if (LatestOpenCodeGoVersion(accountRef) != expectedVersion)
+                    throw new BrokerException("OPENCODE_GO_VERSION_CONFLICT");
+                byte[] protectedKey = ProtectedData.Protect(key, OpenCodeEntropy(accountRef, version), DataProtectionScope.CurrentUser);
+                try { AtomicCreate(OpenCodeGoFilename(accountRef, version), protectedKey); }
+                finally { Array.Clear(protectedKey, 0, protectedKey.Length); }
+                return version;
+            }
+        }
+
+        private static void ValidateOpenCodeProvision(string accountRef, int expectedVersion, byte[] key)
+        {
+            if (!ValidOpenCodeAccountRef(accountRef) || expectedVersion < 0 || expectedVersion >= MaxOpenCodeGoVersions ||
+                !Protocol.ValidOpenCodeGoKey(key)) throw new InvalidDataException();
+        }
+
+        private static void ValidateOpenCodeVersion(string accountRef, int version)
+        {
+            if (!ValidOpenCodeAccountRef(accountRef) || version < 1 || version > MaxOpenCodeGoVersions)
+                throw new InvalidDataException();
+        }
+
+        private string OpenCodeGoFilename(string accountRef, int version)
+        {
+            ValidateOpenCodeVersion(accountRef, version);
+            return Path.Combine(directory, "opencode-go-" + accountRef + "-v" + version.ToString(CultureInfo.InvariantCulture) + ".dpapi");
+        }
+
+        private static byte[] OpenCodeEntropy(string accountRef, int version)
+        {
+            return Protocol.Utf8.GetBytes("ai_rule.opencode_go.credential.v1|" + accountRef + "|" + version.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private int LatestOpenCodeGoVersion(string accountRef)
+        {
+            int latest = 0;
+            bool gap = false;
+            for (int version = 1; version <= MaxOpenCodeGoVersions; version++)
+            {
+                if (File.Exists(OpenCodeGoFilename(accountRef, version)))
+                {
+                    if (gap) throw new InvalidDataException();
+                    latest = version;
+                }
+                else if (latest > 0) gap = true;
+            }
+            return latest;
+        }
+
+        private static bool ConstantTimeEquals(byte[] left, byte[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            int different = 0;
+            for (int i = 0; i < left.Length; i++) different |= left[i] ^ right[i];
+            return different == 0;
         }
 
         internal bool Reserve(DateTime utc, int requestsPerHour)
@@ -146,6 +284,22 @@ namespace AiRule.Sol.Windows
                 else File.Move(temporary, filename);
             }
             finally { File.Delete(temporary); }
+        }
+
+        private void AtomicCreate(string filename, byte[] bytes)
+        {
+            string temporary = filename + ".new";
+            File.Delete(temporary); // Interrupted scratch bytes remain DPAPI-protected.
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                File.Move(temporary, filename); // Never replace an immutable version.
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
     }
 }

@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{40}\z')][string]$ExpectedRevision,
     [switch]$EnableTerraApi,
     [switch]$EnableLunaApi,
+    [switch]$EnableOpenCodeGo,
     [ValidateRange(1, 1000)][int]$RequestsPerHour,
     [switch]$AllowBriefRestart,
     [switch]$Apply,
@@ -20,15 +21,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $quotaRequested = $PSBoundParameters.ContainsKey('RequestsPerHour')
-if ($EnableTerraApi -and $EnableLunaApi) {
-    throw 'Enable one broker role per upgrade. The other role keeps its existing setting.'
+if (@(@($EnableTerraApi, $EnableLunaApi, $EnableOpenCodeGo) | Where-Object { $_ }).Count -gt 1) {
+    throw 'Enable one broker role per upgrade. Other roles keep their existing settings.'
 }
-$upgradeRequested = $EnableTerraApi -or $EnableLunaApi
-if ($quotaRequested -and -not $upgradeRequested) {
+$upgradeRequested = $EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo
+if ($quotaRequested -and -not ($EnableTerraApi -or $EnableLunaApi)) {
     throw '-RequestsPerHour is accepted only with -EnableTerraApi or -EnableLunaApi for the installed broker.'
 }
 if ($AllowBriefRestart -and (-not $upgradeRequested -or -not $Apply)) {
-    throw '-AllowBriefRestart is accepted only with -Apply and either -EnableTerraApi or -EnableLunaApi for one brief stop during a maintenance window.'
+    throw '-AllowBriefRestart is accepted only with -Apply and one explicit broker upgrade for one brief stop during a maintenance window.'
 }
 $os = [Environment]::OSVersion.VersionString
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitProcess) {
@@ -60,24 +61,25 @@ $serviceAccount = "NT SERVICE\$brokerName"
 $expectedImage = '"{0}" service' -f $brokerExe
 
 if ($upgradeRequested) {
-    $role = if ($EnableLunaApi) { 'Luna' } else { 'Terra' }
-    $operation = 'Enable{0}Api' -f $role
+    $opencodeGo = [bool]$EnableOpenCodeGo
+    $role = if ($opencodeGo) { 'OpenCodeGo' } elseif ($EnableLunaApi) { 'Luna' } else { 'Terra' }
+    $roleKey = if ($opencodeGo) { 'opencode-go' } else { $role.ToLowerInvariant() }
+    $operation = if ($opencodeGo) { 'EnableOpenCodeGo' } else { 'Enable{0}Api' -f $role }
     $enableArgument = '-' + $operation
-    $roleKey = $role.ToLowerInvariant()
-    $policyFieldName = 'allow_{0}_api' -f $roleKey
+    $policyFieldName = if ($opencodeGo) { $null } else { 'allow_{0}_api' -f $roleKey }
     if ($SolCoordinatorConfig -or $SolWorkspaceRoot -or $SolModel -or $SolReasoningEffort -or $DshEntry -or $CodexHome -or
         $ProjectId -or $OrganizationId) {
-        throw 'The API role upgrade applies only to the installed broker. Coordinator, workspace, model, project, organization, DSH and Codex settings are managed separately.'
+        throw 'The broker upgrade applies only to the installed broker. Coordinator, workspace, model, project, organization, DSH and Codex settings are managed separately.'
     }
     $previewArguments = @("${roleKey}-plan", '--revision', $ExpectedRevision, '--git', $git, '--program-files', $programs)
     if ($quotaRequested) { $previewArguments += @('--requests-per-hour', [string]$RequestsPerHour) }
     $previewOutput = & $node $helper @previewArguments
-    if ($LASTEXITCODE -ne 0) { throw 'The fixed-revision API role preview could not be verified.' }
+    if ($LASTEXITCODE -ne 0) { throw 'The fixed-revision broker upgrade preview could not be verified.' }
     try { $sourcePlan = ($previewOutput -join "`n") | ConvertFrom-Json }
-    catch { throw 'The API role preview returned invalid source status.' }
+    catch { throw 'The broker upgrade preview returned invalid source status.' }
     if ($sourcePlan.status.operation -cne $operation -or $sourcePlan.status.revision -ne $ExpectedRevision.ToLowerInvariant() -or
         $sourcePlan.status.source_bundle_sha256 -notmatch '\A[0-9a-f]{64}\z') {
-        throw 'The API role preview did not identify the reviewed operation, revision and source bundle.'
+        throw 'The broker upgrade preview did not identify the reviewed operation, revision and source bundle.'
     }
 
     $service = Get-Service -Name $brokerName -ErrorAction SilentlyContinue
@@ -141,11 +143,15 @@ if ($upgradeRequested) {
                     throw ('The installed broker policy is missing the required field {0}.' -f $requiredField)
                 }
             }
-            $policyField = $installedPolicy.PSObject.Properties[$policyFieldName]
-            $roleAlreadyEnabled = $false
-            if ($null -ne $policyField) {
-                if ($policyField.Value -isnot [bool]) { throw ('The installed broker policy has a non-boolean {0} field.' -f $policyFieldName) }
-                $roleAlreadyEnabled = $policyField.Value
+            if ($opencodeGo) {
+                $roleAlreadyEnabled = $false
+            } else {
+                $policyField = $installedPolicy.PSObject.Properties[$policyFieldName]
+                $roleAlreadyEnabled = $false
+                if ($null -ne $policyField) {
+                    if ($policyField.Value -isnot [bool]) { throw ('The installed broker policy has a non-boolean {0} field.' -f $policyFieldName) }
+                    $roleAlreadyEnabled = $policyField.Value
+                }
             }
             $quotaField = $installedPolicy.PSObject.Properties['requests_per_hour']
             if ($null -eq $quotaField) {
@@ -175,8 +181,13 @@ if ($upgradeRequested) {
             }
             catch { $brokerStatus = $null }
             if ($null -ne $brokerStatus) {
-                $roleProperty = $brokerStatus.PSObject.Properties[('{0}_enabled' -f $roleKey)]
-                $roleAlreadyEnabled = $null -ne $roleProperty -and $roleProperty.Value -eq $true
+                if ($opencodeGo) {
+                    $roleAlreadyEnabled = $brokerStatus.PSObject.Properties['credential_provisioning'] -ne $null -and
+                        $brokerStatus.credential_provisioning -eq $true
+                } else {
+                    $roleProperty = $brokerStatus.PSObject.Properties[('{0}_enabled' -f $roleKey)]
+                    $roleAlreadyEnabled = $null -ne $roleProperty -and $roleProperty.Value -eq $true
+                }
                 $quotaProperty = $brokerStatus.PSObject.Properties['requests_per_hour']
                 if ($null -ne $quotaProperty) {
                     $value = $quotaProperty.Value
@@ -188,6 +199,25 @@ if ($upgradeRequested) {
             }
         }
     }
+    if ($opencodeGo -and $installed -and $serviceState -eq 'Running') {
+        # Probe the explicit provisioning capability without reading policy state or
+        # supplying a credential. Older binaries fail closed on the dedicated pipe.
+        $goStatus = $null
+        try {
+            $statusOutput = '{"op":"opencode_go.status","protocol":"opencode-go-credential"}' | & $brokerExe client
+            if ($LASTEXITCODE -eq 0) {
+                $envelope = ($statusOutput -join "`n") | ConvertFrom-Json -ErrorAction Stop
+                if ($envelope.ok -eq $true -and $envelope.status -eq 200) { $goStatus = $envelope.body }
+            }
+        }
+        catch { $goStatus = $null }
+        $readyProperty = if ($null -ne $goStatus) { $goStatus.PSObject.Properties['ready'] } else { $null }
+        $provisionProperty = if ($null -ne $goStatus) { $goStatus.PSObject.Properties['credential_provisioning'] } else { $null }
+        $providerProperty = if ($null -ne $goStatus) { $goStatus.PSObject.Properties['provider'] } else { $null }
+        $roleAlreadyEnabled = $null -ne $readyProperty -and $readyProperty.Value -eq $true -and
+            $null -ne $provisionProperty -and $provisionProperty.Value -eq $true -and
+            $null -ne $providerProperty -and $providerProperty.Value -ceq 'opencode-go'
+    }
     $quotaChange = if ($installed -and $quotaRequested -and $null -eq $installedRequestsPerHour) {
         $null
     } else {
@@ -196,13 +226,16 @@ if ($upgradeRequested) {
     if ($installed -and $quotaRequested -and $null -ne $installedRequestsPerHour -and $RequestsPerHour -lt $installedRequestsPerHour) {
         throw ("The requested hourly quota {0} is below the installed quota {1}. This operation only raises the bound. Nothing was changed." -f $RequestsPerHour, $installedRequestsPerHour)
     }
-    $needsChange = if ($null -ne $roleAlreadyEnabled -and $null -ne $quotaChange) {
+    $needsChange = if ($opencodeGo -and $installed) {
+        -not $roleAlreadyEnabled
+    } elseif ($null -ne $roleAlreadyEnabled -and $null -ne $quotaChange) {
         (-not $roleAlreadyEnabled) -or $quotaChange
     }
     $applyState = if (-not $installed) {
         'unavailable: no complete installed broker was found'
     } elseif ($needsChange -eq $false) {
-        ('no-op: {0} is already true and requests_per_hour is already {1}. Apply verifies the installed policy and leaves the service in its current state' -f $policyFieldName, $installedRequestsPerHour)
+        if ($opencodeGo) { 'no-op: OpenCode Go broker operations are already available. Apply leaves the service and files unchanged.' }
+        else { ('no-op: {0} is already true and requests_per_hour is already {1}. Apply verifies the installed policy and leaves the service in its current state' -f $policyFieldName, $installedRequestsPerHour) }
     } elseif ($serviceState -eq 'Running') {
         if ($AllowBriefRestart) {
             'conditional: -AllowBriefRestart requests one brief stop after compilation, backup, policy validation and repeated read-only client sampling; busy, unclear or changing state still refuses'
@@ -231,7 +264,11 @@ if ($upgradeRequested) {
         registered_image_path = $registeredImage
         registered_account = $registeredAccount
         changed_files = $sourcePlan.status.changed_files
-        requests_per_hour = [ordered]@{
+        requests_per_hour = if ($opencodeGo) { [ordered]@{
+            changed = $false
+            current = $installedRequestsPerHour
+            current_source = $installedQuotaSource
+        } } else { [ordered]@{
             current = $installedRequestsPerHour
             current_source = $installedQuotaSource
             legacy_missing_field = $legacyQuotaField
@@ -242,11 +279,18 @@ if ($upgradeRequested) {
             maximum = 1000
             field = 'requests_per_hour'
             increases_only = $true
+        } }
+        policy_change = if ($opencodeGo) { 'None. Existing policy.json bytes, caller SID, Sol/Terra/Luna roles and requests_per_hour are preserved exactly.' }
+            else { ('Set {0} to true and preserve the other role setting, caller_sid, model, reasoning_effort, project and organization. Change requests_per_hour only when the operator supplies -RequestsPerHour. Existing explicit limits remain in effect without that request. An old policy without a quota field keeps the historical 24/hour limit.' -f $policyFieldName) }
+        preserved = if ($opencodeGo) { @('policy.json bytes', 'service registration and service identity', 'state directory', 'all DPAPI credential versions', 'rolling rate records', 'audit logs', 'MCP registration', 'DSH schedule and rules') }
+            else { @('service registration and service identity', 'state directory', 'DPAPI credential', 'rolling rate records', 'audit logs', 'MCP registration', 'DSH schedule and rules') }
+        administrator_consent = if ($opencodeGo) { 'A UAC prompt is requested only with -Apply and authorizes the installed SolBroker.exe binary upgrade. No policy, credential or service registration is changed.' }
+            else { 'A UAC prompt is requested only with -Apply and authorizes only the installed SolBroker.exe and policy.json replacement. A brief stop and restart are authorized only by the separate explicit -AllowBriefRestart consent switch.' }
+        service_stop_condition = if ($opencodeGo) {
+            'The default apply refuses to stop a Running service. With explicit restart consent during a maintenance window, the protected installer compiles and backs up the binary, preserves policy.json bytes and checks the service registration, account, stable state/PID and protected SolBroker.exe clients before one brief stop.'
+        } else {
+            'The default apply refuses to stop a Running service. With explicit restart consent during a maintenance window, the protected installer compiles, backs up and validates the policy, then checks the service registration, account, stable state/PID and protected SolBroker.exe clients before one brief stop.'
         }
-        policy_change = ('Set {0} to true and preserve the other role setting, caller_sid, model, reasoning_effort, project and organization. Change requests_per_hour only when the operator supplies -RequestsPerHour. Existing explicit limits remain in effect without that request. An old policy without a quota field keeps the historical 24/hour limit.' -f $policyFieldName)
-        preserved = @('service registration and service identity', 'state directory', 'DPAPI credential', 'rolling rate records', 'audit logs', 'MCP registration', 'DSH schedule and rules')
-        administrator_consent = 'A UAC prompt is requested only with -Apply and authorizes only the installed SolBroker.exe and policy.json replacement. A brief stop and restart are authorized only by the separate explicit -AllowBriefRestart consent switch.'
-        service_stop_condition = 'The default apply refuses to stop a Running service. With explicit restart consent during a maintenance window, the protected installer compiles, backs up and validates the policy, then checks the service registration, account, stable state/PID and protected SolBroker.exe clients before one brief stop.'
         brief_restart = [ordered]@{
             requested = [bool]$AllowBriefRestart
             default = 'refuse to stop a Running service'
@@ -264,11 +308,11 @@ if ($upgradeRequested) {
     }
     $preview | ConvertTo-Json -Depth 6
     if (-not $Apply) { return }
-    if (-not $installed) { throw 'The broker API role upgrade only applies to an existing installed Sol broker. Nothing was changed.' }
+    if (-not $installed) { throw 'The broker upgrade only applies to an existing installed Sol broker. Nothing was changed.' }
     if ($serviceState -eq 'Running' -and -not $AllowBriefRestart -and $needsChange -eq $true) {
-        throw ('The installed AiRuleSolBroker service is Running. The default broker API role upgrade does not stop it. Wait for a short maintenance window and rerun with -AllowBriefRestart only after in-flight API calls finish, or stop the service yourself and rerun without the switch. The old service has no atomic drain, so a caller can still race the stop even with consent. Nothing was changed.')
+        throw ('The installed AiRuleSolBroker service is Running. The default broker upgrade does not stop it. Wait for a short maintenance window and rerun with -AllowBriefRestart only after in-flight broker calls finish, or stop the service yourself and rerun without the switch. The old service has no atomic drain, so a caller can still race the stop even with consent. Nothing was changed.')
     }
-    if (-not [Environment]::UserInteractive) { throw 'Run the broker API role upgrade in a local interactive PowerShell window for UAC.' }
+    if (-not [Environment]::UserInteractive) { throw 'Run the broker upgrade in a local interactive PowerShell window for UAC.' }
 
     $transfer = Join-Path ([IO.Path]::GetTempPath()) ('ai-rule-sol-upgrade-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -Path $transfer -ItemType Directory
@@ -285,21 +329,25 @@ if ($upgradeRequested) {
         if ($quotaRequested) { $elevationArguments += @('--requests-per-hour', [string]$RequestsPerHour) }
         $encoded = & $node $helper @elevationArguments
         if ($LASTEXITCODE -ne 0 -or $encoded -notmatch '\A[A-Za-z0-9+/]+={0,2}\z') {
-            throw 'The reviewed broker API role elevation command could not be prepared.'
+            throw 'The reviewed broker upgrade elevation command could not be prepared.'
         }
         $lock = [IO.File]::Open($bundle, 'Open', 'Read', 'Read')
         $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         if ($AllowBriefRestart -and $serviceState -eq 'Running' -and $needsChange -ne $false) {
-            Write-Host 'Approve UAC for the reviewed broker API role upgrade. The protected installer compiles, backs up and validates first, then refuses if a protected SolBroker.exe client is busy or the service state/PID changes. Only an idle service is stopped once and restarted once. No caller is terminated; the old service still has no atomic drain.'
+            Write-Host 'Approve UAC for the reviewed broker upgrade. The protected installer compiles, backs up and validates first, then refuses if a protected SolBroker.exe client is busy or the service state/PID changes. Only an idle service is stopped once and restarted once. No caller is terminated; the old service still has no atomic drain.'
         }
         else {
-            Write-Host 'Approve UAC to replace only SolBroker.exe and policy.json. No credential, state, audit, rate record, MCP or schedule file is in this operation.'
+            if ($opencodeGo) {
+                Write-Host 'Approve UAC to replace only SolBroker.exe. The existing policy, credential versions, state, audit, rate records, MCP and schedules are preserved.'
+            } else {
+                Write-Host 'Approve UAC to replace only SolBroker.exe and policy.json. No credential, state, audit, rate record, MCP or schedule file is in this operation.'
+            }
         }
         $elevated = Start-Process -FilePath $powershell -WorkingDirectory ([Environment]::SystemDirectory) `
             -ArgumentList @('-NoLogo', '-NoProfile', '-EncodedCommand', $encoded) -Verb RunAs -PassThru -Wait
         try {
             if ($elevated.ExitCode -ne 0) {
-                throw 'The elevated broker API role upgrade did not complete. Review its local message; no partial success is assumed.'
+                throw 'The elevated broker upgrade did not complete. Review its local message; no partial success is assumed.'
             }
         }
         finally { $elevated.Dispose() }
@@ -309,7 +357,11 @@ if ($upgradeRequested) {
         [IO.File]::Delete($bundle)
         [IO.Directory]::Delete($transfer, $false)
     }
-    Write-Host 'The elevated broker API role upgrade exited successfully. Verify the installed policy, effective requests_per_hour and service on the target machine before reporting it as active.'
+    if ($opencodeGo) {
+        Write-Host 'The elevated OpenCode Go broker upgrade exited successfully. Confirm the runtime and provisioning capabilities on the target machine before adding an account.'
+    } else {
+        Write-Host 'The elevated broker API role upgrade exited successfully. Verify the installed policy, effective requests_per_hour and service on the target machine before reporting it as active.'
+    }
     return
 }
 

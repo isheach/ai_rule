@@ -26,15 +26,19 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'SetKey')][switch]$ValidateExisting,
     [Parameter(Mandatory, ParameterSetName = 'EnableTerraApi')][switch]$EnableTerraApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableLunaApi')][switch]$EnableLunaApi,
+    [Parameter(Mandatory, ParameterSetName = 'EnableOpenCodeGo')][switch]$EnableOpenCodeGo,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
-    [Parameter(ParameterSetName = 'EnableTerraApi')][ValidateRange(1, 1000)][int]$RequestsPerHour,
+    [Parameter(ParameterSetName = 'EnableTerraApi')]
+    [ValidateRange(1, 1000)][int]$RequestsPerHour,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
-    [Parameter(ParameterSetName = 'EnableTerraApi')][switch]$AllowBriefRestart
+    [Parameter(ParameterSetName = 'EnableTerraApi')]
+    [Parameter(ParameterSetName = 'EnableOpenCodeGo')][switch]$AllowBriefRestart
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($PSCmdlet.ParameterSetName -in @('EnableTerraApi', 'EnableLunaApi') -and -not ($EnableTerraApi -or $EnableLunaApi)) {
+if ($PSCmdlet.ParameterSetName -in @('EnableTerraApi', 'EnableLunaApi', 'EnableOpenCodeGo') -and
+    -not ($EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo)) {
     throw 'Select the installed broker role to enable.'
 }
 $quotaRequested = $PSBoundParameters.ContainsKey('RequestsPerHour')
@@ -76,7 +80,7 @@ function Read-VerifiedBrokerBundle {
     if ($bundleItem.PSIsContainer) { throw 'The broker source bundle must be a regular file.' }
     $stream = [IO.File]::Open($bundleItem.FullName, 'Open', 'Read', 'Read')
     try {
-        if ($stream.Length -lt 1 -or $stream.Length -gt 200000) { throw 'The broker source bundle has an invalid size.' }
+        if ($stream.Length -lt 1 -or $stream.Length -gt 320000) { throw 'The broker source bundle has an invalid size.' }
         $reader = [IO.BinaryReader]::new($stream)
         $bytes = $reader.ReadBytes([int]$stream.Length)
     }
@@ -87,7 +91,8 @@ function Read-VerifiedBrokerBundle {
     if ($actual -cne $BundleSha256) { throw 'The broker source bundle changed after revision verification.' }
     try { $bundle = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json }
     catch { throw 'The broker source bundle is not valid JSON.' }
-    $files = @('install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'Program.cs')
+    $files = @('install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs',
+        'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs')
     if ($null -eq $bundle -or $bundle -is [array] -or @($bundle.PSObject.Properties).Count -ne $files.Count) {
         throw 'The broker source bundle has unexpected entries.'
     }
@@ -144,7 +149,7 @@ function Confirm-ProtectedItem([string]$Location, [switch]$Directory, [string[]]
 Confirm-ProtectedItem $programs -Directory
 $root = Join-Path $programs 'AiRuleSolBroker'
 $exe = Join-Path $root 'SolBroker.exe'
-if ($Install -or $EnableTerraApi -or $EnableLunaApi) {
+if ($Install -or $EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo) {
     $verifiedBundle = Read-VerifiedBrokerBundle
     $files = $verifiedBundle.Files
     $stage = New-ProtectedBrokerStage
@@ -163,7 +168,9 @@ if ($Install -or $EnableTerraApi -or $EnableLunaApi) {
             if ($OrganizationId) { $parameters.OrganizationId = $OrganizationId }
             & (Join-Path $stage 'install.ps1') @parameters
         } else {
-            $parameters = if ($EnableLunaApi) { @{ EnableLunaApi = $true } } else { @{ EnableTerraApi = $true } }
+            if ($EnableOpenCodeGo) { $parameters = @{ EnableOpenCodeGo = $true } }
+            elseif ($EnableLunaApi) { $parameters = @{ EnableLunaApi = $true } }
+            else { $parameters = @{ EnableTerraApi = $true } }
             if ($quotaRequested) { $parameters.RequestsPerHour = $RequestsPerHour }
             if ($AllowBriefRestart) { $parameters.AllowBriefRestart = $true }
             & (Join-Path $stage 'install.ps1') @parameters
