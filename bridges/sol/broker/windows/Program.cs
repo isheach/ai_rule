@@ -22,6 +22,8 @@ namespace AiRule.Sol.Windows
 
         internal static int Main(string[] args)
         {
+            if (args.Length > 0 && "launch-job".Equals(args[0], StringComparison.Ordinal))
+                return ProcessJob.Run(args.Skip(1).ToArray());
             if (args.Length != 1) return 2;
             switch (args[0])
             {
@@ -39,12 +41,16 @@ namespace AiRule.Sol.Windows
         private static async Task<int> Client()
         {
             byte[] reply;
+            byte[] input = null;
             bool sentResponse = false;
             try
             {
                 if (!Console.IsInputRedirected) throw new BrokerException("BROKER_PROTOCOL");
-                byte[] input;
+                string operation;
                 bool status;
+                bool goProvision;
+                bool goRuntime;
+                int replyLimit;
                 try
                 {
                     using (var stdin = Console.OpenStandardInput())
@@ -55,27 +61,40 @@ namespace AiRule.Sol.Windows
                         input = await read.ConfigureAwait(false);
                     }
                     var envelope = Protocol.Parse(input);
-                    status = "status".Equals(Protocol.Get(envelope, "op"));
-                    if (!status && !"response".Equals(Protocol.Get(envelope, "op"))) throw new InvalidDataException();
-                    Protocol.Fields(envelope, status ? new[] { "op" } : new[] { "op", "body" });
+                    operation = Protocol.Get(envelope, "op") as string;
+                    status = "status".Equals(operation);
+                    goProvision = "opencode_go.provision".Equals(operation) || "opencode_go.status".Equals(operation);
+                    goRuntime = "opencode_go.usage".Equals(operation) || "opencode_go.infer".Equals(operation);
+                    if (!status && !goProvision && !goRuntime && !"response".Equals(operation)) throw new InvalidDataException();
+                    if (status) Protocol.Fields(envelope, new[] { "op" });
+                    else if ("response".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "body" });
+                    else if ("opencode_go.status".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "protocol" }, "credential_ref", "version");
+                    else if ("opencode_go.provision".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "protocol", "account_ref", "expected_version", "credential" });
+                    else if ("opencode_go.usage".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "protocol", "credential_ref", "version" });
+                    else Protocol.Fields(envelope, new[] { "op", "protocol", "credential_ref", "version", "session_id", "body" });
+                    replyLimit = "opencode_go.infer".Equals(operation) ? Protocol.MaxGoReplyBytes : Protocol.MaxReplyBytes;
                 }
                 catch (Exception) { throw new BrokerException("BROKER_PROTOCOL"); }
 
-                using (var pipe = await WindowsPipe.ConnectAuthenticated(false, status).ConfigureAwait(false))
+                string pipePath = status ? WindowsPipe.StatusPipe :
+                    goProvision ? WindowsPipe.OpenCodeProvisionPipe :
+                    goRuntime ? WindowsPipe.OpenCodeRuntimePipe : WindowsPipe.RequestPipe;
+                using (var pipe = await WindowsPipe.ConnectAuthenticated(pipePath).ConfigureAwait(false))
                 {
                     // The privileged boundary authenticates the service before any request bytes leave this process.
-                    sentResponse = !status;
+                    sentResponse = !status && !"opencode_go.status".Equals(operation);
                     using (var send = new CancellationTokenSource(Protocol.IoTimeoutMs))
                         await WindowsPipe.WriteFrame(pipe, input, send.Token).ConfigureAwait(false);
-                    int replyDeadline = Protocol.IoTimeoutMs + (status ? 0 : Protocol.ApiTimeoutMs);
+                    int replyDeadline = Protocol.IoTimeoutMs + (status || "opencode_go.status".Equals(operation) ? 0 : Protocol.ApiTimeoutMs);
                     using (var receive = new CancellationTokenSource(replyDeadline))
-                        reply = await WindowsPipe.ReadFrame(pipe, Protocol.MaxReplyBytes, receive.Token).ConfigureAwait(false);
-                    Protocol.ValidateReply(Protocol.Parse(reply));
+                        reply = await WindowsPipe.ReadFrame(pipe, replyLimit, receive.Token).ConfigureAwait(false);
+                    Protocol.ValidateReply(Protocol.Parse(reply, replyLimit));
                     await Acknowledge(pipe).ConfigureAwait(false);
                 }
             }
             catch (BrokerException ex) { reply = Protocol.Error(ex.Code); }
             catch (Exception) { reply = Protocol.Error(sentResponse ? "BROKER_OUTCOME_UNKNOWN" : "BROKER_UNAVAILABLE"); }
+            finally { if (input != null) Array.Clear(input, 0, input.Length); }
 
             try
             {
@@ -159,12 +178,14 @@ namespace AiRule.Sol.Windows
     internal sealed class BrokerService : ServiceBase
     {
         private const uint ResponseWorkers = 3;
+        private const uint OpenCodeRuntimeWorkers = 3;
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
-        private readonly NamedPipeServerStream[] pipes = new NamedPipeServerStream[ResponseWorkers + 2];
+        private readonly NamedPipeServerStream[] pipes = new NamedPipeServerStream[ResponseWorkers + OpenCodeRuntimeWorkers + 3];
         private Task[] listeners;
         private Policy policy;
         private BrokerState state;
         private Upstream upstream;
+        private OpenCodeGoUpstream openCodeGo;
 
         internal BrokerService()
         {
@@ -187,13 +208,18 @@ namespace AiRule.Sol.Windows
                 try { BrokerState.ProbeProfile(); }
                 catch (Exception) { state.TryAudit("service", "dpapi_unavailable"); throw; }
                 upstream = new Upstream(Upstream.CreateHandler());
+                openCodeGo = new OpenCodeGoUpstream(OpenCodeGoUpstream.CreateHandler());
 
                 for (uint i = 0; i < ResponseWorkers; i++)
                     pipes[i] = WindowsPipe.CreateServer(WindowsPipe.RequestPipe, WindowsPipe.ServiceSid, policy.Caller, ResponseWorkers, i == 0);
                 pipes[ResponseWorkers] = WindowsPipe.CreateServer(WindowsPipe.StatusPipe, WindowsPipe.ServiceSid, policy.Caller);
                 pipes[ResponseWorkers + 1] = WindowsPipe.CreateServer(WindowsPipe.AdminPipe, WindowsPipe.ServiceSid, WindowsPipe.Administrators);
+                pipes[ResponseWorkers + 2] = WindowsPipe.CreateServer(WindowsPipe.OpenCodeProvisionPipe, WindowsPipe.ServiceSid, policy.Caller);
+                for (uint i = 0; i < OpenCodeRuntimeWorkers; i++)
+                    pipes[ResponseWorkers + 3 + i] = WindowsPipe.CreateServer(WindowsPipe.OpenCodeRuntimePipe,
+                        WindowsPipe.ServiceSid, policy.Caller, OpenCodeRuntimeWorkers, i == 0);
                 state.Audit("service", "started");
-                listeners = pipes.Select((pipe, index) => Task.Run(() => Listen(pipe, index >= ResponseWorkers, index > ResponseWorkers))).ToArray();
+                listeners = pipes.Select((pipe, index) => Task.Run(() => Listen(pipe, Role(index)))).ToArray();
             }
             catch (Exception)
             {
@@ -220,17 +246,39 @@ namespace AiRule.Sol.Windows
         {
             foreach (var pipe in pipes) if (pipe != null) pipe.Dispose();
             if (upstream != null) upstream.Dispose();
+            if (openCodeGo != null) openCodeGo.Dispose();
         }
 
-        private async Task Listen(NamedPipeServerStream pipe, bool status, bool admin)
+        private static PipeRole Role(int index)
+        {
+            if (index < ResponseWorkers) return PipeRole.Response;
+            if (index == ResponseWorkers) return PipeRole.Status;
+            if (index == ResponseWorkers + 1) return PipeRole.Admin;
+            if (index == ResponseWorkers + 2) return PipeRole.OpenCodeProvision;
+            return PipeRole.OpenCodeRuntime;
+        }
+
+        private static string AuditName(PipeRole role)
+        {
+            switch (role)
+            {
+                case PipeRole.Status: return "status";
+                case PipeRole.Admin: return "admin";
+                case PipeRole.OpenCodeProvision: return "opencode_go_provision";
+                case PipeRole.OpenCodeRuntime: return "opencode_go_runtime";
+                default: return "response";
+            }
+        }
+
+        private async Task Listen(NamedPipeServerStream pipe, PipeRole role)
         {
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
                     await WindowsPipe.Wait(pipe, stop.Token).ConfigureAwait(false);
-                    try { await Serve(pipe, status, admin).ConfigureAwait(false); }
-                    catch (Exception) { if (!stop.IsCancellationRequested) state.TryAudit(admin ? "admin" : status ? "status" : "response", "ipc_closed"); }
+                    try { await Serve(pipe, role).ConfigureAwait(false); }
+                    catch (Exception) { if (!stop.IsCancellationRequested) state.TryAudit(AuditName(role), "ipc_closed"); }
                     finally { pipe.Disconnect(); }
                 }
             }
@@ -245,16 +293,18 @@ namespace AiRule.Sol.Windows
             }
         }
 
-        private async Task Serve(NamedPipeServerStream pipe, bool status, bool admin)
+        private async Task Serve(NamedPipeServerStream pipe, PipeRole role)
         {
             byte[] request;
+            bool status = role == PipeRole.Status;
+            bool admin = role == PipeRole.Admin;
             using (var input = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
             {
                 input.CancelAfter(Protocol.IoTimeoutMs);
                 byte[] hello = await WindowsPipe.Read(pipe, 1, input.Token).ConfigureAwait(false);
                 if (hello[0] != Protocol.Hello || !WindowsPipe.AuthorizedClient(pipe.SafePipeHandle, policy.Caller, admin))
                 {
-                    state.TryAudit(admin ? "admin" : status ? "status" : "response", "denied", 403);
+                    state.TryAudit(AuditName(role), "denied", 403);
                     await WindowsPipe.Write(pipe, new byte[] { 0 }, input.Token).ConfigureAwait(false);
                     return;
                 }
@@ -263,13 +313,36 @@ namespace AiRule.Sol.Windows
                 catch (BodyTooLargeException) { request = null; }
             }
 
-            string operation = admin ? (request != null && request[0] == Protocol.SetKey ? "enroll" : "admin_check") :
-                status ? "status" : "response";
-            byte[] reply = request == null ? Protocol.Error("BROKER_INPUT_LIMIT") :
-                admin ? HandleAdmin(request) : await HandleRequest(pipe, status, request).ConfigureAwait(false);
-            var result = Protocol.Parse(reply);
-            state.TryAudit(operation, Protocol.Get(result, "code") as string ?? "success", (int)result["status"]);
-            await Send(pipe, reply).ConfigureAwait(false);
+            string operation = role == PipeRole.Admin ? (request != null && request[0] == Protocol.SetKey ? "enroll" : "admin_check") : AuditName(role);
+            int replyLimit = GoReplyLimit(role, request);
+            byte[] reply = null;
+            try
+            {
+                reply = request == null ? Protocol.Error("BROKER_INPUT_LIMIT") :
+                    admin ? HandleAdmin(request) :
+                    role == PipeRole.OpenCodeProvision ? await HandleOpenCodeProvision(pipe, request).ConfigureAwait(false) :
+                    role == PipeRole.OpenCodeRuntime ? await HandleOpenCodeRuntime(pipe, request).ConfigureAwait(false) :
+                    await HandleRequest(pipe, status, request).ConfigureAwait(false);
+                var result = Protocol.Parse(reply, replyLimit);
+                state.TryAudit(operation, Protocol.Get(result, "code") as string ?? "success", (int)result["status"]);
+                await Send(pipe, reply).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (request != null) Array.Clear(request, 0, request.Length);
+                if (reply != null) Array.Clear(reply, 0, reply.Length);
+            }
+        }
+
+        private static int GoReplyLimit(PipeRole role, byte[] request)
+        {
+            if (role != PipeRole.OpenCodeRuntime || request == null) return Protocol.MaxReplyBytes;
+            try
+            {
+                var envelope = Protocol.Parse(request);
+                return "opencode_go.infer".Equals(Protocol.Get(envelope, "op")) ? Protocol.MaxGoReplyBytes : Protocol.MaxReplyBytes;
+            }
+            catch { return Protocol.MaxReplyBytes; }
         }
 
         private async Task Send(NamedPipeServerStream pipe, byte[] reply)
@@ -334,6 +407,149 @@ namespace AiRule.Sol.Windows
             finally { if (key != null) Array.Clear(key, 0, key.Length); }
         }
 
+        private async Task<byte[]> HandleOpenCodeProvision(PipeStream pipe, byte[] request)
+        {
+            byte[] key = null;
+            byte[] validationReply = null;
+            try
+            {
+                var envelope = Protocol.Parse(request);
+                string operation = Protocol.Get(envelope, "op") as string;
+                if ("opencode_go.status".Equals(operation)) return OpenCodeGoStatus(envelope);
+                Protocol.Fields(envelope, new[] { "op", "protocol", "account_ref", "expected_version", "credential" });
+                if (!"opencode_go.provision".Equals(operation) || !OpenCodeGo.CredentialProtocol.Equals(Protocol.Get(envelope, "protocol")))
+                    return Protocol.Error("BROKER_PROTOCOL");
+                string accountRef = Protocol.Get(envelope, "account_ref") as string;
+                object rawExpectedVersion = Protocol.Get(envelope, "expected_version");
+                string rawCredential = Protocol.Get(envelope, "credential") as string;
+                if (!(rawExpectedVersion is int) || (int)rawExpectedVersion < 0 || (int)rawExpectedVersion >= 1000 ||
+                    !BrokerState.ValidOpenCodeAccountRef(accountRef)) return Protocol.Error("BROKER_POLICY_DENIED");
+                try { key = OpenCodeGo.CredentialBytes(rawCredential); }
+                catch (Exception) { return Protocol.Error("OPENCODE_GO_CREDENTIAL_INVALID"); }
+
+                int expectedVersion = (int)rawExpectedVersion;
+                int existing = state.ExistingOpenCodeGoProvision(accountRef, expectedVersion, key);
+                if (existing > 0) return OpenCodeGoProvisioned(accountRef, existing);
+
+                validationReply = await CallOpenCodeGoAndWatchPeer(pipe,
+                    cancellation => openCodeGo.ValidateCredential(key, cancellation)).ConfigureAwait(false);
+                var validation = Protocol.Parse(validationReply);
+                Protocol.ValidateReply(validation);
+                if (!true.Equals(Protocol.Get(validation, "ok"))) return (byte[])validationReply.Clone();
+
+                int version = state.ProvisionOpenCodeGoKey(accountRef, expectedVersion, key);
+                state.TryAudit("opencode_go_provision", "validated_persisted", 200);
+                return OpenCodeGoProvisioned(accountRef, version);
+            }
+            catch (BrokerException ex) { return Protocol.Error(ex.Code); }
+            catch (BodyTooLargeException) { return Protocol.Error("BROKER_INPUT_LIMIT"); }
+            catch (InvalidDataException) { return Protocol.Error("BROKER_POLICY_DENIED"); }
+            catch (Exception) { return Protocol.Error("BROKER_STORAGE_UNAVAILABLE"); }
+            finally
+            {
+                if (key != null) Array.Clear(key, 0, key.Length);
+                if (validationReply != null) Array.Clear(validationReply, 0, validationReply.Length);
+            }
+        }
+
+        private byte[] OpenCodeGoStatus(Dictionary<string, object> envelope)
+        {
+            byte[] key = null;
+            try
+            {
+                Protocol.Fields(envelope, new[] { "op", "protocol" }, "credential_ref", "version");
+                if (!"opencode_go.status".Equals(Protocol.Get(envelope, "op")) ||
+                    !OpenCodeGo.CredentialProtocol.Equals(Protocol.Get(envelope, "protocol"))) return Protocol.Error("BROKER_PROTOCOL");
+                bool hasReference = envelope.ContainsKey("credential_ref");
+                bool hasVersion = envelope.ContainsKey("version");
+                if (hasReference != hasVersion) return Protocol.Error("BROKER_POLICY_DENIED");
+                if (!hasReference)
+                    return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
+                        { "ready", true }, { "credential_provisioning", true }, { "provider", "opencode-go" },
+                        { "model", OpenCodeGo.Model }, { "inference_protocol", OpenCodeGo.ChatProtocol },
+                        { "usage_protocol", OpenCodeGo.UsageProtocol }
+                    });
+                string reference = Protocol.Get(envelope, "credential_ref") as string;
+                object rawVersion = Protocol.Get(envelope, "version");
+                if (!(rawVersion is int) || !BrokerState.ValidOpenCodeAccountRef(reference) || (int)rawVersion < 1 || (int)rawVersion > 1000)
+                    return Protocol.Error("BROKER_POLICY_DENIED");
+                OpenCodeGo.ValidateAccountVersion(reference, (int)rawVersion);
+                key = state.OpenCodeGoKey(reference, (int)rawVersion);
+                return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
+                    { "ready", key != null }, { "credential_provisioning", true }, { "provider", "opencode-go" },
+                    { "model", OpenCodeGo.Model }, { "inference_protocol", OpenCodeGo.ChatProtocol },
+                    { "usage_protocol", OpenCodeGo.UsageProtocol }, { "credential_ref", reference }, { "version", rawVersion }
+                });
+            }
+            catch (BrokerException ex) { return Protocol.Error(ex.Code); }
+            catch (InvalidDataException) { return Protocol.Error("BROKER_POLICY_DENIED"); }
+            catch (Exception) { return Protocol.Error("BROKER_STORAGE_UNAVAILABLE"); }
+            finally { if (key != null) Array.Clear(key, 0, key.Length); }
+        }
+
+        private static byte[] OpenCodeGoProvisioned(string accountRef, int version)
+        {
+            return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "ready", true }, { "provider", "opencode-go" }, { "model", OpenCodeGo.Model },
+                { "protocol", OpenCodeGo.CredentialProtocol }, { "credential_ref", accountRef }, { "version", version }
+            });
+        }
+
+        private async Task<byte[]> HandleOpenCodeRuntime(PipeStream pipe, byte[] request)
+        {
+            byte[] key = null;
+            byte[] body = null;
+            try
+            {
+                var envelope = Protocol.Parse(request);
+                string operation = Protocol.Get(envelope, "op") as string;
+                if ("opencode_go.usage".Equals(operation))
+                {
+                    Protocol.Fields(envelope, new[] { "op", "protocol", "credential_ref", "version" });
+                    if (!OpenCodeGo.UsageProtocol.Equals(Protocol.Get(envelope, "protocol"))) return Protocol.Error("BROKER_PROTOCOL");
+                }
+                else if ("opencode_go.infer".Equals(operation))
+                {
+                    Protocol.Fields(envelope, new[] { "op", "protocol", "credential_ref", "version", "session_id", "body" });
+                    if (!OpenCodeGo.ChatProtocol.Equals(Protocol.Get(envelope, "protocol"))) return Protocol.Error("BROKER_PROTOCOL");
+                }
+                else return Protocol.Error("BROKER_PROTOCOL");
+
+                string reference = Protocol.Get(envelope, "credential_ref") as string;
+                object rawVersion = Protocol.Get(envelope, "version");
+                if (!(rawVersion is int) || !BrokerState.ValidOpenCodeAccountRef(reference) || (int)rawVersion < 1 || (int)rawVersion > 1000)
+                    return Protocol.Error("BROKER_POLICY_DENIED");
+                int version = (int)rawVersion;
+                OpenCodeGo.ValidateAccountVersion(reference, version);
+                key = state.OpenCodeGoKey(reference, version);
+                if (key == null) return Protocol.Error("OPENCODE_GO_CREDENTIAL_MISSING");
+
+                if ("opencode_go.usage".Equals(operation))
+                {
+                    state.TryAudit("opencode_go_usage", "reserved");
+                    return await CallOpenCodeGoAndWatchPeer(pipe,
+                        cancellation => openCodeGo.Usage(key, cancellation)).ConfigureAwait(false);
+                }
+
+                string sessionId = Protocol.Get(envelope, "session_id") as string;
+                try { body = OpenCodeGo.ValidateChatRequest(Protocol.Get(envelope, "body"), key, sessionId); }
+                catch (BodyTooLargeException) { return Protocol.Error("BROKER_INPUT_LIMIT"); }
+                catch (Exception) { return Protocol.Error("BROKER_POLICY_DENIED"); }
+                state.TryAudit("opencode_go_inference", "reserved");
+                return await CallOpenCodeGoAndWatchPeer(pipe,
+                    cancellation => openCodeGo.Infer(body, key, sessionId, cancellation)).ConfigureAwait(false);
+            }
+            catch (BrokerException ex) { return Protocol.Error(ex.Code); }
+            catch (BodyTooLargeException) { return Protocol.Error("BROKER_INPUT_LIMIT"); }
+            catch (InvalidDataException) { return Protocol.Error("BROKER_POLICY_DENIED"); }
+            catch (Exception) { return Protocol.Error("BROKER_STORAGE_UNAVAILABLE"); }
+            finally
+            {
+                if (key != null) Array.Clear(key, 0, key.Length);
+                if (body != null) Array.Clear(body, 0, body.Length);
+            }
+        }
+
         private async Task<byte[]> CallAndWatchPeer(PipeStream pipe, byte[] body, byte[] key)
         {
             // A disconnect can interrupt an in-flight API call. The reserved budget still counts the call.
@@ -350,5 +566,25 @@ namespace AiRule.Sol.Windows
                 return await pending.ConfigureAwait(false);
             }
         }
+
+        private async Task<byte[]> CallOpenCodeGoAndWatchPeer(PipeStream pipe, Func<CancellationToken, Task<byte[]>> action)
+        {
+            // Usage validation is read-only. Inference may be billable, so on disconnect
+            // the remote result remains unknown and is never retried by the broker.
+            using (var watch = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+            using (var call = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+            {
+                Task<byte[]> peer = WindowsPipe.Read(pipe, 1, watch.Token);
+                Task<byte[]> pending = action(call.Token);
+                if (await Task.WhenAny(peer, pending).ConfigureAwait(false) == peer) call.Cancel();
+                watch.Cancel();
+                try { await peer.ConfigureAwait(false); }
+                catch (IOException) { }
+                catch (OperationCanceledException) { }
+                return await pending.ConfigureAwait(false);
+            }
+        }
     }
+
+    internal enum PipeRole { Response, Status, Admin, OpenCodeProvision, OpenCodeRuntime }
 }

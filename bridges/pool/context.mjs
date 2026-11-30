@@ -60,8 +60,8 @@ function contextFile(config, reference) {
 // override exists on this production path; the child comes from the helper's
 // own host environment.
 export function issueContext({ config, env = process.env, sessionsRoot = defaultSessionsRoot(), clock = () => new Date(), ttlMs = DEFAULT_TTL_MS, purpose = 'dsh-root-pool' } = {}) {
-  const allowRoot = purpose === 'sol-coordinator';
-  if (!allowRoot && purpose !== 'dsh-root-pool') throw Error('Unsupported local context purpose.');
+  const allowRoot = purpose === 'sol-coordinator' || (purpose === 'dsh-root-pool' && Boolean(config?.runtime_config));
+  if (!['sol-coordinator', 'dsh-root-pool'].includes(purpose)) throw Error('Unsupported local context purpose.');
   const childId = env.CODEX_THREAD_ID;
   if (!childId) throw Error('CODEX_THREAD_ID is unavailable; refusing to guess a root');
   if (!Number.isInteger(ttlMs) || ttlMs < 30_000 || ttlMs > 15 * 60 * 1000) throw Error('context ttl is out of bounds');
@@ -84,8 +84,8 @@ export function issueContext({ config, env = process.env, sessionsRoot = default
 }
 
 export function resolveContext({ config, reference, sessionsRoot = defaultSessionsRoot(), clock = () => new Date(), purpose = 'dsh-root-pool' } = {}) {
-  const allowRoot = purpose === 'sol-coordinator';
-  if (!allowRoot && purpose !== 'dsh-root-pool') throw Error('Unsupported local context purpose.');
+  const allowRoot = purpose === 'sol-coordinator' || (purpose === 'dsh-root-pool' && Boolean(config?.runtime_config));
+  if (!['sol-coordinator', 'dsh-root-pool'].includes(purpose)) throw Error('Unsupported local context purpose.');
   const { dir, file } = contextFile(config, reference);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink()) throw Error('context reference is not a regular local file');

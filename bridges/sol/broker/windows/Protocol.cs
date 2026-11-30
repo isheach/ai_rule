@@ -20,6 +20,11 @@ namespace AiRule.Sol.Windows
         internal const int MaxRequestBytes = MaxInputBytes + 128;
         internal const int MaxResponseBytes = 1200000;
         internal const int MaxReplyBytes = MaxResponseBytes + 512;
+        // OpenCode Go streams are buffered only so the local DSH HTTP adapter can
+        // receive a complete, terminal-checked SSE response over the framed pipe.
+        // Keep this separate from the existing Sol Responses limits.
+        internal const int MaxGoResponseBytes = 8 * 1024 * 1024;
+        internal const int MaxGoReplyBytes = MaxGoResponseBytes * 2 + 4096;
         internal const int MaxOutputTokens = 64000;
         internal const int ApiTimeoutMs = 180000;
         internal const int IoTimeoutMs = 5000;
@@ -39,7 +44,11 @@ namespace AiRule.Sol.Windows
             { "BROKER_FORBIDDEN", 403 }, { "BROKER_PROTOCOL", 400 }, { "BROKER_POLICY_DENIED", 400 },
             { "BROKER_INPUT_LIMIT", 413 }, { "BROKER_CREDENTIAL_MISSING", 503 }, { "BROKER_RATE_LIMITED", 429 },
             { "BROKER_UNAVAILABLE", 503 }, { "BROKER_BUSY", 503 }, { "BROKER_OUTCOME_UNKNOWN", 502 },
-            { "BROKER_STORAGE_UNAVAILABLE", 503 }, { "UPSTREAM_UNSENT", 502 }, { "UPSTREAM_UNKNOWN", 502 }
+            { "BROKER_STORAGE_UNAVAILABLE", 503 }, { "UPSTREAM_UNSENT", 502 }, { "UPSTREAM_UNKNOWN", 502 },
+            { "OPENCODE_GO_VERSION_CONFLICT", 409 }, { "OPENCODE_GO_CREDENTIAL_MISSING", 404 },
+            { "OPENCODE_GO_CREDENTIAL_INVALID", 401 }, { "OPENCODE_GO_UPSTREAM_UNAVAILABLE", 502 },
+            { "OPENCODE_GO_UPSTREAM_UNKNOWN", 502 }, { "OPENCODE_GO_UPSTREAM_REDIRECT", 502 },
+            { "OPENCODE_GO_UPSTREAM_RATE_LIMITED", 429 }, { "OPENCODE_GO_UPSTREAM_REJECTED", 400 }
         };
 
         internal static Dictionary<string, object> Object(object value)
@@ -70,10 +79,15 @@ namespace AiRule.Sol.Windows
 
         internal static Dictionary<string, object> Parse(byte[] bytes)
         {
-            if (bytes.Length == 0 || bytes.Length > MaxReplyBytes) throw new InvalidDataException();
+            return Parse(bytes, MaxReplyBytes);
+        }
+
+        internal static Dictionary<string, object> Parse(byte[] bytes, int maximumBytes)
+        {
+            if (bytes.Length == 0 || bytes.Length > maximumBytes) throw new InvalidDataException();
             Utf8.GetCharCount(bytes); // The IPC and Responses both use strict UTF-8.
             var quotas = new XmlDictionaryReaderQuotas {
-                MaxArrayLength = MaxReplyBytes, MaxDepth = 32, MaxStringContentLength = MaxReplyBytes,
+                MaxArrayLength = maximumBytes, MaxDepth = 48, MaxStringContentLength = maximumBytes,
                 MaxBytesPerRead = 16384, MaxNameTableCharCount = 65536
             };
             using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, quotas))
@@ -130,13 +144,30 @@ namespace AiRule.Sol.Windows
 
         internal static byte[] Encode(object value)
         {
-            var serializer = new JavaScriptSerializer { MaxJsonLength = MaxReplyBytes, RecursionLimit = 32 };
+            return Encode(value, MaxReplyBytes);
+        }
+
+        internal static byte[] Encode(object value, int maximumBytes)
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = maximumBytes, RecursionLimit = 48 };
             return Utf8.GetBytes(serializer.Serialize(value));
         }
 
         internal static byte[] Success(object body, string requestId = null)
         {
             return Reply(new Dictionary<string, object> { { "ok", true }, { "status", 200 }, { "body", body } }, requestId);
+        }
+
+        internal static byte[] SuccessGo(object body)
+        {
+            return Reply(new Dictionary<string, object> { { "ok", true }, { "status", 200 }, { "body", body } }, null, MaxGoReplyBytes);
+        }
+
+        internal static byte[] SuccessGoStream(string body)
+        {
+            return Reply(new Dictionary<string, object> {
+                { "ok", true }, { "status", 200 }, { "body", body }, { "content_type", "text/event-stream" }
+            }, null, MaxGoReplyBytes);
         }
 
         internal static byte[] Error(string code)
@@ -151,9 +182,14 @@ namespace AiRule.Sol.Windows
 
         private static byte[] Reply(Dictionary<string, object> result, string requestId)
         {
+            return Reply(result, requestId, MaxReplyBytes);
+        }
+
+        private static byte[] Reply(Dictionary<string, object> result, string requestId, int maximumBytes)
+        {
             if (requestId != null && RequestId.IsMatch(requestId)) result.Add("request_id", requestId);
-            byte[] bytes = Encode(result);
-            if (bytes.Length > MaxReplyBytes) throw new InvalidDataException();
+            byte[] bytes = Encode(result, maximumBytes);
+            if (bytes.Length > maximumBytes) throw new InvalidDataException();
             return bytes;
         }
 
@@ -164,9 +200,14 @@ namespace AiRule.Sol.Windows
             if (!(ok is bool) || !(status is int)) throw new InvalidDataException();
             if ((bool)ok)
             {
-                Fields(value, new[] { "ok", "status", "body" }, "request_id");
+                Fields(value, new[] { "ok", "status", "body" }, "request_id", "content_type");
                 if ((int)status != 200) throw new InvalidDataException();
-                Object(Get(value, "body"));
+                if (value.ContainsKey("content_type"))
+                {
+                    if (!"text/event-stream".Equals(Get(value, "content_type"))) throw new InvalidDataException();
+                    if (!(Get(value, "body") is string)) throw new InvalidDataException();
+                }
+                else Object(Get(value, "body"));
             }
             else
             {
@@ -174,6 +215,10 @@ namespace AiRule.Sol.Windows
                 string code = Get(value, "code") as string;
                 int expected;
                 if (code == "UPSTREAM_HTTP")
+                {
+                    if ((int)status < 300 || (int)status > 599) throw new InvalidDataException();
+                }
+                else if (code == "OPENCODE_GO_UPSTREAM_HTTP")
                 {
                     if ((int)status < 300 || (int)status > 599) throw new InvalidDataException();
                 }
@@ -192,6 +237,16 @@ namespace AiRule.Sol.Windows
             return key.Length >= 8 && key.Length <= MaxKeyBytes && key.All(value =>
                 (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
                 (value >= '0' && value <= '9') || value == '-' || value == '_' || value == '.');
+        }
+
+        internal static bool ValidOpenCodeGoKey(byte[] key)
+        {
+            if (key == null || key.Length < 8 || key.Length > MaxKeyBytes || key.Length < 7) return false;
+            // OpenCode Console API keys use the documented oc_sk_ prefix. Restrict the
+            // alphabet so the token can never become an HTTP header delimiter.
+            if (Encoding.ASCII.GetString(key, 0, 6) != "oc_sk_") return false;
+            return key.Skip(6).All(value => (value >= 'a' && value <= 'z') ||
+                (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '-' || value == '_');
         }
 
         internal static async Task<byte[]> ReadBounded(Stream stream, int limit, CancellationToken cancellation)

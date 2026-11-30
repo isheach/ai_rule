@@ -11,6 +11,8 @@ import { redact } from '../dsh/core.mjs';
 import { workBuddyDispatchTools, WORKBUDDY_FAILURE } from '../workbuddy/dispatch.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, preferRun, waitForExisting } from '../task-lifecycle.mjs';
 import { PURPOSES, hostHandoff, resolveDispatch } from '../dispatch/policy.mjs';
+import { RuntimeClient, identityFor } from '../runtime/client.mjs';
+import { LIVE, PENDING } from '../runtime/runtime.mjs';
 
 const FAILURE = new Set([...WORKBUDDY_FAILURE, 'schedule_stopped', 'unknown', 'not_accepted']);
 const safeText = value => redact(value).replace(/[A-Za-z]:\\[^\s"']+/g, '<local-path>');
@@ -34,6 +36,8 @@ const contextProperty = {
 const locatorProperties = {
   context: contextProperty,
   idempotencyKey: { type: 'string', description: 'Durable task identity for this root. Preferred lookup key.' },
+  dsfId: { type: 'string', description: 'Stable managed DSF identifier, required when observing another scope.' },
+  controllerEpoch: { type: 'integer', minimum: 0, description: 'Current controller epoch required for a managed cancellation.' },
   taskId: { type: 'string', description: 'Direct task ID only when it is mapped to this same root by a routing decision.' }
 };
 const taskProperties = {
@@ -46,6 +50,8 @@ const taskProperties = {
   capability: { type: 'string', enum: ['default', 'text-only', 'workspace-read', 'workspace-write'], default: 'default' },
   authorizationNote: { type: 'string', maxLength: 2000 },
   sessionId: { type: 'string' },
+  dsfId: { type: 'string', description: 'Stable managed DSF identifier for continuation.' },
+  controllerEpoch: { type: 'integer', minimum: 0, description: 'Required for an existing managed DSF.' },
   workBuddyContinuationKey: { type: 'string', description: 'Continue a recorded WorkBuddy DSF session in this root and workspace, only during a peak in mode 2.' },
   writeScopes: {
     type: 'array', maxItems: 32, items: {
@@ -127,6 +133,14 @@ const tools = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['context'], properties: locatorProperties },
     annotations: { readOnlyHint: false, destructiveHint: true }
   },
+  {
+    name: 'transfer_pool_controller',
+    description: 'Explicitly transfer one managed DSF to another verified Sol session and return its new controller epoch.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'dsfId', 'controllerEpoch', 'targetContext', 'targetSource', 'commandId'],
+      properties: { context: contextProperty, dsfId: locatorProperties.dsfId, controllerEpoch: locatorProperties.controllerEpoch,
+        targetContext: contextProperty, targetSource: { type: 'string', enum: ['subscription', 'api'] }, commandId: { type: 'string' } } },
+    annotations: { readOnlyHint: false }
+  },
   ...workBuddyDispatchTools.map(tool => ({
     ...tool,
     inputSchema: {
@@ -152,6 +166,7 @@ export async function startPoolServer({
   const config = loadPoolConfig(configPath);
   const selectedSchedule = schedule ?? loadSchedule(config.schedule_config);
   const service = new PoolService({ config, schedule: selectedSchedule, allowWriteCli: allowWrite, clock, sessionsRoot });
+  const runtime = config.runtime_config ? new RuntimeClient(config.runtime_config) : null;
   let initialized = false, shuttingDown = false, input = '';
   const inFlight = new Map();
   const send = value => { if (!stdout.destroyed) stdout.write(JSON.stringify(value) + '\n'); };
@@ -164,9 +179,10 @@ export async function startPoolServer({
     const tool = tools.find(item => item.name === name);
     if (!tool) throw Error(`Unknown tool: ${name}`);
     validateArgs(tool, args);
-    let rootId = null;
-    if (args.context !== undefined) rootId = contextFor(args.context).rootId;
-    if (name === 'get_pool_status') return service.status(rootId);
+    const context = args.context !== undefined ? contextFor(args.context) : null;
+    const rootId = context?.rootId;
+    const identity = context && identityFor(context, 'subscription', allowWrite);
+    if (name === 'get_pool_status') return runtime ? runtime.call('status', identity) : service.status(rootId);
     if (!rootId) throw Error('A verified root context is required.');
     if (name === 'resolve_layer_dispatch') {
       return resolveDispatch({
@@ -177,7 +193,24 @@ export async function startPoolServer({
     }
     if (name === 'set_pool_schedule') {
       if (args.scheduleMode === undefined && args.enabled === undefined) throw Error('scheduleMode or enabled is required.');
-      return service.setSchedule(rootId, selectScheduleMode(args.scheduleMode, args.enabled));
+      const mode = selectScheduleMode(args.scheduleMode, args.enabled);
+      return runtime ? runtime.call('setSchedule', identity, { mode }) : service.setSchedule(rootId, mode);
+    }
+    if (name === 'transfer_pool_controller') {
+      if (!runtime) throw Error('Managed runtime setup is required before transferring a DSF.');
+      if (!['api', 'subscription'].includes(args.targetSource)) throw Error('Invalid coordination source.');
+      const targetConfig = args.targetSource === 'api' ? runtime.config.sol?.contextConfig : config;
+      if (!targetConfig) throw Error('The selected target source has no local context configuration.');
+      const target = resolveContext({ config: targetConfig, reference: args.targetContext, sessionsRoot, clock,
+        purpose: args.targetSource === 'api' ? 'sol-coordinator' : 'dsh-root-pool' });
+      return runtime.call('transfer', identity, { dsfId: args.dsfId, controllerEpoch: args.controllerEpoch,
+        target: identityFor(target, args.targetSource), commandId: args.commandId });
+    }
+    const runtimeAction = { get_pool_task: 'get', wait_pool_task: 'wait', cancel_pool_task: 'cancel' }[name];
+    if (runtime && runtimeAction) {
+      const { context: reference, ...query } = args;
+      try { return await runtime.call(runtimeAction, identity, query); }
+      catch (error) { if (error.code !== 'TASK_NOT_FOUND' || runtimeAction === 'cancel') throw error; }
     }
     if (name === 'get_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).get(args.idempotencyKey);
     if (name === 'claim_workbuddy_dsf_dispatch') {
@@ -202,7 +235,17 @@ export async function startPoolServer({
       // This subscription entry executes the default DSH layer only. Native
       // Terra and an explicitly selected WorkBuddy backend are handed to the
       // host's real entries; they are never silently run as DSH.
-      if (plan.layer !== 'coordinator' || plan.executor.backend !== 'dsh') return hostHandoff(plan);
+      if (plan.layer !== 'coordinator' || (plan.executor.backend !== 'dsh' && !(runtime && plan.executor.backend === 'workbuddy-dsf'))) return hostHandoff(plan);
+      if (runtime && plan.executor.backend === 'workbuddy-dsf') task.requestedBackend = 'workbuddy-dsf';
+    }
+    if (runtime) {
+      let result = await runtime.call('submit', identity, task);
+      if (name === 'start_pool_task' || result.replayed) return result;
+      const deadline = Date.now() + (task.timeoutMs ?? DSH_TIMEOUT_MS.default) + 5000;
+      while ((LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline && !shuttingDown) {
+        result = await runtime.call('wait', identity, { taskId: result.task_id, waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) });
+      }
+      return result;
     }
     if (name === 'start_pool_task') {
       const result = await service.submit(rootId, task);

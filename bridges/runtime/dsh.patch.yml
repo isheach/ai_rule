@@ -1,0 +1,31 @@
+# Loaded last for managed headless workers. Only the per-run local capability
+# is available to this process. OpenCode credentials remain inside the broker.
+- id: llm-pi-ai
+  config:
+    providers:
+      opencode-go:
+        api: openai-completions
+        baseURL: !!js process.env.AI_RULE_DSH_PROXY_URL
+        apiKeyEnv: AI_RULE_DSH_PROXY_CAPABILITY
+        retryPolicy:
+          mode: normal
+          maxRetries: 0
+        compat:
+          thinkingFormat: deepseek
+        models:
+          - id: deepseek-v4.1-flash
+- id: agent-default-model
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+    reasoningEffort: max
+- id: credentials
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: tool-web
+  disabled: true

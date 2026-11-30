@@ -109,7 +109,7 @@ export function discoverDsh(explicitEntry) {
 }
 function probe(cli, args) {
   const result = spawnSync(cli.command, [...cli.prefix, ...args], {
-    env: executorEnvironment(), encoding: 'utf8', shell: false, windowsHide: true, timeout: 20000, maxBuffer: 8 * 1024 * 1024
+    env: cli.env ?? executorEnvironment(), encoding: 'utf8', shell: false, windowsHide: true, timeout: 20000, maxBuffer: 8 * 1024 * 1024
   });
   if (result.error || result.status !== 0) throw Error(`DSH probe failed: ${redact(result.error?.message || result.stderr || 'nonzero exit').slice(0, 2000)}`);
   return result.stdout;
@@ -127,8 +127,9 @@ export function preflight(cli) {
   for (const flag of ['--json', '--permission-mode', '--approval-policy']) {
     if (!help.includes(flag)) throw Error(`Installed DSH does not advertise ${flag}; no automatic upgrade is performed.`);
   }
+  const expected = cli.route ?? ROUTE;
   const route = configuredRoute(probe(cli, ['--profile', 'headless', '--dump-config']));
-  for (const key of Object.keys(ROUTE)) if (route[key] !== ROUTE[key]) throw Error(`Headless ${key} mismatch: expected ${ROUTE[key]}, got ${route[key] || '(absent)'}.`);
+  for (const key of Object.keys(expected)) if (route[key] !== expected[key]) throw Error(`Headless ${key} mismatch: expected ${expected[key]}, got ${route[key] || '(absent)'}.`);
   return { version, configured_route: route, actual_provider_attestation: 'not_available', billing_verification: 'not_available' };
 }
 export function validateTask(input, allowWrite = true) {
@@ -178,7 +179,7 @@ export class TaskManager {
   constructor({
     cli, runtime, instance = INSTANCE_DEFAULT, allowWrite = true, check = preflight,
     schedule = null, scheduleDefaultEnabled = Boolean(schedule), scheduleModeForRoot, scheduleEnabledForRoot,
-    clock = () => new Date(), scheduleTickMs = 15000
+    clock = () => new Date(), scheduleTickMs = 15000, onState = null
   } = {}) {
     this.cli = cli;
     this.instance = normalizeInstanceName(instance);
@@ -190,6 +191,7 @@ export class TaskManager {
     this.scheduleModeForRoot = scheduleModeForRoot ?? scheduleEnabledForRoot;
     this.clock = clock;
     this.scheduleTickMs = scheduleTickMs;
+    this.onState = onState;
     this.active = null;
     this.pending = new Map();
     fs.mkdirSync(this.runtime, { recursive: true, mode: 0o700 });
@@ -510,7 +512,7 @@ export class TaskManager {
       const dir = path.join(this.runtime, id);
       fs.mkdirSync(dir, { mode: 0o700 });
       record = { task_id: id, instance: this.instance, instance_id: `dsh:${this.instance}`, runtime: this.runtime, backend: 'dsh', ...verified,
-        requested_route: ROUTE, actual_route: null,
+        requested_route: this.cli.route ?? ROUTE, actual_route: null,
         schedule_at_start: window.enabled ? { mode: window.mode, hard_stop_at: window.hard_stop_at, stop_new_at: window.stop_new_at, timezone: window.timezone, resume_automatically: false } : null,
         session_id: task.sessionId || null, session_resume: Boolean(task.sessionId), session_owner_task_id: sessionOwner?.owner_task_id || null,
         cwd: task.cwd, permission_mode: task.permissionMode, approval_policy: 'never', user_authorization_note: redact(task.authorizationNote || ''),
@@ -525,14 +527,16 @@ export class TaskManager {
       const active = { record, child: null, stopReason: null, finished, finishPromise, scheduleTimer: null, scheduleMode: mode };
       this.active = active;
       this.pending.set(id, finished);
-      const child = spawn(this.cli.command, [...this.cli.prefix, ...dshArgs(task)], {
-        cwd: task.cwd, env: executorEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
+      const executor = this.cli.launch ?? this.cli;
+      const child = spawn(executor.command, [...executor.prefix, ...dshArgs(task)], {
+        cwd: task.cwd, env: this.cli.env ?? executorEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
       });
       active.child = child;
       record.pid = child.pid || null;
       record.status = 'running';
       writeJSON(record.receipt_path, record);
-      let stdout = '', stderr = '', total = 0, sawFinal = false;
+      this.onState?.('running', record);
+      let stdout = '', stderr = '', stderrPrefix = '', total = 0, sawFinal = false;
       const persist = () => writeJSON(record.receipt_path, record);
       const diagnostic = line => { record.diagnostics.push(redact(line).slice(0, 1000)); record.diagnostics = record.diagnostics.slice(-12); };
       const onLine = line => {
@@ -546,13 +550,14 @@ export class TaskManager {
           try {
             this.claimSession(sessionId, id, task.cwd, Boolean(task.sessionId));
             record.session_id = sessionId;
+            this.onState?.('running', record);
           } catch (error) {
             diagnostic(error.message);
             this.cancel(id, 'session_conflict');
             return;
           }
         }
-        if (event.type === 'tool_call') record.native_tool_calls++;
+        if (event.type === 'tool_call') { record.native_tool_calls++; this.onState?.('tools', record); }
         if (event.type === 'error') diagnostic(event.message || event.code || 'DSH error');
         if (event.type === 'final') {
           sawFinal = true;
@@ -573,6 +578,10 @@ export class TaskManager {
         while ((pos = stdout.indexOf('\n')) >= 0) { onLine(stdout.slice(0, pos)); stdout = stdout.slice(pos + 1); }
       });
       child.stderr.on('data', chunk => {
+        if (this.cli.launch && stderrPrefix.length < 512) {
+          stderrPrefix = (stderrPrefix + chunk).slice(0, 512);
+          if (/(?:^|\n)AI_RULE_JOB_CONTAINED_v1\r?\n/.test(stderrPrefix)) record.job_contained = true;
+        }
         stderr += chunk;
         if (stderr.length > 8000) stderr = stderr.slice(-8000);
       });

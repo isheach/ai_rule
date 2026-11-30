@@ -24,6 +24,8 @@ namespace AiRule.Sol.Windows
         internal const string RequestPipe = @"\\.\pipe\AiRuleSolBroker.Response.v1";
         internal const string StatusPipe = @"\\.\pipe\AiRuleSolBroker.Status.v1";
         internal const string AdminPipe = @"\\.\pipe\AiRuleSolBroker.Admin.v1";
+        internal const string OpenCodeProvisionPipe = @"\\.\pipe\AiRuleSolBroker.OpenCode.Provision.v1";
+        internal const string OpenCodeRuntimePipe = @"\\.\pipe\AiRuleSolBroker.OpenCode.Runtime.v1";
         internal static readonly SecurityIdentifier ServiceSid = new SecurityIdentifier("S-1-5-80-2491726543-4042735884-3184637371-1420765198-420171591");
         internal static readonly SecurityIdentifier Administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
 
@@ -85,12 +87,16 @@ namespace AiRule.Sol.Windows
 
         internal static async Task<NamedPipeClientStream> ConnectAuthenticated(bool admin, bool status = false)
         {
+            return await ConnectAuthenticated(admin ? AdminPipe : status ? StatusPipe : RequestPipe, admin).ConfigureAwait(false);
+        }
+
+        internal static async Task<NamedPipeClientStream> ConnectAuthenticated(string path, bool admin = false)
+        {
             using (var identity = WindowsIdentity.GetCurrent())
             {
                 if (identity.User == null || identity.User.Equals(ServiceSid) || identity.IsSystem || HasAdmin(identity) != admin)
                     throw new BrokerException("BROKER_FORBIDDEN");
             }
-            string path = admin ? AdminPipe : (status ? StatusPipe : RequestPipe);
             NamedPipeClientStream pipe = Connect(path);
             try
             {

@@ -2,11 +2,13 @@
 name: multi-agent-dispatch
 description: Coordinate Astra handoffs, direct Terra specialist work, and GPT-6.2 Sol Max collaboration with GPT-6.1 Terra Max or GPT-6 Luna Max. Covers subscription and protected Responses API, default DSH execution, and explicit WorkBuddy DSF, native A, or HY4 alternatives.
 ---
-<!-- ai-rule-managed: 2026-11-23.luna-peer-api-r1 -->
+<!-- ai-rule-managed: 2026-11-30.dsh-runtime-console-r1 -->
 
 # 多代理调度
 
 以当前生效的 AGENTS 为规则。全新独立会话默认订阅 GPT-6.2 Sol Max → DSH/OpenCode Go DSF。WorkBuddy DSF 是显式底层替代（既有模式 2 峰时交接除外）。纯主机操作/验收、写作、绘图或图像生成与识别任务按专家路由交 GPT-6.1 Terra Max。Sol 也可按工作需要调用 Terra 或 GPT-6 Luna Max，三者沿用当前所选的同一来源。按需读取 [DSH 与峰谷设置](references/dsh.md)、[WorkBuddy DSF](references/workbuddy.md)、[HY4](references/hy4.md)、[模式 2 峰时交接](references/workbuddy-peak.md) 或 [Terra 专家入口](references/terra-api.md)。
+
+已启用常驻运行时的宿主按 [DSH 入口与控制权](references/dsh.md#常驻运行时) 附带稳定 DSF 标识和 controller epoch。订阅 Sol 可以由真实宿主直接进入。用户在控制台改日程或账号时，按已有受理回执和新设置的作用域继续。
 
 ## 1. 恢复选择并核实目标
 

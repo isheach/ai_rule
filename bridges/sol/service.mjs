@@ -20,10 +20,10 @@ import {
   runApiTerraTask
 } from '../dispatch.mjs';
 
-const ACTIVE = ['starting', 'running', 'cancelling'];
+const ACTIVE = ['starting', 'running', 'cancelling', 'stopping', 'tools', 'queued', 'wait_quota'];
 const UNKNOWN = ['unknown', 'unknown_after_disconnect', 'workbuddy_claimed', 'workbuddy_pending', ...ACTIVE];
 const ALLOWED_INPUT = ['coordinatorMode', 'idempotencyKey', 'backend', 'purpose', 'goal', 'cwd', 'permissionMode', 'authorizationNote',
-  'constraints', 'contextSummary', 'acceptance', 'timeoutMs', 'capability', 'writeScopes', 'writes', 'commands', 'acceptTerraCharges', 'acceptPeerCharges'];
+  'constraints', 'contextSummary', 'acceptance', 'timeoutMs', 'capability', 'writeScopes', 'writes', 'commands', 'acceptTerraCharges', 'acceptPeerCharges', 'dsfId', 'controllerEpoch'];
 const DEVELOPER = `You are the API Sol coordinator for one user-authorized task. Own the work from planning through final acceptance. Plan from the supplied goal, scope, and acceptance criteria, then delegate via delegate_work. Carry forward the relevant facts, preferences and prior results from contextSummary in your delegation instructions. Inspect the returned executor evidence against the acceptance criteria and send any necessary revision to the same executor.
 
 Use finish_coordination to give the parent your final verdict and a concise report in the user's language. Accept only when the evidence supports completion under the supplied criteria. Distinguish reported checks from checks you can establish. If a blocker remains after the available in-scope steps, report what was completed, the exact blocker, and any specific decision or authorization needed from the parent.
@@ -136,6 +136,7 @@ function taskRequest(input, config, sanitize) {
     handoff.layer = plan.layer;
   }
   const identity = { ...handoff, requested_timeout_ms: input.timeoutMs ?? null };
+  if (input.dsfId !== undefined) { identity.dsf_id = input.dsfId; identity.controller_epoch = input.controllerEpoch; }
   if (input.acceptPeerCharges === true) identity.accept_peer_charges = true;
   if (purpose !== Purpose.GENERAL) {
     identity.layered_dispatch = {
@@ -166,9 +167,10 @@ async function interruptible(promise, signal) {
 }
 
 export class SolService {
-  constructor({ config, responses, clock, dispatch = {} }) {
+  constructor({ config, responses, clock, dispatch = {}, runtime = null }) {
     this.config = config;
     this.responses = responses;
+    this.runtime = runtime;
     this.journal = new SolJournal(config.stateDir);
     this.pool = new PoolService({ config: config.pool, ...(clock ? { clock } : {}) });
     this.dispatch = {
@@ -207,8 +209,10 @@ export class SolService {
     });
   }
 
-  schedule(rootId) { return this.pool.status(rootId).schedule; }
-  setSchedule(rootId, mode) { return this.pool.setSchedule(rootId, mode).schedule; }
+  schedule(rootId) { return this.runtime ? this.runtime.schedule(rootId) : this.pool.status(rootId).schedule; }
+  async setSchedule(rootId, mode, identity) {
+    return this.runtime ? (await this.runtime.setSchedule(identity, mode)).schedule : this.pool.setSchedule(rootId, mode).schedule;
+  }
   _key(rootId, key) { return `${rootId}:${key}`; }
 
   _view(record, flags = {}) {
@@ -219,7 +223,11 @@ export class SolService {
       const step = uncertainPeer?.steps.at(-1) ?? info.steps.at(-1);
       let observed = null;
       if (step?.schedule_dispatch) {
-        try { observed = this._executorReceipt(this.pool.get(root_id, { idempotencyKey: step.downstream_idempotency_key })); }
+        try {
+          const locator = { idempotencyKey: step.downstream_idempotency_key };
+          const downstream = this.runtime ? this.runtime.get({ scope: root_id, session_id: root_id, source: 'api' }, locator) : this.pool.get(root_id, locator);
+          observed = this._executorReceipt(downstream);
+        }
         catch { /* no proved safe outcome */ }
       }
       return { ...info, status: 'unknown_after_disconnect', owner: false, observed_executor: observed,
@@ -250,7 +258,7 @@ export class SolService {
     return { ...await this.wait(rootId, key, taskId, 10000), cancel_requested: true };
   }
 
-  async start(rootId, input) {
+  async start(rootId, input, runtimeIdentity = null) {
     if (this.closing) throw Error('Coordinator is shutting down.');
     const key = input.idempotencyKey;
     const prior = this.journal.get(rootId, key);
@@ -277,6 +285,10 @@ export class SolService {
       return this._view(record, { replayed: true });
     };
     if (prior) return replay(prior);
+    if (input.dsfId !== undefined || input.controllerEpoch !== undefined) {
+      if (!this.runtime || !runtimeIdentity || !input.dsfId || !Number.isInteger(input.controllerEpoch) || plan?.executor.backend === 'terra') throw Error('Managed DSF continuation requires a verified controller and current epoch.');
+      this.runtime.assertContinuation(runtimeIdentity, input.dsfId, input.controllerEpoch, handoff.cwd, handoff.permissionMode);
+    }
     if (plan?.executor.backend === 'terra') {
       // Terra API is a separately billed route. The user's explicit consent is
       // required before the protected client is constructed or any status or
@@ -322,7 +334,8 @@ export class SolService {
     const availablePeers = input.acceptPeerCharges === true && broker.delegate_peer === true
       ? PEER_NAMES.filter(peer => broker.peer_api?.[peer]?.ready === true)
       : [];
-    const active = { rootId, key, handoff, record, availablePeers, signal: new AbortController(), deadline: Date.now() + timeoutMs, stopReason: null, buddy: null };
+    const active = { rootId, key, handoff, record, availablePeers, runtimeIdentity,
+      ...(input.dsfId ? { runtimeDsfId: input.dsfId, controllerEpoch: input.controllerEpoch } : {}), signal: new AbortController(), deadline: Date.now() + timeoutMs, stopReason: null, buddy: null };
     this.active.set(activeKey, active);
     const timer = setTimeout(() => this._stop(active, 'timed_out'), timeoutMs);
     active.done = this._coordinate(active).catch(() => {
@@ -467,7 +480,9 @@ export class SolService {
     const finalReason = typeof receipt.final_reason === 'string' ? receipt.final_reason : receipt.final_reason?.kind;
     return {
       status: result.status, backend: result.backend, task_id: cleanId(result.task_id, sanitize),
-      session_id: cleanId(receipt.session_id, sanitize), instance: cleanId(receipt.instance, sanitize),
+      session_id: cleanId(receipt.session_id, sanitize),
+      ...(result.dsf_id ? { dsf_id: cleanId(result.dsf_id, sanitize), controller_epoch: result.controller_epoch, binding: result.binding } : {}),
+      instance: cleanId(receipt.instance, sanitize),
       exit_code: Number.isInteger(receipt.exit_code) ? receipt.exit_code : null,
       ...(result.backend === 'dsh' ? { requested_route: ROUTE, configured_route: receipt.configured_route ?? null, actual_route: receipt.actual_route ?? null,
         ...(receipt.scope_handling ? { scope_handling: receipt.scope_handling } : {}) } : {}),
@@ -547,8 +562,8 @@ export class SolService {
     }
     const remaining = deadline - Date.now();
     if (remaining < DSH_TIMEOUT_MS.minimum || signal.signal.aborted) throw new ResponsesError('COORDINATION_STOPPED', 'The coordination deadline cannot admit another execution.');
-    const scheduleMode = handoff.backend === 'DSH' ? this.pool.scheduleStatus(rootId).mode : null;
-    if (!previous && scheduleMode !== null && scheduleMode !== record.schedule_at_start) {
+    const scheduleMode = handoff.backend === 'DSH' ? (this.runtime ? record.schedule_at_start : this.pool.scheduleStatus(rootId).mode) : null;
+    if (!this.runtime && !previous && scheduleMode !== null && scheduleMode !== record.schedule_at_start) {
       throw new ResponsesError('SOL_SCHEDULE_CHANGED', 'The root schedule choice changed during planning. No executor has been dispatched.');
     }
     const scope = handoff.writes.length || handoff.writeScopes.length || handoff.commands.length
@@ -563,7 +578,7 @@ export class SolService {
     // directory cannot be changed into a link after the model has planned.
     if (approvedCwd(this.config, task.cwd) !== task.cwd) throw Error('The approved task directory changed after coordination started.');
     if (previous) {
-      if (record.executor_backend === WORKBUDDY_DSF.backend && handoff.backend === 'DSH') task.workBuddyContinuationKey = previous.downstream_idempotency_key;
+      if (!this.runtime && record.executor_backend === WORKBUDDY_DSF.backend && handoff.backend === 'DSH') task.workBuddyContinuationKey = previous.downstream_idempotency_key;
       else task.sessionId = previous.receipt.session_id;
     }
     const step = { call_id: call.id, response_id: record.responses.at(-1).response_id, downstream_idempotency_key: task.idempotencyKey,
@@ -572,7 +587,8 @@ export class SolService {
     record.phase = 'delegating';
     this._save(active);
     let receipt;
-    if (handoff.backend === 'WorkBuddy DSF') receipt = await this._workBuddy(active, task, step);
+    if (this.runtime) receipt = await this._managedDsf(active, task, step, previous);
+    else if (handoff.backend === 'WorkBuddy DSF') receipt = await this._workBuddy(active, task, step);
     else {
       const submitted = await this.pool.submit(rootId, task);
       if (submitted.workbuddy_dispatch) receipt = await this._workBuddy(active, task, step, submitted);
@@ -599,6 +615,34 @@ export class SolService {
     record.phase = 'inspecting';
     this._save(active);
     return receipt;
+  }
+
+  async _managedDsf(active, task, step, previous) {
+    const { rootId, record, handoff, signal } = active;
+    const identity = active.runtimeIdentity ?? active.parent?.runtimeIdentity;
+    if (!identity || identity.scope !== rootId) throw new ResponsesError('CONTROLLER_MISSING', 'The managed DSF requires the verified Sol controller.');
+    const dsfId = previous?.receipt?.dsf_id ?? active.runtimeDsfId;
+    const epoch = previous?.receipt?.controller_epoch ?? active.controllerEpoch;
+    const submitted = this.runtime.submit(identity, {
+      ...task, ...(dsfId ? { dsfId, controllerEpoch: epoch } : {}),
+      ...(handoff.backend === 'WorkBuddy DSF' ? { requestedBackend: 'workbuddy-dsf' } : {})
+    }, record.schedule_at_start);
+    const query = { taskId: submitted.task_id, idempotencyKey: task.idempotencyKey, dsfId: submitted.dsf_id,
+      controllerEpoch: submitted.controller_epoch };
+    record.executor_backend = submitted.backend;
+    step.schedule_dispatch = true;
+    step.executed_via = { service: 'dsh-runtime', method: 'submit', backend: submitted.backend, task_id: submitted.task_id };
+    this._save(active);
+    let result = submitted;
+    while (ACTIVE.includes(result.status)) {
+      const next = await this.runtime.wait(identity, query, WAIT_MS.maximum, signal.signal);
+      if (signal.signal.aborted && ACTIVE.includes(next.status)) {
+        result = submitted.replayed ? next : await this.runtime.cancel(identity, query);
+        break;
+      }
+      result = next;
+    }
+    return this._executorReceipt(result);
   }
 
   async _delegatePeer(active, call) {
