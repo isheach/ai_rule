@@ -18,6 +18,10 @@ namespace AiRule.Sol.Windows
     {
         internal const int MaxInputBytes = 768000;
         internal const int MaxRequestBytes = MaxInputBytes + 128;
+        // OpenCode Go carries a larger chat-completions envelope. Keep its cap
+        // separate so the existing Sol Responses request limit does not change.
+        internal const int MaxGoInputBytes = 2 * 1024 * 1024;
+        internal const int MaxGoRequestBytes = MaxGoInputBytes + 512;
         internal const int MaxResponseBytes = 1200000;
         internal const int MaxReplyBytes = MaxResponseBytes + 512;
         // OpenCode Go streams are buffered only so the local DSH HTTP adapter can
@@ -241,11 +245,14 @@ namespace AiRule.Sol.Windows
 
         internal static bool ValidOpenCodeGoKey(byte[] key)
         {
-            if (key == null || key.Length < 8 || key.Length > MaxKeyBytes || key.Length < 7) return false;
-            // OpenCode Console API keys use the documented oc_sk_ prefix. Restrict the
-            // alphabet so the token can never become an HTTP header delimiter.
-            if (Encoding.ASCII.GetString(key, 0, 6) != "oc_sk_") return false;
-            return key.Skip(6).All(value => (value >= 'a' && value <= 'z') ||
+            if (key == null || key.Length < 8 || key.Length > MaxKeyBytes) return false;
+            // New Console keys use oc_sk_. Permit the older sk- shape for migration;
+            // provisioning still requires a successful official usage request.
+            string token = Encoding.ASCII.GetString(key);
+            int prefixLength = token.StartsWith("oc_sk_", StringComparison.Ordinal) ? 6 :
+                token.StartsWith("sk-", StringComparison.Ordinal) ? 3 : 0;
+            if (prefixLength == 0) return false;
+            return key.Skip(prefixLength).All(value => (value >= 'a' && value <= 'z') ||
                 (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '-' || value == '_');
         }
 
@@ -258,7 +265,7 @@ namespace AiRule.Sol.Windows
                 {
                     int count = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, limit + 1 - (int)body.Length), cancellation).ConfigureAwait(false);
                     if (count == 0) return body.ToArray();
-                    if (body.Length + count > limit) throw new InvalidDataException();
+                    if (body.Length + count > limit) throw new BodyTooLargeException();
                     body.Write(buffer, 0, count);
                 }
             }

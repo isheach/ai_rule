@@ -10,7 +10,8 @@ import { prepareElevation } from '../scripts/sol-setup.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bootstrapPath = 'scripts/sol-broker-elevated.ps1';
 const brokerDirectory = 'bridges/sol/broker/windows';
-const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'Program.cs'];
+const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs',
+  'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs'];
 const read = relative => fs.readFileSync(path.join(repo, relative), 'utf8');
 const elevated = read(bootstrapPath);
 const powershell = process.platform === 'win32'
@@ -125,4 +126,14 @@ test('Windows PowerShell binds existing, fresh and Luna upgrade elevation call s
     assert.equal(result.status, 0, `${name}: ${result.stderr || result.stdout}`);
     assert.deepEqual(JSON.parse(result.stdout.trim()), { ...empty, ...expected }, name);
   }
+});
+
+test('OpenCode Go upgrade selects the protected binary action and rejects mixed role or quota changes', () => {
+  const request = { bundlePath: 'C:\\Temp\\broker-source.json', enableOpenCodeGo: true, allowBriefRestart: true };
+  const upgrade = prepareElevation(sources(), request);
+  assert.match(upgrade.invocation, /-EnableOpenCodeGo -AllowBriefRestart$/);
+  assert.doesNotMatch(upgrade.invocation, / -Install| -SetKey| -Enable(?:Terra|Luna)Api| -RequestsPerHour/);
+  assert.throws(() => prepareElevation(sources(), { ...request, enableLunaApi: true }), /one broker role/);
+  assert.throws(() => prepareElevation(sources(), { ...request, requestsPerHour: 100 }), /does not change quotas/);
+  assert.match(switchParameters('EnableOpenCodeGo'), /ParameterSetName = 'EnableOpenCodeGo'/);
 });

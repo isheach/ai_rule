@@ -27,5 +27,3 @@
   disabled: true
 - id: session-log-deepseek
   disabled: true
-- id: tool-web
-  disabled: true

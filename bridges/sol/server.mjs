@@ -80,7 +80,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     validate(selected, args);
     const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot });
     const { rootId } = contextRecord;
-    const identity = identityFor(contextRecord, 'api');
+    const identity = identityFor(contextRecord, 'api', config.pool.allow_write);
     const { context, idempotencyKey: key, taskId } = args;
     if (name === 'get_sol_coordinator_mode') return service.mode(rootId);
     if (name === 'set_sol_coordinator_mode') return service.setMode(rootId, args.mode);

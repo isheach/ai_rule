@@ -16,7 +16,7 @@ export const accessFile = config => path.join(config.stateDir, 'local-client.jso
 
 function readAccess(config) {
   const value = JSON.parse(fs.readFileSync(accessFile(config), 'utf8'));
-  if (value.schema !== 1 || !primitives.test(value.token) || value.port !== config.port || value.workspace_root !== config.workspaceRoot) {
+  if (value.schema !== 1 || !primitives.test(value.token) || value.port !== config.port || value.workspace_root !== config.workspaceRoot || value.pool_config !== config.poolFile) {
     throw Error('Runtime state belongs to a different port or approved workspace.');
   }
   return value.token;
@@ -25,15 +25,19 @@ function readAccess(config) {
 function localToken(config) {
   fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32' && (fs.statSync(config.stateDir).mode & 0o077)) throw Error('The runtime state directory must be private to its owner.');
+  try { return readAccess(config); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
   const token = randomBytes(32).toString('base64url');
+  const temporary = path.join(config.stateDir, `.access-${randomBytes(12).toString('hex')}`);
   try {
-    fs.writeFileSync(accessFile(config), JSON.stringify({ schema: 1, token, port: config.port,
-      workspace_root: config.workspaceRoot }) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(temporary, JSON.stringify({ schema: 1, token, port: config.port,
+      workspace_root: config.workspaceRoot, pool_config: config.poolFile }) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.linkSync(temporary, accessFile(config));
     return token;
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     return readAccess(config);
-  }
+  } finally { fs.rmSync(temporary, { force: true }); }
 }
 
 export function readRuntimeToken(config) { return readAccess(config); }

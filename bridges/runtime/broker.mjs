@@ -24,8 +24,18 @@ export function openCodeBroker(executable = installedBroker()) {
     });
   };
   return {
-    async ready() { return executable !== null && (await call('status', 'opencode-go-credential', {}, AbortSignal.timeout(12000))).ok === true; },
-    status: (fields, signal) => call('status', 'opencode-go-credential', fields, signal),
+    async ready() {
+      if (!executable) return false;
+      const result = await call('status', 'opencode-go-credential', {}, AbortSignal.timeout(12000));
+      return result.ok === true && result.body?.ready === true && result.body.provider === 'opencode-go'
+        && result.body.credential_provisioning === true && result.body.inference_protocol === 'openai-chat-completions';
+    },
+    async status(fields, signal) {
+      const result = await call('status', 'opencode-go-credential', fields, signal);
+      if (result.ok !== true) return result;
+      if (result.body?.credential_ref !== fields.credential_ref || result.body?.version !== fields.version) return { ok: false, status: 502 };
+      return result.body.ready === true ? { ok: true, status: 200 } : { ok: false, status: 404 };
+    },
     async provision(fields, signal) {
       const response = await call('provision', 'opencode-go-credential', fields, signal);
       return response.ok ? { ok: true, status: response.status, credential_ref: response.body?.credential_ref, version: response.body?.version } : response;

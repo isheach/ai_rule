@@ -37,16 +37,16 @@ namespace AiRule.Sol.Windows
 
         internal async Task<byte[]> ValidateCredential(byte[] key, CancellationToken cancellation)
         {
-            var usage = await GetUsage(key, cancellation).ConfigureAwait(false);
+            var usage = await GetUsage(key, cancellation, true).ConfigureAwait(false);
             return usage;
         }
 
         internal async Task<byte[]> Usage(byte[] key, CancellationToken cancellation)
         {
-            return await GetUsage(key, cancellation).ConfigureAwait(false);
+            return await GetUsage(key, cancellation, false).ConfigureAwait(false);
         }
 
-        private async Task<byte[]> GetUsage(byte[] key, CancellationToken cancellation)
+        private async Task<byte[]> GetUsage(byte[] key, CancellationToken cancellation, bool requireValidMeter)
         {
             bool started = false;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
@@ -77,7 +77,7 @@ namespace AiRule.Sol.Windows
                             byte[] data = await Protocol.ReadBounded(stream, OpenCodeGo.MaxUsageBytes, timeout.Token).ConfigureAwait(false);
                             try
                             {
-                                var usage = OpenCodeGo.ValidateUsage(data, key);
+                                var usage = OpenCodeGo.ValidateUsage(data, key, requireValidMeter);
                                 byte[] reply = Protocol.SuccessGo(usage);
                                 Array.Clear(data, 0, data.Length);
                                 return reply;

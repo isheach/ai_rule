@@ -181,7 +181,7 @@ export async function startPoolServer({
     validateArgs(tool, args);
     const context = args.context !== undefined ? contextFor(args.context) : null;
     const rootId = context?.rootId;
-    const identity = context && identityFor(context, 'subscription', allowWrite);
+    const identity = context && identityFor(context, 'subscription', allowWrite && config.allow_write);
     if (name === 'get_pool_status') return runtime ? runtime.call('status', identity) : service.status(rootId);
     if (!rootId) throw Error('A verified root context is required.');
     if (name === 'resolve_layer_dispatch') {

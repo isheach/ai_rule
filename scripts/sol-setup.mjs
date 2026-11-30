@@ -15,7 +15,8 @@ import { solSetupInputs } from './sol-install.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bootstrapPath = 'scripts/sol-broker-elevated.ps1';
 const brokerDirectory = 'bridges/sol/broker/windows';
-const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs', 'Program.cs'];
+const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs', 'BrokerState.cs', 'Upstream.cs',
+  'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs'];
 const maxRequestsPerHour = 1000;
 export const NEW_INSTALL_REQUESTS_PER_HOUR = 100;
 export const LEGACY_REQUESTS_PER_HOUR = 24;
@@ -142,15 +143,20 @@ export function prepareElevation(sources, options) {
   const bundle = brokerBundle(sources);
   let args;
   let switches;
-  if (options.enableTerraApi && options.enableLunaApi) throw Error('Enable one broker role per upgrade.');
-  if (options.enableTerraApi || options.enableLunaApi) {
+  const upgrades = [options.enableTerraApi, options.enableLunaApi, options.enableOpenCodeGo].filter(Boolean).length;
+  if (upgrades > 1) throw Error('Enable one broker role per upgrade.');
+  if (options.enableOpenCodeGo) {
+    if (options.action || options.setKey || options.requestsPerHour !== undefined) throw Error('OpenCode Go broker support is a separate elevation action and does not change quotas.');
+    args = { BundlePath: options.bundlePath, BundleSha256: hash(bundle) };
+    switches = `-EnableOpenCodeGo${options.allowBriefRestart === true ? ' -AllowBriefRestart' : ''}`;
+  } else if (options.enableTerraApi || options.enableLunaApi) {
     if (options.action || options.setKey) throw Error('An API role upgrade is a separate elevation action.');
     args = { BundlePath: options.bundlePath, BundleSha256: hash(bundle) };
     const enable = options.enableLunaApi ? '-EnableLunaApi' : '-EnableTerraApi';
     const quota = options.requestsPerHour === undefined ? '' : ` -RequestsPerHour ${options.requestsPerHour}`;
     switches = `${enable}${quota}${options.allowBriefRestart === true ? ' -AllowBriefRestart' : ''}`;
   } else {
-    if (options.allowBriefRestart) throw Error('-AllowBriefRestart is accepted only for the reviewed API role elevation.');
+    if (options.allowBriefRestart) throw Error('-AllowBriefRestart is accepted only for the reviewed API role elevation or OpenCode Go broker upgrade.');
     if (options.requestsPerHour !== undefined) throw Error('-RequestsPerHour is accepted only for the reviewed installed-broker quota elevation.');
     args = { BundlePath: options.bundlePath, BundleSha256: hash(bundle), ClientSid: options.clientSid,
       Model: options.model, ReasoningEffort: options.effort };
@@ -199,28 +205,29 @@ async function main(args) {
   }
   if (Number(process.versions.node.split('.')[0]) < 22) throw Error('Windows Sol setup requires Node.js 22 or later.');
   const { values: opts, positionals: [mode, ...extra] } = parseArgs({ args, options, allowPositionals: true });
-  const upgrade = /^(terra|luna)-(plan|elevation)$/.exec(mode ?? '');
+  const upgrade = /^(terra|luna|opencode-go)-(plan|elevation)$/.exec(mode ?? '');
   if (extra.length || (!upgrade && !['plan', 'elevation', 'apply'].includes(mode))) {
     throw Error('Use the reviewed scripts/setup-sol.ps1 entry point.');
   }
   if (opts['allow-brief-restart'] === true && upgrade?.[2] !== 'elevation') {
-    throw Error('-AllowBriefRestart is accepted only with the reviewed API role elevation.');
+    throw Error('-AllowBriefRestart is accepted only for the reviewed API role elevation or OpenCode Go broker upgrade elevation.');
   }
   const requestsPerHour = parseRequestsPerHour(opts['requests-per-hour']);
-  if (requestsPerHour !== undefined && !upgrade) {
-    throw Error('-RequestsPerHour is accepted only with a reviewed API role upgrade.');
+  if (requestsPerHour !== undefined && (!upgrade || upgrade[1] === 'opencode-go')) {
+    throw Error('-RequestsPerHour is accepted only with a reviewed Terra or Luna API role upgrade.');
   }
   if (upgrade) {
     const [, role, action] = upgrade;
-    const operation = role === 'luna' ? 'EnableLunaApi' : 'EnableTerraApi';
+    const opencodeGo = role === 'opencode-go';
+    const operation = opencodeGo ? 'EnableOpenCodeGo' : role === 'luna' ? 'EnableLunaApi' : 'EnableTerraApi';
     for (const name of ['codex-home', 'config', 'workspace', 'model', 'effort', 'dsh-entry', 'fingerprint',
       'client-sid', 'project', 'organization', 'action']) {
-      if (opts[name] !== undefined) throw Error(`The API role upgrade does not accept --${name}.`);
+      if (opts[name] !== undefined) throw Error(`The broker upgrade does not accept --${name}.`);
     }
     if (!path.isAbsolute(opts['program-files'] ?? '')) throw Error('The target Windows Program Files directory is unavailable.');
-    if (action === 'plan' && opts['bundle-path'] !== undefined) throw Error('The API role preview does not write a source bundle.');
+    if (action === 'plan' && opts['bundle-path'] !== undefined) throw Error('The broker upgrade preview does not write a source bundle.');
     if (action === 'elevation' && !path.isAbsolute(opts['bundle-path'] ?? '')) {
-      throw Error('The API role elevation requires an absolute protected transfer path.');
+      throw Error('The broker upgrade elevation requires an absolute protected transfer path.');
     }
     const { revision, sources } = verifyCheckout(opts.revision, opts.git);
     if (action === 'plan') {
@@ -228,22 +235,27 @@ async function main(args) {
       console.log(printableJson({ status: {
         operation, revision, install_root: path.join(opts['program-files'], 'AiRuleSolBroker'),
         source_bundle_sha256: hash(bundle), source_files: brokerFiles,
-        changed_files: ['SolBroker.exe', 'policy.json'], service_registration_changed: false,
+        changed_files: opencodeGo ? ['SolBroker.exe'] : ['SolBroker.exe', 'policy.json'], service_registration_changed: false,
         credential_accessed: false, state_accessed: false, preview_side_effects: false,
         brief_restart: { supported: true, consent_switch: '-AllowBriefRestart', accepted_only_with: `-${operation} -Apply`,
           default: 'refuse-running-service', no_atomic_drain: true, maintenance_window_required: true },
-        quota: {
+        quota: opencodeGo ? { changed: false, preserves: 'all existing broker policy and quotas' } : {
           requested: requestsPerHour ?? null,
           ...installQuotaPreview(), maximum: maxRequestsPerHour, increases_only: true
         },
-        preserves: ['caller_sid', 'model', 'reasoning_effort', 'project', 'organization',
-          role === 'luna' ? 'allow_terra_api' : 'allow_luna_api'],
-        adds: { [`allow_${role}_api`]: true, ...(requestsPerHour === undefined ? {} : { requests_per_hour: requestsPerHour }) }
+        preserves: opencodeGo ? ['policy.json bytes', 'caller_sid', 'model', 'reasoning_effort', 'project', 'organization',
+          'allow_terra_api', 'allow_luna_api', 'requests_per_hour', 'state', 'credential.dpapi', 'rolling quota records', 'audit files']
+          : ['caller_sid', 'model', 'reasoning_effort', 'project', 'organization',
+            role === 'luna' ? 'allow_terra_api' : 'allow_luna_api'],
+        adds: opencodeGo ? { provisioning_pipe: 'configured caller SID only', runtime_pipe: 'configured caller SID only',
+          credential_storage: 'service SID DPAPI immutable versions', model: 'deepseek-v4.1-flash', protocol: 'openai-chat-completions' }
+          : { [`allow_${role}_api`]: true, ...(requestsPerHour === undefined ? {} : { requests_per_hour: requestsPerHour }) }
       } }, 2));
       return;
     }
     const { bundle, encodedCommand } = prepareElevation(sources, {
-      bundlePath: opts['bundle-path'], enableTerraApi: role === 'terra', enableLunaApi: role === 'luna', requestsPerHour,
+      bundlePath: opts['bundle-path'], enableTerraApi: role === 'terra', enableLunaApi: role === 'luna',
+      enableOpenCodeGo: opencodeGo, requestsPerHour,
       allowBriefRestart: opts['allow-brief-restart'] === true
     });
     fs.writeFileSync(opts['bundle-path'], bundle, { flag: 'wx' });

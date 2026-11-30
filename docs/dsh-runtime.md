@@ -5,7 +5,7 @@
 ## 本机准备
 
 1. 获取并核对指定提交。准备 64 位 Windows、Node 22 或更新版本、支持 `--patch` 的 DSH headless，以及 [已批准项目的根池配置](root-pool.md)。新版 DSH 需要支持 `llm-pi-ai` 自定义 OpenAI Chat Completions 路由。常驻运行时为每个 DSF 使用独立的 DSH home 和本地推理代理。 [DSH 配置说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/reference/README.md)
-2. 安装或升级同一 [Windows 凭据 Broker](sol-coordinator.md#windows-安装) 到本修订，保留现有策略、API 角色和配额。Broker 通过独立服务身份保护 OpenCode Go 密钥。普通用户用预先安装的 Broker 与运行时通信。
+2. 安装或升级同一 [Windows 凭据 Broker](sol-coordinator.md#windows-安装) 到本修订，保留现有策略、API 角色和配额。Broker 通过独立服务身份保护 OpenCode Go 密钥。普通用户用预先安装的 Broker 与运行时通信。对已有 Broker 可用 `scripts\setup-sol.ps1 -ExpectedRevision $revision -EnableOpenCodeGo` 预览升级，加 `-Apply` 应用，其中 `$revision` 是已核对的完整 Git 提交。先等在途调用结束。Broker 正在运行时需显式传入 `-AllowBriefRestart`。
 3. 复制 [运行时模板](../config/dsh-runtime.example.json)，填写本机绝对路径。`pool_config` 指向现有根池配置。若也使用 API Sol 或已配置的 WorkBuddy DSF，在运行时配置中加入 `sol_config` 指向已核对的 Sol 配置，该配置需指向同一个根池。可选 `workbuddy_probe_cwd` 取已授权的 WorkBuddy 项目路径。`state_dir` 与批准项目、旧运行目录及会话上下文目录分开。端口默认 `47831`。
 4. 用同一个普通 Windows 用户在 PowerShell 注册 Demand 任务。任务以 InteractiveToken 和 Limited 权限运行，无登录或开机触发器，也没有固定执行时限。Broker 保持独立服务身份。Windows 注销、挂起与管理员停止任务可能影响系统是否保留进程，之后以重新连接状态和原回执为准。
 
@@ -52,7 +52,7 @@ node $runtime migrate --config $config --cutover --retire dsh-opencode-go --code
 | 控制权转交 | `transfer_pool_controller` 或 `transfer_sol_dsf_controller` 校验转入方 `targetContext`、`targetSource`、`controllerEpoch` 和新的 `commandId`。只有一个控制者可继续提交或取消。 |
 | 原聊天已退出 | 本机用户可以用 `takeover --config ... --context ... --source subscription\|api --dsf ... --epoch ...` 授予另一个已核验的 Sol 控制权。导入项初次认领使用 epoch `0`。 |
 
-六槽统计启动中、模型请求、工具阶段、停止中与未知仍可能活动的 DSF。空闲 DSF 和已确认没有在途执行的配额等待项释放槽。请求按提交次序检查，某个固定账号不可用时继续检查后续任务。工作区存在可能冲突的写入或旧 worker 状态未知时等待可核实结果。崩溃重启后，已排队任务可以继续派发，运行中的任务只有得到与原运行版本匹配的停止证据或已核实的机器重启才释放槽。保留旧回执与工作区状态。
+六槽统计启动中、模型请求、工具阶段、停止中与未知仍可能活动的 DSF。空闲 DSF 和已确认没有在途执行的配额等待项释放槽。请求按提交次序检查，某个固定账号不可用时继续检查后续任务。旧 worker 状态未知且工作区重叠时等待可核实结果。崩溃重启后，已排队任务可以继续派发，运行中的任务只有得到与原运行版本匹配的停止证据或已核实的机器重启才释放槽。保留旧回执与工作区状态。
 
 控制权交接使用独立的 controller epoch，并保留运行 epoch、绑定版本与最小接续信息。绑定更新不会重写旧任务的计费归属。已运行的 DSF 进入待换绑时会完成在途请求和工具阶段，拒绝新的模型请求，等 worker 退出并提交本地会话检查点后才原子切换。手动换号后的继续使用本地 DSH 会话的消息历史。远端账号专属响应 ID 由原账号管理。
 

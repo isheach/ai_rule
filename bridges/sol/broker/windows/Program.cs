@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -55,17 +56,19 @@ namespace AiRule.Sol.Windows
                 {
                     using (var stdin = Console.OpenStandardInput())
                     {
-                        Task<byte[]> read = Protocol.ReadBounded(stdin, Protocol.MaxRequestBytes, CancellationToken.None);
+                        Task<byte[]> read = Protocol.ReadBounded(stdin, Protocol.MaxGoRequestBytes, CancellationToken.None);
                         if (await Task.WhenAny(read, Task.Delay(Protocol.IoTimeoutMs)).ConfigureAwait(false) != read)
                             throw new BrokerException("BROKER_PROTOCOL");
                         input = await read.ConfigureAwait(false);
                     }
-                    var envelope = Protocol.Parse(input);
+                    var envelope = Protocol.Parse(input, Protocol.MaxGoRequestBytes);
                     operation = Protocol.Get(envelope, "op") as string;
                     status = "status".Equals(operation);
                     goProvision = "opencode_go.provision".Equals(operation) || "opencode_go.status".Equals(operation);
                     goRuntime = "opencode_go.usage".Equals(operation) || "opencode_go.infer".Equals(operation);
                     if (!status && !goProvision && !goRuntime && !"response".Equals(operation)) throw new InvalidDataException();
+                    if (!goProvision && !goRuntime && input.Length > Protocol.MaxRequestBytes)
+                        throw new BrokerException("BROKER_INPUT_LIMIT");
                     if (status) Protocol.Fields(envelope, new[] { "op" });
                     else if ("response".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "body" });
                     else if ("opencode_go.status".Equals(operation)) Protocol.Fields(envelope, new[] { "op", "protocol" }, "credential_ref", "version");
@@ -74,6 +77,8 @@ namespace AiRule.Sol.Windows
                     else Protocol.Fields(envelope, new[] { "op", "protocol", "credential_ref", "version", "session_id", "body" });
                     replyLimit = "opencode_go.infer".Equals(operation) ? Protocol.MaxGoReplyBytes : Protocol.MaxReplyBytes;
                 }
+                catch (BodyTooLargeException) { throw new BrokerException("BROKER_INPUT_LIMIT"); }
+                catch (BrokerException) { throw; }
                 catch (Exception) { throw new BrokerException("BROKER_PROTOCOL"); }
 
                 string pipePath = status ? WindowsPipe.StatusPipe :
@@ -178,7 +183,7 @@ namespace AiRule.Sol.Windows
     internal sealed class BrokerService : ServiceBase
     {
         private const uint ResponseWorkers = 3;
-        private const uint OpenCodeRuntimeWorkers = 3;
+        private const uint OpenCodeRuntimeWorkers = 9;
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
         private readonly NamedPipeServerStream[] pipes = new NamedPipeServerStream[ResponseWorkers + OpenCodeRuntimeWorkers + 3];
         private Task[] listeners;
@@ -309,7 +314,9 @@ namespace AiRule.Sol.Windows
                     return;
                 }
                 await WindowsPipe.Write(pipe, new[] { Protocol.Hello }, input.Token).ConfigureAwait(false);
-                try { request = await WindowsPipe.ReadFrame(pipe, admin ? Protocol.MaxKeyBytes + 1 : Protocol.MaxRequestBytes, input.Token).ConfigureAwait(false); }
+                int requestLimit = admin ? Protocol.MaxKeyBytes + 1 :
+                    role == PipeRole.OpenCodeProvision || role == PipeRole.OpenCodeRuntime ? Protocol.MaxGoRequestBytes : Protocol.MaxRequestBytes;
+                try { request = await WindowsPipe.ReadFrame(pipe, requestLimit, input.Token).ConfigureAwait(false); }
                 catch (BodyTooLargeException) { request = null; }
             }
 
@@ -339,7 +346,7 @@ namespace AiRule.Sol.Windows
             if (role != PipeRole.OpenCodeRuntime || request == null) return Protocol.MaxReplyBytes;
             try
             {
-                var envelope = Protocol.Parse(request);
+                var envelope = Protocol.Parse(request, Protocol.MaxGoRequestBytes);
                 return "opencode_go.infer".Equals(Protocol.Get(envelope, "op")) ? Protocol.MaxGoReplyBytes : Protocol.MaxReplyBytes;
             }
             catch { return Protocol.MaxReplyBytes; }
@@ -413,7 +420,7 @@ namespace AiRule.Sol.Windows
             byte[] validationReply = null;
             try
             {
-                var envelope = Protocol.Parse(request);
+                var envelope = Protocol.Parse(request, Protocol.MaxGoRequestBytes);
                 string operation = Protocol.Get(envelope, "op") as string;
                 if ("opencode_go.status".Equals(operation)) return OpenCodeGoStatus(envelope);
                 Protocol.Fields(envelope, new[] { "op", "protocol", "account_ref", "expected_version", "credential" });
@@ -501,7 +508,7 @@ namespace AiRule.Sol.Windows
             byte[] body = null;
             try
             {
-                var envelope = Protocol.Parse(request);
+                var envelope = Protocol.Parse(request, Protocol.MaxGoRequestBytes);
                 string operation = Protocol.Get(envelope, "op") as string;
                 if ("opencode_go.usage".Equals(operation))
                 {

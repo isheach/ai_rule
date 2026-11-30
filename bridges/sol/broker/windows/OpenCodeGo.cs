@@ -88,35 +88,44 @@ namespace AiRule.Sol.Windows
             if (body.ContainsKey("response_format")) ValidateJsonValue(body["response_format"], 0);
 
             byte[] normalized;
-            try { normalized = Protocol.Encode(body, Protocol.MaxInputBytes); }
+            try { normalized = Protocol.Encode(body, Protocol.MaxGoInputBytes); }
             catch (InvalidOperationException) { throw new BodyTooLargeException(); }
-            if (normalized.Length > Protocol.MaxInputBytes) { Array.Clear(normalized, 0, normalized.Length); throw new BodyTooLargeException(); }
+            if (normalized.Length > Protocol.MaxGoInputBytes) { Array.Clear(normalized, 0, normalized.Length); throw new BodyTooLargeException(); }
             if (ContainsSecret(normalized, key)) { Array.Clear(normalized, 0, normalized.Length); throw new InvalidDataException(); }
             return normalized;
         }
 
-        internal static Dictionary<string, object> ValidateUsage(byte[] data, byte[] key)
+        internal static Dictionary<string, object> ValidateUsage(byte[] data, byte[] key, bool requireValidMeter)
         {
             if (data == null || data.Length == 0 || data.Length > MaxUsageBytes || key == null) throw new InvalidDataException();
             if (ContainsSecret(data, key)) throw new InvalidDataException();
             var source = Protocol.Parse(data, MaxUsageBytes);
             Protocol.Fields(source, new[] { "usage" });
             var usage = Protocol.Object(source["usage"]);
-            Protocol.Fields(usage, new[] { "rolling", "weekly", "monthly" });
             var result = new Dictionary<string, object>(StringComparer.Ordinal);
+            int validMeters = 0;
             foreach (string meterName in new[] { "rolling", "weekly", "monthly" })
             {
+                if (!usage.ContainsKey(meterName) || usage[meterName] == null) continue;
                 var meter = Protocol.Object(usage[meterName]);
-                Protocol.Fields(meter, new[] { "status", "percent", "resetsAt" });
-                string status = meter["status"] as string;
-                int percent;
-                if ((status != "ok" && status != "rate-limited") || !(meter["percent"] is int) ||
-                    (percent = (int)meter["percent"]) < 0 || percent > 100 || !ValidReset(meter["resetsAt"] as string))
-                    throw new InvalidDataException();
-                result.Add(meterName, new Dictionary<string, object>(StringComparer.Ordinal) {
-                    { "status", status }, { "percent", percent }, { "resetsAt", meter["resetsAt"] }
-                });
+                var projected = new Dictionary<string, object>(StringComparer.Ordinal);
+                object rawStatus = Protocol.Get(meter, "status");
+                string status = rawStatus as string;
+                bool validStatus = status == "ok" || status == "rate-limited";
+                if (validStatus) projected.Add("status", status);
+
+                object rawPercent = Protocol.Get(meter, "percent");
+                bool validPercent = rawPercent is int && (int)rawPercent >= 0 && (int)rawPercent <= 100;
+                if (validPercent) projected.Add("percent", rawPercent);
+
+                object rawReset = Protocol.Get(meter, "resetsAt");
+                string reset = rawReset as string;
+                if (ValidReset(reset)) projected.Add("resetsAt", reset);
+
+                if (validStatus && validPercent) validMeters++;
+                if (projected.Count > 0) result.Add(meterName, projected);
             }
+            if (requireValidMeter && validMeters == 0) throw new InvalidDataException();
             return new Dictionary<string, object>(StringComparer.Ordinal) { { "usage", result } };
         }
 
@@ -156,8 +165,8 @@ namespace AiRule.Sol.Windows
             else if (role != "assistant") throw new InvalidDataException();
             if (message.ContainsKey("name") && !ValidFunctionName(message["name"] as string)) throw new InvalidDataException();
             if (message.ContainsKey("tool_call_id") && !ShortString(message["tool_call_id"], 256)) throw new InvalidDataException();
-            if (message.ContainsKey("refusal") && !ShortString(message["refusal"], Protocol.MaxInputBytes)) throw new InvalidDataException();
-            if (message.ContainsKey("reasoning_content") && !ShortString(message["reasoning_content"], Protocol.MaxInputBytes)) throw new InvalidDataException();
+            if (message.ContainsKey("refusal") && !ShortString(message["refusal"], Protocol.MaxGoInputBytes)) throw new InvalidDataException();
+            if (message.ContainsKey("reasoning_content") && !ShortString(message["reasoning_content"], Protocol.MaxGoInputBytes)) throw new InvalidDataException();
             if (message.ContainsKey("tool_calls"))
             {
                 object[] calls = Protocol.Array(message["tool_calls"]);
@@ -181,7 +190,7 @@ namespace AiRule.Sol.Windows
         {
             if (content is string)
             {
-                if (((string)content).Length > Protocol.MaxInputBytes) throw new BodyTooLargeException();
+                if (((string)content).Length > Protocol.MaxGoInputBytes) throw new BodyTooLargeException();
                 return;
             }
             object[] parts = Protocol.Array(content);
@@ -190,7 +199,7 @@ namespace AiRule.Sol.Windows
             {
                 var part = Protocol.Object(rawPart);
                 Protocol.Fields(part, new[] { "type", "text" });
-                if (!"text".Equals(part["type"]) || !ShortString(part["text"], Protocol.MaxInputBytes)) throw new InvalidDataException();
+                if (!"text".Equals(part["type"]) || !ShortString(part["text"], Protocol.MaxGoInputBytes)) throw new InvalidDataException();
             }
         }
 

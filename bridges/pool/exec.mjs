@@ -31,7 +31,7 @@ try {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('request must be an object');
   if (!['run', 'get', 'wait', 'cancel', 'set-schedule'].includes(input.action)) fail('action must be run/get/wait/cancel/set-schedule');
   const runtime = config.runtime_config ? new RuntimeClient(config.runtime_config) : null;
-  const actor = { scope: resolved.rootChatId, session_id: resolved.childId, source: 'subscription', allow_write: !argv.includes('--read-only') };
+  const actor = { scope: resolved.rootChatId, session_id: resolved.childId, source: 'subscription', allow_write: !argv.includes('--read-only') && config.allow_write };
   if (!runtime) service = new PoolService({ config, schedule: loadSchedule(config.schedule_config),
     allowWriteCli: actor.allow_write, clock: () => new Date() });
   const locator = input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : { taskId: input.taskId };

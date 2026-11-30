@@ -8,7 +8,7 @@
   const formatNumber = value => number(value) ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) : '未提供';
   const modeNames = { 1: '模式 1 · 无峰谷', 2: '模式 2 · 峰时 WorkBuddy', 3: '模式 3 · 原峰谷' };
   const stateNames = { active: '活动', running: '运行中', tools: '执行工具', starting: '启动中', idle: '闲置', unknown: '待确认', 'unknown-live': '状态待确认', queued: '排队中', wait_quota: '等待额度', stopping: '停止中', stopped: '已停止', completed: '已完成', cancelled: '已取消', timed_out: '已超时', failed: '失败', refused: '已拒绝', not_accepted: '未受理', schedule_stopped: '峰谷停止' };
-  const quotaNames = { ok: '正常', ready: '就绪', stale: '数据过期', 'rate-limited': '额度或请求受限', unavailable: '不可用', unverified: '未验证', 'invalid-key': '密钥无效', 'no-entitlement': '无订阅权限', 'balance-blocked': '余额计费已阻止' };
+  const quotaNames = { ok: '正常', ready: '额度可用', stale: '数据过期', 'rate-limited': '额度或请求受限', unavailable: '不可用', unverified: '未验证', 'invalid-key': '密钥无效', 'no-entitlement': '无订阅权限', 'balance-blocked': '余额计费已阻止' };
   const phaseNames = { unrestricted: '无峰谷限制', peak: '峰时', prepeak: '峰前', offpeak: '谷时' };
   const reasonNames = { 'calendar-unavailable': '峰谷日历不可用', 'workbuddy-unavailable': 'WorkBuddy 未就绪', 'hy4-unavailable': 'HY4 未就绪' };
   const windowNames = { rolling: '滚动窗口', weekly: '本周', monthly: '本月' };

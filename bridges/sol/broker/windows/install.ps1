@@ -15,16 +15,19 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
     [Parameter(Mandatory, ParameterSetName = 'EnableTerraApi')][switch]$EnableTerraApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableLunaApi')][switch]$EnableLunaApi,
+    [Parameter(Mandatory, ParameterSetName = 'EnableOpenCodeGo')][switch]$EnableOpenCodeGo,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
     [Parameter(ParameterSetName = 'EnableTerraApi')][ValidateRange(1, 1000)][int]$RequestsPerHour,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
+    [Parameter(ParameterSetName = 'EnableOpenCodeGo')]
     [Parameter(ParameterSetName = 'EnableTerraApi')][switch]$AllowBriefRestart
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'Use a 64-bit PowerShell process.' }
-if ($PSCmdlet.ParameterSetName -in @('EnableTerraApi', 'EnableLunaApi') -and -not ($EnableTerraApi -or $EnableLunaApi)) {
+if ($PSCmdlet.ParameterSetName -in @('EnableTerraApi', 'EnableLunaApi', 'EnableOpenCodeGo') -and
+    -not ($EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo)) {
     throw 'Select the installed broker role to enable.'
 }
 $quotaRequested = $PSBoundParameters.ContainsKey('RequestsPerHour')
@@ -456,7 +459,7 @@ function Remove-KnownFiles {
     [IO.Directory]::Delete($root, $false)
 }
 
-function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna')][string]$Role, [switch]$SetQuota, [int]$RequestsPerHour) {
+function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna', 'OpenCodeGo')][string]$Role, [switch]$SetQuota, [int]$RequestsPerHour) {
     $setupMutex = $null
     $ownsSetupMutex = $false
     try {
@@ -473,21 +476,25 @@ function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna')][string]$Role, [swit
         Assert-ProtectedPath $policyFile
         $serviceBefore = Get-BrokerServiceSnapshot
         $currentPolicy = Read-InstalledBrokerPolicy
-        $policyField = 'allow_{0}_api' -f $Role.ToLowerInvariant()
-        $property = $currentPolicy.Value.PSObject.Properties[$policyField]
-        $enableField = if ($null -eq $property -or $property.Value -eq $false) { $policyField } else { '' }
+        $policyField = if ($Role -eq 'OpenCodeGo') { $null } else { 'allow_{0}_api' -f $Role.ToLowerInvariant() }
+        $property = if ($policyField) { $currentPolicy.Value.PSObject.Properties[$policyField] } else { $null }
+        $enableField = if ($Role -eq 'OpenCodeGo') { '' } elseif ($null -eq $property -or $property.Value -eq $false) { $policyField } else { '' }
         $changeQuota = $SetQuota -and ($RequestsPerHour -ne $currentPolicy.RequestsPerHour)
         if ($SetQuota -and $RequestsPerHour -lt $currentPolicy.RequestsPerHour) {
             throw ("The requested hourly quota {0} is below the installed quota {1}. This operation only raises the bound; no production file was written and the service was not stopped or started." -f
                 $RequestsPerHour, $currentPolicy.RequestsPerHour)
         }
-        if (-not $enableField -and -not $changeQuota) {
-            Write-Output ("The installed broker already has {0} API enabled and requests_per_hour {1}. No production file was written and the service was not stopped or started (state: {2}, PID {3})." -f
-                $Role, $currentPolicy.RequestsPerHour,
-                $serviceBefore.State, $serviceBefore.ProcessId)
-            return
+        if ($Role -ne 'OpenCodeGo') {
+            if (-not $enableField -and -not $changeQuota) {
+                Write-Output ("The installed broker already has {0} API enabled and requests_per_hour {1}. No production file was written and the service was not stopped or started (state: {2}, PID {3})." -f
+                    $Role, $currentPolicy.RequestsPerHour,
+                    $serviceBefore.State, $serviceBefore.ProcessId)
+                return
+            }
         }
-        $operation = if ($enableField -and $changeQuota) { "$Role API and hourly quota" } elseif ($enableField) { "$Role API" } else { 'hourly quota' }
+        $operation = if ($Role -eq 'OpenCodeGo') { 'OpenCode Go credential/runtime broker support' }
+            elseif ($enableField -and $changeQuota) { "$Role API and hourly quota" }
+            elseif ($enableField) { "$Role API" } else { 'hourly quota' }
 
         $upgradeDirectory = Join-Path $parent ('AiRuleSolBroker-upgrade-' + [Guid]::NewGuid().ToString('N'))
         $backupDirectory = Join-Path $upgradeDirectory 'backup'
@@ -543,8 +550,20 @@ function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna')][string]$Role, [swit
             Assert-ProtectedPath $candidateExe
             $candidateExeHash = Get-BrokerFileHash $candidateExe
 
-            $newPolicy = New-BrokerUpgradePolicy $currentPolicy $enableField $changeQuota $RequestsPerHour
-            [IO.File]::WriteAllText($candidatePolicy, $newPolicy.Json, [Text.UTF8Encoding]::new($false))
+            if ($Role -eq 'OpenCodeGo' -and $candidateExeHash -ceq $originalExeHash) {
+                Write-Output ("OpenCode Go credential/runtime broker support is already installed (exe SHA-256 {0}, service state {1}, PID {2}). No production file was written and the service was not stopped or started; existing policy, credential versions, rate records and audit files are unchanged." -f
+                    $originalExeHash, $serviceBefore.State, $serviceBefore.ProcessId)
+                return
+            }
+
+            if ($Role -eq 'OpenCodeGo') {
+                # Preserve the existing policy bytes exactly. OpenCode Go support only
+                # adds fixed broker operations; it does not enable Sol/Terra/Luna APIs.
+                [IO.File]::Copy($policyFile, $candidatePolicy, $false)
+            } else {
+                $newPolicy = New-BrokerUpgradePolicy $currentPolicy $enableField $changeQuota $RequestsPerHour
+                [IO.File]::WriteAllText($candidatePolicy, $newPolicy.Json, [Text.UTF8Encoding]::new($false))
+            }
             Protect-InstalledFile $candidatePolicy $false
             Assert-ProtectedPath $candidatePolicy
             $newPolicyHash = Get-BrokerFileHash $candidatePolicy
@@ -620,7 +639,7 @@ function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna')][string]$Role, [swit
                 throw 'The replaced broker files failed their SHA-256 check.'
             }
             $after = Read-InstalledBrokerPolicy
-            if ($after.Value.PSObject.Properties[$policyField].Value -ne $true) {
+            if ($Role -ne 'OpenCodeGo' -and $after.Value.PSObject.Properties[$policyField].Value -ne $true) {
                 throw ("The installed policy does not enable {0} API after replacement." -f $Role)
             }
             $expectedQuota = if ($changeQuota) { $RequestsPerHour } else { $currentPolicy.RequestsPerHour }
@@ -780,6 +799,10 @@ Require-RealDirectory $parent
 if ($EnableTerraApi -or $EnableLunaApi) {
     $role = if ($EnableLunaApi) { 'Luna' } else { 'Terra' }
     Invoke-BrokerUpgrade -Role $role -SetQuota:$quotaRequested -RequestsPerHour $RequestsPerHour
+    return
+}
+if ($EnableOpenCodeGo) {
+    Invoke-BrokerUpgrade -Role OpenCodeGo
     return
 }
 if ($Uninstall) {

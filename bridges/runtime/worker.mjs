@@ -158,7 +158,7 @@ export class RuntimeWorker {
     const signal = AbortSignal.any([control.abort.signal, AbortSignal.timeout(task.input.timeoutMs)]);
     let sent = false;
     try {
-      const args = await connection.prepare({ ...task.input, idempotencyKey: task.id,
+      const args = await connection.prepare({ ...task.input, capability: task.capability, idempotencyKey: task.id,
         ...(dsf.harness_session_id ? { sessionId: dsf.harness_session_id } : {}) }, signal);
       const receipt = await connection.run(args, signal, () => { sent = true; update('running'); });
       return { status: receipt.status, receipt };

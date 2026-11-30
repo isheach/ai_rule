@@ -457,3 +457,65 @@ test('retirement removes only a recognized redundant registration and keeps its 
   assert.equal(fs.readFileSync(`${configFile}.pre-dsh-runtime.bak`, 'utf8'), fileBefore);
   assert.deepEqual(retireLegacyMcp({ configFile, names: ['dsh-opencode-go'], defaultRepo: repo }), { removed: [], changed: false });
 });
+
+test('configured peak routes run their own protocol adapters without a Go account', async t => {
+  const f = await configs(t);
+  const { sha256File } = await import('../bridges/hy4/manifest.mjs');
+  const runtimeJson = JSON.parse(fs.readFileSync(f.configFile, 'utf8'));
+  const pool = JSON.parse(fs.readFileSync(f.poolFile, 'utf8'));
+  const solFile = path.join(f.root, 'workbuddy-sol.json');
+  const hy4File = path.join(f.root, 'hy4.json');
+  const hy4Profile = path.join(f.root, 'hy4-profile');
+  fs.mkdirSync(hy4Profile);
+  const hy4 = file('./fake-codebuddy-acp.mjs');
+  fs.writeFileSync(hy4File, JSON.stringify({ schema: 1, node_path: process.execPath, cli_entry: hy4, config_dir: hy4Profile,
+    workspace_root: f.workspace, expected_version: '2.184.0', expected_entry_sha256: sha256File(hy4), internet_environment: 'internal' }));
+  fs.writeFileSync(f.poolFile, JSON.stringify({ ...pool, hy4_manifest: hy4File, fallback_authorization_ref: 'runtime-offline-fixture' }));
+  fs.writeFileSync(solFile, JSON.stringify({ state_dir: path.join(f.root, 'optional-coordinator-state'), pool_config: f.poolFile,
+    openai: { model: 'gpt-6.2-sol', reasoning_effort: 'max', credential_source: 'windows-broker' }, workbuddy: {
+      command: process.execPath, cwd: f.workspace, args: [file('./fake-workbuddy-dsf.mjs')],
+      profiles: { 'read-only': 'fixture-read-only' }, arguments: { task: 'task', cwd: 'directory', profile: 'profile', session: 'resumeSession' }
+    } }));
+  fs.writeFileSync(f.configFile, JSON.stringify({ ...runtimeJson, sol_config: solFile }));
+  const d = await startDaemon(loadRuntimeConfig(f.configFile), { broker: f.broker, clock: () => Date.parse('2026-11-30T02:20:00Z') });
+  t.after(() => d.close());
+  const runtime = d.runtime;
+  await eventually(() => runtime.schedule().modes.every(mode => mode.ready));
+  const owner = actor();
+  await command(runtime, 'set-schedule', { scope: 'runtime', mode: 2 });
+  const workbuddy = runtime.submit(owner, task(f.workspace, 'workbuddy-peak'));
+  const wbResult = await runtime.wait(owner, { taskId: workbuddy.task_id }, 6000);
+  assert.deepEqual([wbResult.backend, wbResult.status, wbResult.binding], ['workbuddy-dsf', 'completed', null]);
+  await command(runtime, 'set-schedule', { scope: 'runtime', mode: 3 });
+  const fallback = runtime.submit(owner, task(f.workspace, 'only-authorized-hy4', { capability: 'text-only' }));
+  const hy4Result = await runtime.wait(owner, { taskId: fallback.task_id }, 6000);
+  assert.deepEqual([hy4Result.backend, hy4Result.status, hy4Result.binding], ['hy4', 'completed', null]);
+  assert.equal(f.calls.length, 0);
+});
+
+test('credential confirmation survives an interrupted response without saving key material', async t => {
+  const f = fixture(t);
+  const realProvision = f.broker.provision;
+  let installed;
+  f.broker.provision = async input => {
+    installed = await realProvision(input);
+    throw Error('simulated connection close after broker write');
+  };
+  f.broker.status = async ({ credential_ref, version }) => installed?.credential_ref === credential_ref && installed?.version === version
+    ? { ok: true, status: 200 } : { ok: false, status: 404 };
+  const withStore = () => new DshRuntime({ store: new RuntimeStore(f.stateDir), ...f, workspaceRoot: f.workspace });
+  const started = withStore();
+  await started.readiness();
+  const id = randomUUID();
+  const raw = { id, type: 'save-account', expected_revision: started.state.revision, name: 'a verified version',
+    api_key: fakeSecret, extra_usage_disabled: true };
+  await assert.rejects(started.command(raw), { code: 'CREDENTIAL_UNCONFIRMED' });
+  assert.equal(started.snapshot().accounts.length, 0);
+  assert.equal(fs.readFileSync(path.join(f.stateDir, 'state.json'), 'utf8').includes(fakeSecret), false);
+  await started.close();
+  const reopened = withStore();
+  await reopened.readiness();
+  const [account] = reopened.snapshot().accounts;
+  assert.equal(account.credential_version, 1);
+  assert.deepEqual(await reopened.command(raw), { command_id: id, account_id: account.id });
+});

@@ -245,6 +245,9 @@ export class DshRuntime extends EventEmitter {
     const dsf = own(this.state.dsfs, checkId(dsfId));
     if (!dsf) throw new RuntimeError('DSF_NOT_FOUND', 'DSF is unavailable.', 404);
     requireController(dsf, identity, controllerEpoch);
+    if (values(this.state.tasks).some(task => task.dsf_id === dsfId && (LIVE.has(task.status) || PENDING.has(task.status)))) {
+      throw conflict('DSF_BUSY', 'This DSF has work in progress. Observe or cancel that task before continuing.');
+    }
     if (dsf.cwd !== cwd || (dsf.permission_mode === 'read-only' && permissionMode !== 'read-only')) {
       throw conflict('PERMISSION_CHANGED', 'Continue this DSF within its original approved project and permissions.');
     }
@@ -371,8 +374,7 @@ export class DshRuntime extends EventEmitter {
       if (live.length >= CAPACITY) break;
       if (!PENDING.has(task.status)) continue;
       const dsf = this.state.dsfs[task.dsf_id];
-      if (live.some(other => other.dsf_id === dsf.id || (overlaps(task.cwd, other.cwd)
-        && (other.status === 'unknown-live' || task.permission_mode === 'workspace-write' || other.permission_mode === 'workspace-write')))) continue;
+      if (live.some(other => other.dsf_id === dsf.id || (other.status === 'unknown-live' && overlaps(task.cwd, other.cwd)))) continue;
       if (dsf.pending_binding) continue;
       if (dsf.import_blocked) continue;
       try {
@@ -472,6 +474,7 @@ export class DshRuntime extends EventEmitter {
       if (account && remaining() === null) await this.quota.refresh(account, task.account.version);
       if (!eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
       if (remaining() == null) { control.quotaStop = true; return { status: 429 }; }
+      if (this.state.tasks[task.id].status === 'tools') this.commit(next => { next.tasks[task.id].status = 'running'; });
       try { response = await this.broker.infer({ credential_ref: account.credential_ref, version: task.account.version,
         session_id: dsf.id, protocol, body }, signal); }
       catch { response = { status: 502 }; }
@@ -518,7 +521,9 @@ export class DshRuntime extends EventEmitter {
         if (raw.type === 'rename-dsf') dsf.name = safeName(raw.name);
         else {
           const account = own(next.accounts, checkId(raw.account_id));
-          if (!account?.credential_version || account.extra_usage_disabled !== true || (dsf.backend && dsf.backend !== 'dsh')) {
+          const backend = dsf.backend ?? values(next.tasks).find(task => task.dsf_id === dsf.id
+            && (PENDING.has(task.status) || LIVE.has(task.status)))?.backend;
+          if (!account?.credential_version || account.extra_usage_disabled !== true || (backend && backend !== 'dsh')) {
             throw conflict('ACCOUNT_UNAVAILABLE', 'Select a supported OpenCode Go credential for this DSF.');
           }
           const version = raw.credential_version ?? account.credential_version;
