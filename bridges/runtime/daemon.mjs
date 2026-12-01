@@ -10,6 +10,8 @@ import { DshRuntime } from './runtime.mjs';
 import { RuntimeWorker } from './worker.mjs';
 import { ResponsesClient } from '../sol/responses.mjs';
 import { SolService } from '../sol/service.mjs';
+import { ProviderTasks } from '../provider/tasks.mjs';
+import { DispatchPaths } from '../dispatch/path-store.mjs';
 
 const primitives = /^[A-Za-z0-9_-]{43}$/;
 export const accessFile = config => path.join(config.stateDir, 'local-client.json');
@@ -42,7 +44,7 @@ function localToken(config) {
 
 export function readRuntimeToken(config) { return readAccess(config); }
 
-export async function startDaemon(config, { broker, worker, clock, installMigration, solBroker } = {}) {
+export async function startDaemon(config, { broker, worker, clock, installMigration, solBroker, providerTasks } = {}) {
   const token = localToken(config);
   const http = createRuntimeHttp({ port: config.port, rpcToken: token, clock });
   await new Promise((resolve, reject) => {
@@ -54,10 +56,14 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
   });
   let runtime;
   let sol;
+  let providers;
   try {
     const executable = installedBroker();
     const store = new RuntimeStore(config.stateDir);
+    providers = providerTasks ?? new ProviderTasks({ stateDir: path.join(config.pool.pool_root, 'provider-tasks'), config: config.pool.providers,
+      workspaceRoot: config.workspaceRoot, allowWrite: config.pool.allow_write });
     runtime = new DshRuntime({ store, workspaceRoot: config.workspaceRoot, allowWrite: config.pool.allow_write,
+      providers, paths: new DispatchPaths(config.pool, config.sol?.stateDir ?? config.pool.legacy_sol_state_dir),
       calendar: config.calendar, broker: broker ?? openCodeBroker(executable),
       worker: worker ?? new RuntimeWorker(config, http.proxy, executable), ...(clock ? { clock } : {}) });
     if (installMigration) installMigration(runtime);
@@ -80,6 +86,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     closing ??= (async () => {
       clearInterval(poll); clearInterval(readiness);
       await sol?.close();
+      await providers.close();
       await runtime.close();
       await http.close();
     })();

@@ -1,6 +1,6 @@
 # DSH 根会话池
 
-`dsh-root-pool` 是可选 stdio 服务。它用已验证的宿主会话根分配本机 DSH worker，同一 Sol 可并发派发多个独立任务。注册并加载后，“使用 DSH”按 [DSH 入口选择](../skills/multi-agent-dispatch/references/dsh.md#选择入口) 使用根池。显式选择的传统服务仍通过其注册调用。
+`dsh-root-pool` 是可选 stdio 服务。它用已验证的宿主会话根分配本机 DSH worker，同一 Sol 可并发派发多个独立任务。它也为根会话保存调度路径，接受符合路径的明确 Astra 直派，以及配置后的官方 Gemini 或 Claude CLI 任务。注册并加载后按所选路径使用对应工具。 [DSH 入口选择](../skills/multi-agent-dispatch/references/dsh.md#选择入口) · [路径和官方 CLI](../skills/multi-agent-dispatch/references/dispatch-paths.md)
 
 ## 本机配置和注册
 
@@ -27,6 +27,8 @@ tool_timeout_sec = 3700
 Sol 在自己的宿主 shell 从已注册入口获取短期 opaque `context_ref`，客户端用 `context` 传入。辅助程序读取实际 `CODEX_THREAD_ID` 和 rollout 首行 `session_meta`，沿父链核验根，元数据读取上限 256 KiB。根由受支持的宿主标识确认，包括 `source: "vscode"` 或 `originator: "codex_work_desktop"`。遇到缺失、歧义或循环引用时报告校验失败。服务验证引用的文件、期限及重新解析的宿主父链。 [获取上下文](../skills/multi-agent-dispatch/SKILL.md#获取根会话上下文)
 
 上下文默认有效 5 分钟，从原宿主上下文刷新。引用的用途是路由和根绑定。本机同 OS 账户的进程仍处于同一信任边界。公开工具接收 `context` 与本根任务的键或 ID。每个子进程的控制仍取决于原所有者。
+
+同一根池的 `get_dispatch_path` 读回当前根路径。已验证的原根使用 `set_dispatch_path` 更新后续任务的路径，`hold_dispatch_path` 与 `release_dispatch_path` 覆盖一次原生交接。截止到 Sol 或 Astra 时，执行层任务请求不会创建 DSH worker 或派发 Gemini/Claude。已有任务继续按原键及原入口查询。 [会话设置与一次性覆盖](../skills/multi-agent-dispatch/references/dispatch-paths.md#会话设置与仅本次覆盖)
 
 | 状态 | 归属与处理 |
 |---|---|

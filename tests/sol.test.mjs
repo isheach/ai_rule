@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -288,6 +288,115 @@ test('API Sol calls real pooled DSH, inspects and revises the original session w
   const secondConnection = await f.connect();
   assert.equal((await mode(secondConnection, first)).coordinator_mode, 'subscription');
   assert.equal((await find(secondConnection, first, 'loop')).status, 'completed');
+});
+
+test('Astra to API Sol terminal gives Sol its own text result and rejects unsolicited delegate or peer calls', async t => {
+  const f = await fixture(t, (index, body) => {
+    assert.deepEqual(body.tools.map(tool => tool.name), ['finish_coordination']);
+    return callResult(index, [finish('The answer is 42.'), delegate(), peerCall('terra'), peerCall('gemini')][index - 1]);
+  }, { brokerPolicy: peerPolicy });
+  const peer = await f.connect();
+  const context = f.context();
+  const finishAtSol = { backend: undefined, coordinatorMode: 'api', entryStructure: 'astra', stopAt: 'sol',
+    acceptPeerCharges: true, providerChildren: ['gemini', 'claude'], capability: 'text-only' };
+  const blockedFileWork = await run(peer, task(f, context, 'sol-only-file', { ...finishAtSol, capability: 'workspace-read' }));
+  assert.equal(blockedFileWork.error_code, 'SOL_SELF_CAPABILITY_MISSING');
+  assert.equal(f.requests.length, 0);
+  const completed = await run(peer, task(f, context, 'sol-only-text', finishAtSol));
+  assert.equal(completed.status, 'completed');
+  assert.match(completed.report, /42/);
+  assert.equal(completed.executor_backend, null);
+  assert.deepEqual(completed.steps, []);
+  for (const key of ['unsolicited-dsf', 'unsolicited-terra', 'unsolicited-gemini']) {
+    const refusal = await run(peer, task(f, context, key, finishAtSol));
+    assert.equal(refusal.status, 'blocked');
+    assert.equal(refusal.error_code, 'DISPATCH_PATH_AGENT_DENIED');
+    assert.deepEqual(refusal.steps, []);
+    assert.deepEqual(refusal.peer_results, []);
+  }
+  assert.deepEqual(countRuns(f.dshRuns), []);
+  assert.equal((await peer.call('get_dispatch_path', { context })).dispatch_path.stopAt, 'executor');
+  await peer.call('set_dispatch_path', { context, stopAt: 'astra' });
+  const astra = await run(peer, task(f, context, 'astra-only', { backend: undefined, coordinatorMode: 'api' }));
+  assert.equal(astra.dispatch.coordinator, null);
+  assert.equal(astra.dispatch.executor, null);
+  assert.equal(f.requests.length, 4);
+  const replay = await start(peer, task(f, context, 'sol-only-text', { ...finishAtSol, stopAt: undefined, entryStructure: undefined }));
+  assert.equal(replay.task_id, completed.task_id);
+  assert.equal(replay.replayed, true);
+  assert.equal(f.requests.length, 4);
+});
+
+test('Sol MCP executes a direct local provider without API, preserves the provider session across a revision and supports independent children', async t => {
+  let geminiSession;
+  const f = await fixture(t, (index, body) => {
+    if (index === 1) return callResult(index, delegate('Do the approved work.'));
+    if (index === 2) {
+      const receipt = previousReceipt(body);
+      assert.equal(receipt.backend, 'gemini');
+      geminiSession = receipt.session_id;
+      return callResult(index, delegate('Finish the outstanding check in the original session.'));
+    }
+    if (index === 3) {
+      const receipt = previousReceipt(body);
+      assert.equal(receipt.session_id, geminiSession);
+      assert.equal(receipt.resumed, true);
+      return callResult(index, finish('Gemini evidence accepted.'));
+    }
+    if (index === 4) {
+      const tool = body.tools.find(tool => tool.name === 'delegate_peer');
+      assert.deepEqual(tool.parameters.properties.peer.enum, ['gemini', 'claude']);
+      return callResult(index, peerCall('gemini'));
+    }
+    if (index === 5) {
+      assert.equal(previousReceipt(body).backend, 'gemini');
+      return callResult(index, peerCall('claude'));
+    }
+    assert.equal(previousReceipt(body).backend, 'claude');
+    return callResult(index, finish('Both independent child receipts verified.'));
+  });
+  const peer = await f.connect({ SOL_TEST_PROVIDERS: '1' });
+  const context = f.context();
+  for (const name of ['Gemini', 'Claude']) {
+    const request = task(f, context, `direct-${name}`, { backend: name, dispatchVia: 'entry' });
+    const receipt = await run(peer, request);
+    assert.equal(receipt.status, 'completed', receipt.message);
+    assert.equal(receipt.executor_backend, name.toLowerCase());
+    assert.ok(receipt.executor_receipt.session_id);
+    assert.deepEqual(receipt.responses, []);
+    assert.equal((await start(peer, request)).task_id, receipt.task_id);
+  }
+  assert.equal(f.requests.length, 0);
+  const coordinated = await run(peer, task(f, context, 'astra-sol-gemini', { coordinatorMode: 'api', backend: 'Gemini' }));
+  assert.equal(coordinated.status, 'completed');
+  assert.equal(coordinated.steps[0].receipt.session_id, coordinated.steps[1].receipt.session_id);
+  const children = await run(peer, task(f, context, 'direct-sol-multiple', { coordinatorMode: 'api', entryStructure: 'sol',
+    providerChildren: ['gemini', 'claude'] }));
+  assert.equal(children.status, 'completed');
+  assert.deepEqual(children.peer_results.map(child => child.steps[0].receipt.backend), ['gemini', 'claude']);
+  assert.equal(children.steps.length, 0);
+  assert.deepEqual(countRuns(f.dshRuns), []);
+});
+
+test('the Sol helper and MCP preserve the earlier entry setting without reactivating a legacy Gemini credential route', async t => {
+  const f = await fixture(t, () => assert.fail('read-only dispatch migration must never send a model request'));
+  const dir = path.join(f.config.state_dir, `root-${createHash('sha256').update(rootOne).digest('hex')}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const oldSelection = { schema: 1, root_id: rootOne, entry_structure: 'sol', updated_at: '2026-11-24T00:00:00.000Z' };
+  fs.writeFileSync(path.join(dir, 'entry-structure.json'), JSON.stringify(oldSelection));
+  fs.writeFileSync(f.configPath, JSON.stringify({ ...f.config, antigravity: { credential_source: 'enterprise-adc', binary: '/offline/agy' } }));
+  const peer = await f.connect();
+  const context = f.context();
+  assert.equal((await peer.call('get_sol_entry_structure', { context })).entry_structure, 'sol');
+  assert.equal((await mode(peer, context)).legacy_antigravity, 'ANTIGRAVITY_LEGACY_PROFILE_REQUIRED');
+  const result = spawnSync(process.execPath, [path.join(repo, 'bridges', 'sol', 'cli.mjs'), 'set-dispatch-path', '--config', f.configPath,
+    '--stop-at', 'sol'], { env: { ...process.env, CODEX_HOME: f.codexHome, CODEX_THREAD_ID: rootOne }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const saved = (await peer.call('get_dispatch_path', { context })).dispatch_path;
+  assert.equal(saved.entryStructure, 'sol');
+  assert.equal(saved.stopAt, 'sol');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'entry-structure.json'), 'utf8')), oldSelection);
+  assert.equal(f.requests.length, 0);
 });
 
 test('API Sol calls Terra and Luna under one approved workspace scope and receives their results and usage', async t => {

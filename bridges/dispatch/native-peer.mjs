@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { DSH_TIMEOUT_MS } from '../task-lifecycle.mjs';
+import { allowsAgent } from './path.mjs';
 import {
   DispatchPolicyError, DispatchSource, LUNA_MODEL, LUNA_REASONING_EFFORT, TERRA_MODEL, TERRA_REASONING_EFFORT
 } from './policy.mjs';
@@ -112,7 +113,7 @@ async function runPeer({ request, scope, adapter, signal, idempotencyKey }) {
   return receipt;
 }
 
-export function nativePeerCoordinator(input, { nativeTerra, nativeLuna, signal }) {
+export function nativePeerCoordinator(input, { nativeTerra, nativeLuna, signal }, choice) {
   const scope = parentScope(input);
   const active = new AbortController();
   const ownerSignal = signal ? AbortSignal.any([signal, active.signal]) : active.signal;
@@ -123,6 +124,9 @@ export function nativePeerCoordinator(input, { nativeTerra, nativeLuna, signal }
       if (!accepting) throw new DispatchPolicyError('DISPATCH_NATIVE_PEER_CLOSED', 'The original Sol coordinator has already returned.');
       if (!scope) throw new DispatchPolicyError('DISPATCH_NATIVE_PEER_SCOPE', 'The native peer requires a verified parent cwd, permission mode, key and task budget.');
       const request = peerRequest(value);
+      if (!allowsAgent(choice, request.peer)) {
+        throw new DispatchPolicyError('DISPATCH_PATH_AGENT_DENIED', `The selected call path does not allow ${request.peer}.`);
+      }
       const fingerprint = JSON.stringify(request);
       const prior = requests.get(request.idempotencyKey);
       if (prior) {

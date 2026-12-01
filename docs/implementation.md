@@ -6,8 +6,10 @@
 |---|---|
 | `bridges/dsh/` | stdio MCP 管理本机 DSH 子进程、回执、锁、预算和日历。调用已安装的 DSH headless。 |
 | `bridges/pool/` | 为经宿主证据确认的根会话配置 worker、路由和容量，保留本根会话与任务归属。 |
+| `bridges/dispatch/path.mjs` 和 `path-store.mjs` | 验证入口、截止层、派发方和允许代理，按已验证根管理持久设置和原生交接 hold。 |
 | `bridges/sol/` | 本机协调 MCP、Responses 工具循环及执行结果验收。Sol 可按父任务授权调用 Terra 或 Luna，三者共用受保护代理。 |
-| `bridges/dispatch/native-peer.mjs` | 订阅 Sol 的宿主适配入口。冻结父任务范围，在同一来源调用实际 Terra 或 Luna 并保存子任务回执。 |
+| `bridges/dispatch/native-peer.mjs` | 订阅 Sol 的协作适配入口。核对本次路径，冻结父任务范围，在同一来源调用实际 Terra 或 Luna 并保存子任务回执。 |
+| `bridges/provider/` | 调用已配置的官方 `agy` 或 `claude`，按实际 CLI 的会话和事件保存外部任务回执。 |
 | `bridges/workbuddy/` | 模式 2 交接记录及可选 DSF 项目入口。后者使用锁定的 Tencent Agent SDK 与本机 WorkBuddy 脚本。 |
 | `bridges/hy4/` | 按本机 manifest 启动已配置的 CodeBuddy ACP，核实 `hy4free` 目录、权限及任务事件。 |
 
@@ -39,6 +41,8 @@ DSH 通过 stdin 接收任务书。桥核对已安装 CLI 能力、headless 配�
 2. **目标机安装**。核实实际 Windows 入口、目标账户与配置路径。确认安装预览、应用和 `--verify` 的结构输出，检查 `rules_current: true` 及所装入口的结构结果。云端工具先完成可执行的源码和离线工作。有目标机操作时，以实际入口的调用结果证明安装及服务状态。
 3. **实际宿主就绪**。按所用 Codex 宿主支持的方式加载注册，由真实 Sol 核实执行服务及其模型、工作目录、权限和实例。API Sol 分别记录普通用户的 `broker-status` 和实际会话的 `get_sol_coordinator_mode`。可在实际派发前完成这些检查。
 4. **真实调用**。用下一项获准的任务核对协调者、实际工具发起者、执行者的原生工具结果、退出码或真实终态，以及原回执。API Sol 的上游验证需要付费调用授权。DSH 的路由配置、ACP 的目录价和 API Responses 的模型回执分别按实际证据报告。服务端实际计费或额度归属以账单为准。
+
+路径验收使用一个新任务验证到 Sol 为止的实际行为，再核对用户选择的 Astra 直派或 Sol 派发。验证当前根的持久设置与一次性 hold 释放后的读回，保留一项已受理任务的原回执作为归属证据。外部 CLI 源码与 mock 可验证分派、事件解析、拒绝和恢复合同。正式启用前，在目标机用实际登录的 CLI 和已批准任务核对运行终态。 [行为验收](session-modes.md#行为验收)
 
 既有验收记录包含 Windows 临时标准 stdio 中的同根 DSH 文件任务、两个传统 DSH 实例的并行，以及官方 ACP HY4 的原生读、创建、编辑与一次已授权命令。模式 2 的领取和回填已有离线 stdio fixture 覆盖。各机器的注册、真实宿主调用归属及本机凭据、权限和续跑仍以该机器的验收结果为准。 [根池验证](root-pool.md#验证) · [HY4 验证](codebuddy-acp.md#验证)
 

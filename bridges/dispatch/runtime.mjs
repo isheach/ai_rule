@@ -13,6 +13,9 @@ import {
   Backend,
   DispatchSource,
   DispatchPolicyError,
+  LOCAL_PROVIDERS,
+  SOL_MODEL,
+  SOL_REASONING_EFFORT,
   TERRA_MODEL,
   TERRA_REASONING_EFFORT,
   hostHandoff,
@@ -21,6 +24,7 @@ import {
 import { createProtectedTerraClient } from '../terra/protected.mjs';
 import { ACTION_TOOL, CONFIRM_TOOL, FINISH_TOOL } from '../terra/client.mjs';
 import { nativePeerCoordinator } from './native-peer.mjs';
+import { allowsAgent } from './path.mjs';
 
 const MAX_PROMPT_BYTES = 60000;
 const ACTION_NAMES = Object.freeze({
@@ -439,8 +443,13 @@ export async function runNativeTerraTask({ plan, prompt, nativeTerra = null, tas
   });
 }
 
-function solCoordinatorFor(options) {
-  const candidate = options.coordinator ?? options.solCoordinator ?? options.nativeSol ?? options.sol ?? null;
+function solCoordinatorFor(plan, options) {
+  const direct = plan.source === DispatchSource.SUBSCRIPTION && plan.dispatch_path.entryStructure === 'sol';
+  const candidate = direct ? options.nativeDirectSol : options.coordinator ?? options.solCoordinator ?? options.nativeSol ?? options.sol ?? null;
+  if (direct && (typeof candidate?.coordinate !== 'function' || candidate.identity?.role === 'astra')) {
+    throw blocked(plan, candidate?.identity?.role === 'astra' ? 'DISPATCH_DIRECT_SOL_ASTRA_CALLER' : 'DISPATCH_DIRECT_SOL_UNAVAILABLE',
+      'Direct Sol requires the host’s own Sol entry and an authorized caller.');
+  }
   if (candidate === null || candidate === undefined) return null;
   if (!isObject(candidate) || typeof candidate.coordinate !== 'function') {
     throw new DispatchBlockedError('DISPATCH_COORDINATOR_INVALID',
@@ -450,9 +459,10 @@ function solCoordinatorFor(options) {
   return candidate;
 }
 
-function executorFor(plan, options) {
-  const name = plan.executor.backend === Backend.WORKBUDDY_DSF ? 'workbuddy' : 'dsh';
-  const adapter = options[name] ?? options[plan.executor.backend];
+function executorFor(plan, options, isOpen) {
+  const { backend } = plan.executor;
+  const name = backend === Backend.WORKBUDDY_DSF ? 'workbuddy' : backend;
+  const adapter = options[name] ?? options[backend];
   if (!adapter) {
     throw new DispatchBlockedError('DISPATCH_EXECUTOR_UNAVAILABLE',
       `No ${plan.executor.label} adapter was supplied to the Sol coordinator; no backend was substituted.`,
@@ -467,8 +477,10 @@ function executorFor(plan, options) {
     label: plan.executor.label,
     model: plan.executor.model,
     reasoning_effort: plan.executor.reasoning_effort,
-    adapter,
-    submit(request) { return call.call(adapter, request); }
+    submit(request) {
+      if (!isOpen() || options.signal?.aborted) throw blocked(plan, 'DISPATCH_EXECUTOR_CLOSED', 'This dispatch has ended.');
+      return call.call(adapter, request);
+    }
   });
 }
 
@@ -476,14 +488,16 @@ async function runGeneralCoordinator(plan, input, options) {
   // The generic public route must invoke a real Sol coordinator adapter before
   // any DSF adapter. The coordinator receives the selected backend handle and
   // alone decides when to call it; this runtime never calls DSF directly here.
-  const coordinator = solCoordinatorFor(options);
+  const coordinator = solCoordinatorFor(plan, options);
   if (!coordinator) {
     throw new DispatchBlockedError('DISPATCH_COORDINATOR_MISSING',
-      `The ${plan.source} general route requires a real Sol coordinator adapter; no ${plan.executor.label} execution was invoked directly.`,
+      `The ${plan.source} route requires a real Sol coordinator adapter.`,
       { plan, missingAdapters: ['sol_coordinator'] });
   }
-  const backend = executorFor(plan, options);
-  const peers = plan.source === DispatchSource.SUBSCRIPTION ? nativePeerCoordinator(input, options) : null;
+  let open = true;
+  const backend = plan.executor ? executorFor(plan, options, () => open) : null;
+  const peers = plan.source === DispatchSource.SUBSCRIPTION && ['terra', 'luna'].some(peer => allowsAgent(plan.dispatch_path, peer))
+    ? nativePeerCoordinator(input, options, plan.dispatch_path) : null;
   let result;
   let peerResults;
   try {
@@ -496,7 +510,8 @@ async function runGeneralCoordinator(plan, input, options) {
       model: plan.coordinator.model,
       reasoning_effort: plan.coordinator.reasoning_effort,
       coordinator: plan.coordinator,
-      backend,
+      ...(backend ? { backend } : {}),
+      stopAt: plan.dispatch_path.stopAt,
       ...(options.signal ? { signal: options.signal } : {}),
       ...(peers ? { delegatePeer: peers.delegate } : {})
     });
@@ -505,8 +520,16 @@ async function runGeneralCoordinator(plan, input, options) {
         'The Sol coordinator adapter returned no receipt; no backend result was substituted.',
         { plan });
     }
+    if (plan.dispatch_path.entryStructure === 'sol' && plan.source === DispatchSource.SUBSCRIPTION && ['completed', 'finished'].includes(result.status)) {
+      const receipt = result.coordinator_receipt ?? result;
+      if (typeof (receipt.agent_id ?? receipt.task_id) !== 'string' || (receipt.returned_model ?? receipt.model) !== SOL_MODEL
+        || (receipt.returned_reasoning_effort ?? receipt.reasoning_effort) !== SOL_REASONING_EFFORT) {
+        result = { ...result, status: 'blocked', error_code: 'DISPATCH_DIRECT_SOL_EVIDENCE', message: 'The host did not confirm the Sol agent ID, model and reasoning effort.' };
+      }
+    }
     peerResults = await peers?.collect();
   } finally {
+    open = false;
     peers?.close();
   }
   // Preserve actual producer fields. Only the requested labels are added, and
@@ -515,10 +538,11 @@ async function runGeneralCoordinator(plan, input, options) {
     ...result,
     ...(peerResults?.length ? { peer_results: peerResults } : {}),
     dispatch: plan,
-    ...(Object.hasOwn(result, 'selected_backend') ? {} : { selected_backend: plan.executor.backend }),
-    requested_backend: plan.executor.backend,
-    requested_model: plan.executor.model,
-    requested_reasoning_effort: plan.executor.reasoning_effort,
+    entry_structure: plan.dispatch_path.entryStructure,
+    ...(Object.hasOwn(result, 'selected_backend') ? {} : { selected_backend: plan.executor?.backend ?? null }),
+    requested_backend: plan.executor?.backend ?? null,
+    requested_model: plan.executor?.model ?? null,
+    requested_reasoning_effort: plan.executor?.reasoning_effort ?? null,
     requested_coordinator: plan.coordinator
   };
 }
@@ -528,6 +552,17 @@ export async function dispatchLayeredTask(input, options = {}) {
   validatePrompt(input.prompt);
   assertNoRawMedia(input);
   assertNoRawMedia(input.task);
+  if (plan.layer === 'entry') {
+    if (typeof options.nativeAstra?.dispatch !== 'function') return hostHandoff(plan);
+    const result = await options.nativeAstra.dispatch({ plan, prompt: input.prompt, task: input.task ?? null, signal: options.signal });
+    return { ...result, dispatch: plan };
+  }
+  if (plan.layer === 'direct-executor') {
+    if (!LOCAL_PROVIDERS.includes(plan.executor.backend) && !options.dsh && !options.workbuddy) return hostHandoff(plan);
+    const backend = executorFor(plan, options, () => true);
+    const result = await backend.submit({ ...input.task, prompt: input.prompt, signal: options.signal });
+    return { ...result, dispatch: plan };
+  }
   if (plan.layer === 'coordinator') return runGeneralCoordinator(plan, input, options);
   if (plan.source === DispatchSource.API) {
     return runApiTerraTask({

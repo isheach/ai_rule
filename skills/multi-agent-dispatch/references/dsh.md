@@ -1,7 +1,7 @@
-<!-- ai-rule-managed: 2026-11-30.dsh-runtime-console-r1 -->
+<!-- ai-rule-managed: 2026-12-02.dispatch-paths-r1 -->
 # DSH 派发与日程
 
-DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF 执行。A 是原生 Sol 的显式模式；WorkBuddy DSF 是另一个显式底层，仅在用户选择或既有模式 2 峰时交接时使用，不是全新默认或自动回退。
+DSH 是全新会话一般任务的默认执行层，由 GPT-6.2 Sol Max 协调，OpenCode Go DSF 执行。到 Astra 或 Sol 为止的任务直接由该层完成。明确 Astra 直派 DSH 时使用具有已验证上下文的根池。WorkBuddy DSF 用于明确选择或既有模式 2 的合格峰时交接。 [路径字段与示例](dispatch-paths.md)
 
 ## 选择入口
 
@@ -9,12 +9,14 @@ DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF �
 
 | 入口 | 适用情况 | 提交和找回 |
 |---|---|---|
-| `dsh-root-pool` | 订阅 Sol 首选已加载且能验证当前根的根池 | 按 Skill 取得 `context`。用 `run_pool_task` 或 `start_pool_task`。`get/wait/cancel_pool_task` 用原键或归属该根的 `taskId`，引用过期可刷新。 |
-| `dsh-opencode-go` 或 `dsh-opencode-go-<name>` | 订阅 Sol 收到明确服务选择，或本机未启用根池 | 首次或环境变化时读 `get_dsh_bridge_status` 的 `instance`、服务名、runtime 及活动任务。使用 `run/start_dsh_task` 及 `get/wait/cancel_dsh_task`，生命周期工具传原 `taskId`。 |
-| `sol-coordinator` | API Sol 只使用所配根池 | Astra 按 Skill 交接，API Sol 通过同根的下游适配器派发和验收。 |
+| `dsh-root-pool` | 订阅 Sol 的首选入口，也用于明确授权的 Astra 直派 DSH | 按 Skill 取得实际调用者的 `context`。用 `run_pool_task` 或 `start_pool_task`。`get/wait/cancel_pool_task` 用原键或归属该根的 `taskId`，引用过期可刷新。 |
+| `dsh-opencode-go` 或 `dsh-opencode-go-<name>` | 订阅 Sol 收到明确服务选择，或本机未启用根池 | 首次或环境变化时读 `get_dsh_bridge_status` 的 `instance`、服务名、runtime 及活动任务。只在当前路径允许 DSH 时用 `run/start_dsh_task`。生命周期工具 `get/wait/cancel_dsh_task` 传原 `taskId`。 |
+| `sol-coordinator` | API Sol 通过所配根池派发 DSH | Astra 按 Skill 交接，由 API Sol 通过同根派发和验收。收到 `DSF_POOL_REQUIRED` 时使用经验证的根池提交明确的 Astra 直派。 |
 | 已明确配置的独立 ACP 组合入口 | 订阅 Sol 使用该入口既有的显式日历及预准入策略 | `run/start_routed_task` 提交，`get_routed_decision` 读决定，`get/wait/cancel_routed_task` 用原键找回受理任务。 |
 
 同根可并发独立任务，每个任务使用自己的键。传统实例各自串行，宿主可区分的不同实例可以并行。宿主无法区分同名工具时，使用支持的服务器作用域、独立 profile 或报告限制。根池已启用但上下文无法核验时，报告具体阻塞。首次、入口变化或异常时查看本机状态，日常续等无需重复探测。
+
+需要让传统 DSH 服务执行根会话的持久设置和原生 hold 时，在注册中带 `--pool-config` 及同一个根池配置的绝对路径，并在新提交中使用实际宿主签发的根池 `context`。独立注册只能校验本次传入的路径。截止或拒绝后按原路径继续处理。
 
 ## 常驻运行时
 
@@ -30,6 +32,8 @@ DSH 是全新会话的默认底层：GPT-6.2 Sol Max 协调，OpenCode Go DSF �
 - 失联后先找所属根或实例的原回执、锁和进程。传统接口的查询以 task ID 为准。不同实例或非所有者连接不能接管子进程。复制 runtime、拿其他实例的 ID 或清锁重跑会破坏任务归属。
 
 ## `scheduleMode` 如何作用
+
+日程作用于到达 DSH 执行层的任务。模式 2 的峰时交接需要路径允许 WorkBuddy DSF，模式 3 的预准入回退需要路径允许 HY4。Gemini 和 Claude 使用显式指定的各自 CLI 入口。
 
 | 选项 | 谷时 | 峰前十分钟 | 实际峰时 |
 |---|---|---|---|

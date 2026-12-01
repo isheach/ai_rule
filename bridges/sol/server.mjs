@@ -10,6 +10,8 @@ import { ResponsesClient } from './responses.mjs';
 import { SolService } from './service.mjs';
 import { PURPOSES } from '../dispatch.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
+import { PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
+import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const text = { type: 'string' };
@@ -20,6 +22,8 @@ const handoff = {
   ...task, dsfId: text, controllerEpoch: { type: 'integer', minimum: 0 }, coordinatorMode: source, backend: choices(...EXECUTION_BACKENDS), purpose: choices(...PURPOSES), goal: text, cwd: text,
   permissionMode: choices(...EXECUTION_PERMISSIONS), authorizationNote: text, constraints: text, contextSummary: text,
   acceptance: text, acceptTerraCharges: { type: 'boolean', description: 'Explicit billing consent for a specialist API Terra task. Required before the protected Terra client sends a response.' },
+  model: text, sessionId: text, ...PATH_PROPERTIES,
+  providerChildren: { type: 'array', items: choices('gemini', 'claude'), uniqueItems: true, description: 'Explicitly authorized local provider collaborators for independent child work.' },
   acceptPeerCharges: { type: 'boolean', description: 'Explicit billing consent for Sol to call available Terra or Luna collaborators when this API coordination needs one. No calls are made merely by enabling consent.' },
   timeoutMs: { type: 'integer', minimum: DSH_TIMEOUT_MS.minimum, maximum: DSH_TIMEOUT_MS.maximum,
     description: 'Total coordination budget. The local API Sol configuration can impose a lower maximum and defines the default.' },
@@ -34,10 +38,13 @@ const tool = (name, description, properties = {}, required = [], readOnlyHint = 
   annotations: { readOnlyHint }
 });
 const TOOLS = [
+  ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => tool(name, name.replaceAll('_', ' '), properties, required, name === 'get_dispatch_path')),
+  tool('get_sol_entry_structure', 'Read the verified root’s current entry structure.', {}, [], true),
+  tool('set_sol_entry_structure', 'Set only the verified root’s entry structure for future work.', { entryStructure: PATH_PROPERTIES.entryStructure }, ['entryStructure']),
   tool('get_sol_coordinator_mode', 'Read the selected Sol source for this verified Codex root, without an API call.', {}, [], true),
   tool('set_sol_coordinator_mode', 'Set this verified Codex root’s source for future work only, without an API call.', { mode: source }, ['mode']),
   tool('resolve_layer_dispatch', 'Resolve the layered model route for this root without a model call. Omit purpose for general/coordinating work; omit backend to use the purpose default (DSH or Terra).', {
-    purpose: choices(...PURPOSES), backend: choices(...EXECUTION_BACKENDS)
+    purpose: choices(...PURPOSES), backend: choices(...EXECUTION_BACKENDS), ...PATH_PROPERTIES
   }, [], true),
   tool('transfer_sol_dsf_controller', 'Transfer a managed API Sol DSF to another verified Sol session.', { dsfId: text, controllerEpoch: { type: 'integer' }, targetContext: text, targetSource: source, commandId: text }, ['dsfId', 'controllerEpoch', 'targetContext', 'targetSource', 'commandId']),
   tool('get_sol_schedule', 'Read the DSH root pool schedule and current phase.', {}, [], true),
@@ -59,7 +66,7 @@ function validate(tool, args) {
   }
 }
 
-export function startSolServer({ configPath, stdin = process.stdin, stdout = process.stdout, callBroker, clock, sessionsRoot, dispatch = {} } = {}) {
+export function startSolServer({ configPath, stdin = process.stdin, stdout = process.stdout, callBroker, clock, sessionsRoot, dispatch = {}, identifyEntryCaller } = {}) {
   const config = loadSolConfig(configPath);
   discardLegacyEnvironment(config);
   const responses = new ResponsesClient({ config, callBroker });
@@ -81,13 +88,20 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot });
     const { rootId } = contextRecord;
     const identity = identityFor(contextRecord, 'api', config.pool.allow_write);
+    const role = identifyEntryCaller?.(contextRecord);
+    if (['astra', 'sol', 'user', 'host'].includes(role)) identity.role = role;
     const { context, idempotencyKey: key, taskId } = args;
     if (name === 'get_sol_coordinator_mode') return service.mode(rootId);
     if (name === 'set_sol_coordinator_mode') return service.setMode(rootId, args.mode);
+    if (Object.hasOwn(PATH_TOOL_FIELDS, name)) return callPathTool(service.paths, name, contextRecord, args);
+    if (name === 'get_sol_entry_structure' || name === 'set_sol_entry_structure') {
+      const path = name === 'get_sol_entry_structure' ? service.paths.get(rootId) : service.paths.set(rootId, contextRecord.childId, args);
+      return { ...path, entry_structure: path.dispatch_path.entryStructure, entry_structure_source: path.path_source };
+    }
     if (name === 'resolve_layer_dispatch') return service.resolve(rootId, {
       ...(args.purpose === undefined ? {} : { purpose: args.purpose }),
-      ...(args.backend === undefined ? {} : { backend: args.backend })
-    });
+      ...(args.backend === undefined ? {} : { backend: args.backend }), ...pathFields(args)
+    }, contextRecord.childId);
     if (name === 'get_sol_schedule') return runtime ? (await runtime.call('status', identity)).schedule : service.schedule(rootId);
     if (name === 'set_sol_schedule') return runtime ? (await runtime.call('setSchedule', identity, { mode: args.scheduleMode })).schedule : service.setSchedule(rootId, args.scheduleMode);
     if (name === 'transfer_sol_dsf_controller') {
@@ -98,7 +112,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
         target: identityFor(target, args.targetSource), commandId: args.commandId });
     }
     const lifecycle = { get_sol_coordination: 'get', wait_sol_coordination: 'wait', cancel_sol_coordination: 'cancel' }[name];
-    if (runtime && lifecycle && service.journal.get(rootId, key)?.requested_backend !== 'Terra') {
+    if (runtime && lifecycle && !['Terra', 'Antigravity'].includes(service.journal.get(rootId, key)?.requested_backend)) {
       const waitMs = args.waitMs ?? WAIT_MS.default;
       validateWaitMs(waitMs);
       return runtime.call('sol', identity, { action: lifecycle, idempotencyKey: key, taskId, waitMs });
@@ -112,8 +126,11 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     }
     const taskArgs = { ...args };
     delete taskArgs.context;
-    const managed = runtime && (args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra';
-    const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs }) : await service.start(rootId, taskArgs);
+    const original = service.journal.get(rootId, key);
+    const choice = original ? original.dispatch_path : service.paths.resolve(rootId, args, contextRecord.childId);
+    const managed = runtime && !['Terra', 'Antigravity'].includes(original?.requested_backend)
+      && (choice?.stopAt === 'sol' || ((args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra'));
+    const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs }) : await service.start(rootId, taskArgs, identity);
     if (managed && name === 'run_sol_coordination' && started.status === 'running' && !started.replayed) {
       const deadline = Date.now() + started.timeout_ms + 12000;
       let result = started;
@@ -129,7 +146,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     finally { runs.delete(id); }
   }
 
-  async function dispatch(message) {
+  async function dispatchMessage(message) {
     const { id, method, params = {} } = message ?? {};
     if (message?.jsonrpc !== '2.0' || typeof method !== 'string') return error(id, -32600, 'Invalid MCP request.');
     if (id === undefined) {
@@ -152,7 +169,8 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
       const result = await call(params.name, params.arguments ?? {}, id);
       return reply(id, { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
     } catch (cause) {
-      return reply(id, { isError: true, content: [{ type: 'text', text: responses.sanitize(cause.message).slice(0, 2000) }] });
+      return reply(id, { isError: true, content: [{ type: 'text', text: responses.sanitize(cause.message).slice(0, 2000) }],
+        ...(cause.code ? { structuredContent: { error_code: cause.code } } : {}) });
     }
   }
 
@@ -177,7 +195,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
       const line = input.slice(0, end);
       input = input.slice(end + 1);
       if (!line.trim()) continue;
-      try { void dispatch(JSON.parse(line)).catch(() => error(null, -32603, 'MCP request could not be completed.')); }
+      try { void dispatchMessage(JSON.parse(line)).catch(() => error(null, -32603, 'MCP request could not be completed.')); }
       catch { error(null, -32700, 'Invalid MCP JSON.'); }
     }
   });

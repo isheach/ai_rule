@@ -10,6 +10,8 @@ import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { QuotaCollector, credentialKey } from './quota.mjs';
 import { RuntimeError } from './store.mjs';
 import { combineUsage, usageFromResponse } from './usage.mjs';
+import { assertAgentAllowed, dispatchPath, DispatchPathError, PATH_PROPERTIES } from '../dispatch/path.mjs';
+import { LOCAL_PROVIDERS } from '../dispatch/policy.mjs';
 
 export const CAPACITY = 6;
 export const PROVIDER = 'opencode-go';
@@ -61,13 +63,15 @@ const commandFields = {
 };
 
 export class DshRuntime extends EventEmitter {
-  constructor({ store, broker, worker, workspaceRoot, allowWrite = true, calendar, clock = Date.now, freshnessMs } = {}) {
+  constructor({ store, broker, worker, workspaceRoot, allowWrite = true, calendar, clock = Date.now, freshnessMs, paths, providers } = {}) {
     super();
     this.store = store;
     this.broker = broker;
     this.worker = worker;
     this.workspaceRoot = fs.realpathSync.native(workspaceRoot);
     this.allowWrite = allowWrite;
+    this.paths = paths;
+    this.providers = providers;
     this.calendar = calendar;
     this.clock = clock;
     this.managementReady = false;
@@ -195,10 +199,12 @@ export class DshRuntime extends EventEmitter {
         session_id: dsf.id, usage: combineUsage(task.usage ?? []), ...(task.error_code ? { error_code: task.error_code } : {}) } };
   }
 
-  submit(rawIdentity, args, frozenSchedule) {
+  submit(rawIdentity, args, frozenSchedule, frozenPath) {
     if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
     const identity = cleanIdentity(rawIdentity);
     const { dsfId, controllerEpoch, sessionId, requestedBackend, ...input } = args;
+    const choice = frozenPath ?? (this.paths ? this.paths.resolve(identity.scope, input, identity.session_id) : dispatchPath(input));
+    for (const key of Object.keys(PATH_PROPERTIES)) delete input[key];
     if (requestedBackend !== undefined && requestedBackend !== 'workbuddy-dsf') throw new RuntimeError('BACKEND_INVALID', 'This managed executor route is unavailable.');
     if (input.workBuddyContinuationKey !== undefined) throw conflict('CONTINUATION_UNAVAILABLE', 'Use the stable managed WorkBuddy DSF identifier and controller epoch.');
     const id = dsfId ?? sessionId;
@@ -213,6 +219,11 @@ export class DshRuntime extends EventEmitter {
       if (prior.request_hash !== requestHash) throw conflict('TASK_KEY_CONFLICT', 'This task key belongs to a different request.');
       return { ...this._receipt(prior), replayed: true };
     }
+    assertAgentAllowed(choice, requestedBackend ?? 'dsh');
+    if (!frozenPath && choice.entryStructure === 'astra' && choice.dispatchVia === 'entry' && identity.scope !== identity.session_id) {
+      throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'A direct Astra executor requires the verified root caller.');
+    }
+    this.assertAvailableKey(identity.scope, prepared.key, 'dsh');
     let dsf;
     if (id) {
       dsf = own(this.state.dsfs, id) ?? values(this.state.dsfs).find(item => item.scope === identity.scope && (item.harness_session_id === id || item.legacy_session_id === id));
@@ -233,11 +244,45 @@ export class DshRuntime extends EventEmitter {
       idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued',
       backend: dsf.backend ?? null, requested_backend: requestedBackend ?? null, controller_epoch: dsf.controller.epoch,
       cwd: dsf.cwd, permission_mode: prepared.task.permissionMode, account: null,
-      schedule_mode: mode, accepted_at: dates(this.clock()), started_at: null, usage: [] };
+      schedule_mode: mode, dispatch_path: choice, accepted_at: dates(this.clock()), started_at: null, usage: [] };
     task.backend = this.backendFor(task, dsf);
     this.commit(next => { next.dsfs[dsf.id] = dsf; next.tasks[task.id] = task; });
     this.pump();
     return this._receipt(this.state.tasks[task.id]);
+  }
+
+  assertAvailableKey(scope, key, backend) {
+    if (backend !== 'dsh' && values(this.state.tasks).some(task => task.scope === scope && task.idempotency_key === key)) {
+      throw conflict('TASK_KEY_CONFLICT', 'This task key already belongs to the DSH pool.');
+    }
+    if (!this.providers || backend !== 'dsh') return;
+    try {
+      if (this.providers.get(scope, { idempotencyKey: key })) throw conflict('TASK_KEY_CONFLICT', 'This task key already belongs to a local provider.');
+    } catch (error) { if (error.code !== 'PROVIDER_TASK_NOT_FOUND') throw error; }
+  }
+
+  provider(rawIdentity, { action, input }, signal) {
+    const identity = cleanIdentity(rawIdentity);
+    if (!this.providers) throw new RuntimeError('PROVIDER_TASK_NOT_FOUND', 'No local provider task is registered in this root.', 404);
+    const { dsfId, controllerEpoch, ...request } = input;
+    if (action === 'get') return this.providers.get(identity.scope, request);
+    if (action === 'wait') return this.providers.wait(identity.scope, request, signal);
+    if (action === 'cancel') return this.providers.cancel(identity.scope, request);
+    if (action !== 'start' || !LOCAL_PROVIDERS.includes(request.backend) || dsfId !== undefined || controllerEpoch !== undefined) {
+      throw conflict('PROVIDER_REQUEST_INVALID', 'Use an explicit local provider and its own session ID.');
+    }
+    if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
+    if (rawIdentity.allow_write === false && request.permissionMode === 'workspace-write') {
+      throw conflict('PERMISSION_CHANGED', 'This verified host is read-only.');
+    }
+    const choice = this.paths ? this.paths.resolve(identity.scope, request, identity.session_id) : dispatchPath(request);
+    assertAgentAllowed(choice, request.backend);
+    if (choice.entryStructure === 'astra' && choice.dispatchVia === 'entry' && identity.scope !== identity.session_id) {
+      throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'A direct Astra executor requires the verified root caller.');
+    }
+    this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
+    for (const key of Object.keys(PATH_PROPERTIES)) delete request[key];
+    return this.providers.start(identity.scope, { ...request, dispatchPath: choice });
   }
 
   assertContinuation(rawIdentity, dsfId, controllerEpoch, cwd, permissionMode) {
@@ -256,6 +301,7 @@ export class DshRuntime extends EventEmitter {
 
   backendFor(task, dsf) {
     if (task.requested_backend === 'workbuddy-dsf') {
+      if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'workbuddy-dsf');
       if (!this.routes.workbuddy || (dsf.backend && dsf.backend !== 'workbuddy-dsf')) throw conflict('WORKBUDDY_NOT_CONFIGURED', 'The selected WorkBuddy DSF route is unavailable for this DSF.');
       return 'workbuddy-dsf';
     }
@@ -265,12 +311,16 @@ export class DshRuntime extends EventEmitter {
     const gate = !window.accept_new_tasks || (window.enabled && window.reject_if_budget_exceeds_window
       && this.clock() + task.input.timeoutMs + 60000 >= Date.parse(window.hard_stop_at));
     if (mode === 2 && window.phase === 'peak' && (!dsf.backend || dsf.backend === 'workbuddy-dsf')) {
+      if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'workbuddy-dsf');
       if (!this.routes.workbuddy) throw conflict('WORKBUDDY_NOT_CONFIGURED', 'The WorkBuddy DSF peak adapter is unavailable.');
       return 'workbuddy-dsf';
     }
     if (dsf.backend === 'workbuddy-dsf') throw conflict('SCHEDULE_GATE', 'Continue this WorkBuddy DSF at peak in mode 2.');
     if (!gate) return 'dsh';
-    if (mode === 3 && !dsf.backend && this.routes.hy4 && ['text-only', 'workspace-read', 'workspace-write'].includes(task.capability)) return 'hy4';
+    if (mode === 3 && !dsf.backend && this.routes.hy4 && ['text-only', 'workspace-read', 'workspace-write'].includes(task.capability)) {
+      if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'hy4');
+      return 'hy4';
+    }
     throw new PreAdmissionRejection(AdmissionCode.SCHEDULE_GATE, 'The configured calendar blocks this DSF request.', { allowFallback: false });
   }
 

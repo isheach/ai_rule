@@ -4,17 +4,21 @@
 import { pathToFileURL } from 'node:url';
 import { resolveDispatch } from '../dispatch.mjs';
 
-const USAGE = 'Usage: node bridges/dispatch/cli.mjs resolve [--source subscription|api] [--purpose <purpose>] [--backend <backend>]';
+const USAGE = 'Usage: node bridges/dispatch/cli.mjs resolve [--source subscription|api] [--purpose <purpose>] [--backend <backend>] [--entry-structure astra|sol] [--stop-at astra|sol|executor] [--dispatch-via sol|entry] [--allowed-agents dsh,gemini,...]';
+const FLAGS = { '--source': 'source', '--purpose': 'purpose', '--backend': 'backend', '--entry-structure': 'entryStructure',
+  '--stop-at': 'stopAt', '--dispatch-via': 'dispatchVia', '--allowed-agents': 'allowedAgents' };
+
+export function readDispatchFlag(flag, value) {
+  if (!Object.hasOwn(FLAGS, flag) || value === undefined || value.startsWith('--')) throw Error(USAGE);
+  const key = FLAGS[flag];
+  return [key, key === 'allowedAgents' ? (value ? value.split(',') : []) : value];
+}
 
 function parse(argv) {
   if (!Array.isArray(argv) || argv[0] !== 'resolve') throw Error(USAGE);
   const options = {};
   for (let index = 1; index < argv.length; index++) {
-    const flag = argv[index];
-    if (!['--source', '--purpose', '--backend'].includes(flag)) throw Error(USAGE);
-    const value = argv[++index];
-    if (!value || value.startsWith('--')) throw Error(USAGE);
-    const key = flag.slice(2);
+    const [key, value] = readDispatchFlag(argv[index], argv[++index]);
     if (options[key] !== undefined) throw Error(USAGE);
     options[key] = value;
   }
