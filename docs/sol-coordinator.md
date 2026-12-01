@@ -1,6 +1,6 @@
 # Sol 协调器
 
-部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。全新默认底层是 DSH/OpenCode Go DSF，WorkBuddy DSF 仅在明确选择或既有模式 2 峰时交接时使用。Sol 可按同一来源调用 Terra 或 Luna 协作，直接的主机操作/验收、写作、绘图或图像生成与识别保留 Terra 专家路由。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md)
+部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。达到执行层的一般任务默认使用 DSH/OpenCode Go DSF，也可显式选择 WorkBuddy DSF、Gemini 或 Claude。截止在 Sol 时由 Sol 自行完成。Terra 专家任务和 Sol 的 Terra/Luna 协作使用已选来源，并服从当前路径。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md) · [路径设置与例子](../skills/multi-agent-dispatch/references/dispatch-paths.md)
 
 ## 执行宿主与目标机
 
@@ -86,6 +86,7 @@ $brokerExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'AiRuleSol
 1. 保存活动任务的原 ID、幂等键和入口。受影响任务继续使用原服务，取得终态后再加载新 MCP。
 2. 原配置只有旧 `api_key_env` 时，应用会在原 JSON 将它替换为 `"credential_source": "windows-broker"`。原配置使用 `project_env` 或 `organization_env` 时，先在本机核实原项目和组织 ID，并准备相应的 `ProjectId` 与 `OrganizationId` 参数。随后在原 JSON 中将旧环境变量引用替换为 `"credential_source": "windows-broker"`。保留原 `model`、`reasoning_effort`、`response_model`、`pool_config`、`state_dir` 和 `workbuddy`。自管 MCP 注册的旧 OpenAI 转发项需在本机移除。
 3. 若曾经通过环境变量传递真实密钥，使用一把专用于代理的项目密钥完成本机交互录入。随后撤销旧密钥，清理实际用过的用户或机器环境变量及 MCP 转发项，再重新启动继承过旧环境的应用。密钥只通过本机交互提示录入。
+4. 如果本地曾使用实验版 `antigravity` 配置，原条目及原任务回执可保留。`ANTIGRAVITY_LEGACY_PROFILE_REQUIRED` 表示需在根池配置中显式接入 `providers.gemini`，保留原文本权限并使用官方 CLI 登录。旧 Gemini API key 或企业 ADC 配置不会转入新 CLI。旧根的入口设置仍从原 Sol 状态读回。 [配置和迁移说明](../skills/multi-agent-dispatch/references/dispatch-paths.md#配置官方-cli)
 
 ### 独立凭据代理
 
@@ -160,9 +161,16 @@ $registeredSol = & {
 
 独立 API 请求使用所配置 API 项目的额度。ChatGPT 赠送 API 额度的资格和扣减规则以 OpenAI 说明及实际 API 账单为准。协调配置的 `max_total_tokens` 根据已返回的用量决定是否继续下一轮，最后一轮可能使合计超过阈值。可配的请求数、输出和时间限制约束此协调任务。 [API 赠额](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions) · [API 账单](https://platform.openai.com/account/billing/overview)
 
+## 截止层与外部执行者
+
+- `get_dispatch_path`、`set_dispatch_path` 和一次性交接 hold 使用同一已验证根的持久状态。根路径和 API/订阅来源独立选择。已受理协调继续使用原路径和回执。
+- `stopAt: "sol"` 的受保护 API 任务须明确使用 `capability: "text-only"`、`permissionMode: "read-only"`。Sol 从已提供材料生成结果，工具列表只有完成回报。所选工作需要本机文件、命令或动作时，按用户已选路径使用有实际工具授权的订阅 Sol，或按 API 入口的能力结果报告受阻。
+- 用户明确选择 Gemini 或 Claude 时，Sol MCP 可在 `dispatchVia: "entry"` 的 Astra 入口直接派给配置好的官方 CLI，也可由 API Sol 通过原工具循环派发并验收。Astra 直派 DSF 使用已验证的 `dsh-root-pool`。 [接口示例和 CLI 配置](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
+- 需要独立的 Gemini/Claude 协作时，在 `start/run_sol_coordination` 明确提供 `providerChildren` 中获准的 `gemini` 或 `claude`，并核对路径允许。API Sol 通过 `delegate_peer` 派发，`peer_results[].steps[].receipt` 保存各自会话，执行者用量沿各自渠道计。Terra/Luna 的 Responses 计费授权仍用 `acceptPeerCharges`。 [协作字段](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
+
 ## Sol 调用 Terra 或 Luna
 
-订阅来源由 Sol 自己使用宿主实际提供的 Terra 或 Luna 代理，交接父任务权限并等待原 agent ID。原生宿主适配代码中，`dispatchLayeredTask` 把 `delegatePeer` 交给 Sol 的 `coordinate`。它调用宿主提供的 `nativeTerra.dispatch` 或 `nativeLuna.dispatch`，二者按传入的父任务权限、`signal` 和截止时间执行并等待，返回实际 `status`、模型、档位与 `agent_id` 或 `task_id`，供父结果保存。
+仅在当前路径允许对应代理时，由订阅 Sol 使用宿主实际提供的 Terra 或 Luna 交接父任务权限并等待原 agent ID。原生宿主适配代码中的 `dispatchLayeredTask` 将 `delegatePeer` 交给 Sol 的 `coordinate`。宿主依父任务权限、`signal` 和截止时间调用适用的 `nativeTerra.dispatch` 或 `nativeLuna.dispatch`，返回实际 `status`、模型、档位与 `agent_id` 或 `task_id`，供父结果保存。
 
 API 普通任务示例。在已授权付费协作时向当前根的 `run_sol_coordination` 传入下列字段。
 

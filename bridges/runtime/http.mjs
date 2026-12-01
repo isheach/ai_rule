@@ -133,6 +133,13 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     if (method === 'status') return reply(res, 200, { ...runtime.snapshot(), schedule: runtime.schedule(identity?.scope ?? 'runtime') });
     if (method === 'setSchedule') return reply(res, 200, await runtime.setSchedule(identity, args.mode));
     if (method === 'submit') return reply(res, 200, runtime.submit(identity, args));
+    if (method === 'provider') {
+      const stopped = new AbortController();
+      res.once('close', () => stopped.abort());
+      const result = await runtime.provider(identity, args, stopped.signal);
+      if (!res.destroyed) return reply(res, 200, result);
+      return;
+    }
     if (method === 'get') return reply(res, 200, runtime.get(identity, args));
     if (method === 'cancel') return reply(res, 200, await runtime.cancel(identity, args));
     if (method === 'takeover') return reply(res, 200, runtime.takeover(identity, args));
@@ -192,10 +199,11 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     void serve(req, res).catch(error => {
       if (res.headersSent || res.destroyed) { if (!res.destroyed) res.end(); return; }
       const safe = error instanceof RuntimeError;
-      const structured = typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_)[A-Z_]+$/.test(error.code);
+      const structured = typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_|DISPATCH_PATH_|PROVIDER_)[A-Z0-9_]+$/.test(error.code);
       reply(res, safe ? error.status : structured ? 409 : 500, { error: {
         code: safe || structured ? error.code : 'RUNTIME_REQUEST_FAILED',
-        message: safe ? error.message : structured ? 'The executor could not accept this request.' : 'The local runtime could not complete this request.'
+        message: safe || error?.admission_state === 'not_accepted' && structured ? error.message
+          : structured ? 'The executor could not accept this request.' : 'The local runtime could not complete this request.'
       } });
     });
   });

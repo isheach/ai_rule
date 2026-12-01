@@ -1,17 +1,20 @@
 # ai_rule
 
-在 Codex 中，Astra 明确目标、授权范围和验收条件后交接任务，等待所属 Sol 或 Terra 的完成确认后据此向用户汇报。全新独立会话默认由订阅的 GPT-6.2 Sol Max 规划、派发和验收，底层用 DSH/OpenCode Go DSF。主机操作/验收、写作、绘图/图像生成与识别由同一来源的 GPT-6.1 Terra Max 承担。规则见 [AGENTS.md](AGENTS.md) 和随附的 [multi-agent dispatch Skill](skills/multi-agent-dispatch/SKILL.md)。
+全新 Codex 会话的一般任务默认走 Astra → 订阅 GPT-6.2 Sol Max → DSH/OpenCode Go DSF。可单独选择从哪里进入、在哪一层结束以及由谁派发执行者。“这次 Astra → Sol，到 Sol 为止”由 Sol 自己完成和验收，路径内只有 Astra 和 Sol。DSF、Gemini 或 Claude 可由 Astra 直接派发，也可由 Sol 派发和验收。规则见 [AGENTS.md](AGENTS.md) · [multi-agent-dispatch Skill](skills/multi-agent-dispatch/SKILL.md)。
 
 | 会话设置 | 全新会话默认 | 可选项 |
 |---|---|---|
+| 入口 `entryStructure` | `astra` | `astra`、`sol` |
+| 截止层 `stopAt` | `executor` | `astra`、`sol`、`executor` |
+| 执行者派发方 `dispatchVia` | `sol` | `sol`、`entry` |
+| 允许代理 `allowedAgents` | 全部 | 按任务需要限制下游代理 |
 | Sol 协调来源 | Codex 订阅 | 订阅、受保护 OpenAI Responses API |
-| 中间层模型 | GPT-6.2 Sol Max | 直接专家任务使用 GPT-6.1 Terra Max，Sol 可调用 Terra 或 GPT-6 Luna Max 协作 |
-| 底层执行 | DSH/OpenCode Go DSF | A 原生、DSH、WorkBuddy DSF、HY4 |
+| 一般任务后端 `backend` | DSH/OpenCode Go DSF | DSH、WorkBuddy DSF、Gemini、Claude，以及原有订阅 A 与 HY4 入口 |
 | DSH 峰谷 | 1 无峰谷 | 1 无峰谷、2 实际峰时用 WorkBuddy DSF、3 原峰谷 |
 
-全新默认只用于独立新会话。已有的 A/外部模式、模式 3、来源、已受理任务和所有者沿用原记录。A 由原生 Sol 执行，外部模式由所选 Harness 执行和监守，WorkBuddy DSF 是底层显式替代。订阅来源由 Sol 自己调用宿主提供的 Terra 或 Luna 代理，API 来源由 API Sol 调用 `delegate_peer`。三者继承同一项目和父任务的读写、命令、约束及预算，实际动作随所选入口的能力生效。 [会话操作](docs/session-modes.md)
+“本会话以后到 Sol 为止”适用于后续新任务。“仅本次”使用单项覆盖。已受理任务沿用原路径、所有者、后端和回执。配置 Gemini 或 Claude 后，每项使用该执行者的任务显式选 `backend: "Gemini"` 或 `backend: "Claude"`。两者分别使用本机 Google Antigravity `agy` 或 Anthropic Claude Code `claude`，各自保留执行回执和会话。DSH 峰谷只作用于 DSH 路由。 [会话指令](docs/session-modes.md) · [字段、MCP 和 CLI 示例](skills/multi-agent-dispatch/references/dispatch-paths.md)
 
-Terra 专家任务使用与 Sol 相同的已选中间来源。纯写作可直接返回文本；主机操作/验收、绘图或图像生成与识别只通过实际提供的 CUA/图像工具或项目预注册动作，限定范围的 CUA 完成后关闭，不虚构工具动作。API 仅在用户明确选择后使用，付费调用只在授权后执行。
+路径允许时，主机操作/验收、写作、绘图及图像生成与识别交 GPT-6.1 Terra Max，使用与 Sol 相同的已选来源。Sol 仅在路径允许时调 Terra 或 GPT-6 Luna Max 协作。订阅 Sol 到达截止层后使用宿主实际授权的工具。API Sol 到达截止层时只接受明确的只读文本任务。API 仅在明确选择和授权后使用。
 
 ## 常驻运行时和控制台
 
@@ -53,13 +56,14 @@ Sol、Terra 与 Luna API 共用同一 Windows 项目、broker 和每小时配额
 | 同一根会话并行多个独立 DSH 任务 | [DSH 根池](docs/root-pool.md) |
 | 宿主按 MCP 服务分配多个独立 DSH 实例 | [DSH 命名实例](docs/multisession.md) |
 | 设置订阅或 API 来源，启用 Luna 或 Terra API 并检查本机就绪 | [Sol 协调器与安装步骤](docs/sol-coordinator.md) |
+| 设置截止层或用官方 CLI 接入 Gemini、Claude | [调度路径与官方 CLI](skills/multi-agent-dispatch/references/dispatch-paths.md) |
 | 复用既有 WorkBuddy 安装、账户及项目授权 | [WorkBuddy DSF 项目入口](docs/workbuddy-project-entry.md) |
 | 启用官方 CodeBuddy ACP 的 HY4 | [CodeBuddy ACP](docs/codebuddy-acp.md) |
 | DSH 谷时治理及模式 2 实际峰时的 WorkBuddy 交接 | [峰谷调度](docs/offpeak-schedule.md) |
 | 模式 3 中明确授权的 DSH → HY4 预准入回退 | [HY4 回退](docs/hy4-fallback.md) |
 | Terra 专家任务（主机操作/验收、写作、绘图/图像） | [Terra 受保护入口](docs/terra-api.md) |
 
-只部署 DSH 的电脑可以使用默认订阅 Sol → DSH、A 及所配日历的 DSH 时段。WorkBuddy 的注册检查在这类电脑上可以是 `false`。项目入口的模板使用只读示例。已经批准读写或命令的研究项目按实际授权设置一次，同一项目的后续论文、数据、脚本与任务直接随派单更换。 [项目权限设置](docs/workbuddy-project-entry.md#项目配置)
+只部署 DSH 的电脑可以使用默认订阅 Sol → DSH、A、终止于 Sol 及所配日历的 DSH 时段。WorkBuddy 的注册检查在这类电脑上可以是 `false`。Gemini 和 Claude 分别按所需入口部署。项目入口的模板使用只读示例。已经批准读写或命令的研究项目按实际授权设置一次，同一项目的后续论文、数据、脚本与任务直接随派单更换。 [项目权限设置](docs/workbuddy-project-entry.md#项目配置)
 
 ## 更新规则与回滚
 

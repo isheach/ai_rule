@@ -398,7 +398,7 @@ export class RoutingCoordinator {
   async submit(taskInput, options = {}) {
     const task = basicTask(taskInput);
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Options must be an object.');
-    const allowedOptions = new Set(['sessionMode', 'requestedBackend', 'preAdmissionProbe', 'allowWorkspaceWrite', 'continuationOfTaskId', 'repairOfTaskId', 'taskCapability']);
+    const allowedOptions = new Set(['sessionMode', 'requestedBackend', 'preAdmissionProbe', 'allowWorkspaceWrite', 'continuationOfTaskId', 'repairOfTaskId', 'taskCapability', 'allowHy4Fallback']);
     for (const key of Object.keys(options)) if (!allowedOptions.has(key)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, `Unknown routing option: ${key}`);
     const sessionMode = options.sessionMode ?? 'DSH';
     if (!['DSH', 'HY4'].includes(sessionMode)) {
@@ -442,6 +442,7 @@ export class RoutingCoordinator {
     const continuationOfTaskId = options.continuationOfTaskId ?? null;
     const repairOfTaskId = options.repairOfTaskId ?? null;
     const noFallback = Boolean(task.sessionId || task.workBuddyContinuationKey || continuationOfTaskId || repairOfTaskId);
+    const allowFallback = options.allowHy4Fallback !== false;
     if (noFallback && (sessionMode === 'HY4' || requestedBackend === 'hy4')) {
       throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'A session continuation/repair cannot be routed to HY4; a new approved cwd is a new HY4 session.');
     }
@@ -469,14 +470,14 @@ export class RoutingCoordinator {
     }
     const requestId = crypto.randomUUID();
     this._claim(task.idempotencyKey, requestId);
-    const work = this._dispatch({ task, fingerprintValue: fp, sessionMode, requestedBackend, requestId, noFallback, taskCapability, probe: options.preAdmissionProbe });
+    const work = this._dispatch({ task, fingerprintValue: fp, sessionMode, requestedBackend, requestId, noFallback, allowFallback, taskCapability, probe: options.preAdmissionProbe });
     const entry = { fingerprint: fp, promise: work };
     this.inflight.set(keyHash, entry);
     try { return await work; }
     finally { if (this.inflight.get(keyHash) === entry) this.inflight.delete(keyHash); }
   }
 
-  async _dispatch({ task, fingerprintValue, sessionMode, requestedBackend, requestId, noFallback, taskCapability, probe }) {
+  async _dispatch({ task, fingerprintValue, sessionMode, requestedBackend, requestId, noFallback, allowFallback, taskCapability, probe }) {
     const decision = this._newDecision({ task, fingerprintValue, sessionMode, requestedBackend, requestId, taskCapability });
     // The durable claim already exists. Publish the in-flight admission state
     // before the first probe/DSH/HY4 call, not after it.
@@ -507,7 +508,7 @@ export class RoutingCoordinator {
         decision.admission_state = 'not_accepted';
         decision.reason_code = rejection.code;
         decision.reason = safeReason(rejection.code);
-        if (!isFallbackEligible(rejection)) {
+        if (!allowFallback || !isFallbackEligible(rejection)) {
           decision.updated_at = now();
           this._write(decision);
           throw new RoutingDecisionError(rejection.code,
@@ -535,7 +536,7 @@ export class RoutingCoordinator {
           this._write(decision);
           throw new RoutingDecisionError(error.code, `The local admission check returned ${error.code} for a continuation/repair. HY4 fallback is forbidden for this request.`, decision, { cause: error });
         }
-        if (!isFallbackEligible(error)) {
+        if (!allowFallback || !isFallbackEligible(error)) {
           decision.updated_at = now();
           this._write(decision);
           throw new RoutingDecisionError(error.code, `DSH rejected the task before acceptance (${error.code}); no HY4 fallback applies.`, decision, { cause: error });

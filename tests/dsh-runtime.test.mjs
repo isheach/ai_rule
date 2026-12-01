@@ -291,6 +291,68 @@ test('real loopback management and restarted MCP client observe the same running
   await attach.stop();
 });
 
+test('a native Sol hold survives MCP reconnect, blocks root-pool and raw RPC dispatch, and leaves prior work observable', async t => {
+  const f = await configs(t);
+  const calls = [], records = new Map();
+  const providerTasks = {
+    start(scope, request) {
+      calls.push({ scope, ...request });
+      const receipt = { status: 'completed', backend: request.backend, task_id: randomUUID(), session_id: randomUUID(), answer: 'fixture' };
+      records.set(receipt.task_id, receipt);
+      return receipt;
+    },
+    get(_scope, query) {
+      const receipt = records.get(query.taskId);
+      if (!receipt) throw Object.assign(Error('Provider fixture not found'), { code: 'PROVIDER_TASK_NOT_FOUND' });
+      return receipt;
+    },
+    async close() {}
+  };
+  const daemon = await startDaemon(f.config, { broker: f.broker, worker: f.worker, providerTasks });
+  t.after(() => daemon.close());
+  const codexHome = path.join(f.root, 'codex');
+  const sessions = path.join(codexHome, 'sessions');
+  fs.mkdirSync(sessions, { recursive: true });
+  const rootId = randomUUID(), childId = randomUUID();
+  for (const [id, source] of [[rootId, 'cli'], [childId, { subagent: { thread_spawn: { parent_thread_id: rootId } } }]]) {
+    fs.writeFileSync(path.join(sessions, `rollout-${id}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id, source } }) + '\n');
+  }
+  const context = thread => issueContext({ config: f.config.pool, sessionsRoot: sessions, env: { CODEX_THREAD_ID: thread } }).context_ref;
+  const rootContext = context(rootId), childContext = context(childId);
+  const connect = () => mcp(t, file('../bridges/pool/server.mjs'), f.poolFile, { CODEX_HOME: codexHome });
+  const first = await connect();
+  const direct = await first.call('run_pool_task', { context: rootContext, ...task(f.workspace, 'direct-gemini'), backend: 'Gemini', dispatchVia: 'entry' });
+  assert.equal(direct.backend, 'gemini');
+  assert.equal(calls[0].dispatchPath.dispatchVia, 'entry');
+  for (const [backend, id] of [['Gemini', 'gemini'], ['Claude', 'claude']]) {
+    const delegated = await first.call('run_pool_task', { context: childContext, ...task(f.workspace, `sol-${id}`), backend });
+    assert.equal(delegated.backend, id);
+  }
+  await first.call('hold_dispatch_path', { context: rootContext, holdId: 'astra-sol-one-task', entryStructure: 'astra', stopAt: 'sol' });
+  await first.stop();
+  const resumed = await connect();
+  assert.equal((await resumed.call('get_dispatch_path', { context: childContext })).path_source, 'one_task_hold');
+  for (const backend of [undefined, 'Gemini', 'Claude', 'Terra']) {
+    await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'denied'), backend }), /selected call path|terminates at sol|supported backend/);
+  }
+  await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'override'), stopAt: 'executor' }), /Only the verified root/);
+  await assert.rejects(resumed.call('release_dispatch_path', { context: childContext, holdId: 'astra-sol-one-task' }), /verified root/);
+  const client = new RuntimeClient(f.configFile);
+  const identity = { scope: rootId, session_id: childId, source: 'subscription' };
+  await assert.rejects(client.call('submit', identity, task(f.workspace, 'raw-dsh')), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  await assert.rejects(client.call('provider', identity, { action: 'start', input: { ...task(f.workspace, 'raw-provider'), backend: 'claude' } }), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  assert.equal(calls.length, 3);
+  assert.equal(f.active.size, 0);
+  assert.equal((await resumed.call('get_pool_task', { context: childContext, taskId: direct.task_id })).task_id, direct.task_id);
+  assert.equal((await resumed.call('release_dispatch_path', { context: rootContext, holdId: 'astra-sol-one-task' })).dispatch_path.stopAt, 'executor');
+  await resumed.call('set_dispatch_path', { context: rootContext, stopAt: 'sol' });
+  assert.equal((await resumed.call('get_dispatch_path', { context: childContext })).path_source, 'session');
+  await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'denied-continuation', { sessionId: direct.session_id }), backend: 'Gemini' }), /selected call path/);
+  assert.equal((await resumed.call('start_pool_task', { context: rootContext, ...task(f.workspace, 'one-task-override'), backend: 'Claude', stopAt: 'executor' })).status, 'completed');
+  assert.equal((await resumed.call('get_dispatch_path', { context: rootContext })).dispatch_path.stopAt, 'sol');
+  await resumed.stop();
+});
+
 test('schedule mutations freeze admitted modes and migrations import safe history once', async t => {
   const f = await configs(t);
   const root = randomUUID(), oldTask = randomUUID(), legacy = path.join(f.poolRoot, 'roots', poolRootKey(root));
@@ -486,7 +548,11 @@ test('configured peak routes run their own protocol adapters without a Go accoun
   const workbuddy = runtime.submit(owner, task(f.workspace, 'workbuddy-peak'));
   const wbResult = await runtime.wait(owner, { taskId: workbuddy.task_id }, 6000);
   assert.deepEqual([wbResult.backend, wbResult.status, wbResult.binding], ['workbuddy-dsf', 'completed', null]);
+  runtime.paths.set(owner.scope, owner.scope, { allowedAgents: ['dsh'] });
+  assert.throws(() => runtime.submit(owner, task(f.workspace, 'forbidden-peak-workbuddy')), { code: 'DISPATCH_PATH_AGENT_DENIED' });
   await command(runtime, 'set-schedule', { scope: 'runtime', mode: 3 });
+  assert.throws(() => runtime.submit(owner, task(f.workspace, 'forbidden-peak-hy4', { capability: 'text-only' })), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  runtime.paths.set(owner.scope, owner.scope, { allowedAgents: ['dsh', 'hy4'] });
   const fallback = runtime.submit(owner, task(f.workspace, 'only-authorized-hy4', { capability: 'text-only' }));
   const hy4Result = await runtime.wait(owner, { taskId: fallback.task_id }, 6000);
   assert.deepEqual([hy4Result.backend, hy4Result.status, hy4Result.binding], ['hy4', 'completed', null]);

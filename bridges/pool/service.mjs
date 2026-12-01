@@ -11,12 +11,15 @@ import { Hy4AcpManager } from '../hy4/acp.mjs';
 import { loadManifest } from '../hy4/manifest.mjs';
 import { normalizeTaskAuthorization, safeWriteMetadata } from '../hy4/policy.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
+import { allowsAgent, assertAgentAllowed } from '../dispatch/path.mjs';
+import { DispatchPaths } from '../dispatch/path-store.mjs';
+import { ProviderTasks, validateProviderConfig } from '../provider/tasks.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
 const FAILURE = new Set(['failed', 'timed_out', 'cancelled', 'schedule_stopped', 'refused', 'unknown', 'unknown_after_disconnect', 'not_accepted']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-const CONFIG_KEYS = new Set(['pool_root', 'dsh_entry', 'schedule_config', 'workspace_root', 'allow_write', 'binding_cap', 'running_cap', 'ttl_hours', 'hy4_manifest', 'fallback_authorization_ref', 'context_dir', 'runtime_config']);
+const CONFIG_KEYS = new Set(['pool_root', 'dsh_entry', 'schedule_config', 'workspace_root', 'allow_write', 'binding_cap', 'running_cap', 'ttl_hours', 'hy4_manifest', 'fallback_authorization_ref', 'context_dir', 'runtime_config', 'providers', 'legacy_sol_state_dir']);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const real = value => (fs.realpathSync.native || fs.realpathSync)(value);
 const isInside = (base, value) => {
@@ -54,6 +57,7 @@ export function validatePoolConfig(value) {
     throw Error('config runtime_config must be an existing absolute file');
   }
   if (value.context_dir !== undefined && (typeof value.context_dir !== 'string' || !path.isAbsolute(value.context_dir))) throw Error('config context_dir must be an absolute path');
+  if (value.legacy_sol_state_dir !== undefined && (typeof value.legacy_sol_state_dir !== 'string' || !path.isAbsolute(value.legacy_sol_state_dir))) throw Error('legacy_sol_state_dir must be an absolute path to the former Sol state.');
   if (value.hy4_manifest !== undefined) {
     if (typeof value.hy4_manifest !== 'string' || !path.isAbsolute(value.hy4_manifest) || !fs.existsSync(value.hy4_manifest)) throw Error('config hy4_manifest must be an existing absolute file');
   }
@@ -64,6 +68,7 @@ export function validatePoolConfig(value) {
     }
     if (!value.hy4_manifest) throw Error('fallback_authorization_ref requires hy4_manifest; no implicit fallback route');
   }
+  validateProviderConfig(value.providers);
   return { ...value, allow_write: value.allow_write !== false };
 }
 
@@ -193,6 +198,9 @@ export class PoolService {
     const overlap = (a, b) => isInside(a, b) || isInside(b, a);
     if (overlap(this.workspaceRoot, poolReal)) throw Error('pool_root and workspace_root must be physically disjoint');
     if (overlap(legacyBase, poolReal)) throw Error('pool_root must be disjoint from legacy/default DSH runtimes');
+    this.paths = new DispatchPaths(config);
+    this.providers = new ProviderTasks({ stateDir: path.join(poolReal, 'provider-tasks'), config: config.providers,
+      workspaceRoot: this.workspaceRoot, allowWrite: this.allowWrite });
     this.cli = discoverDsh(config.dsh_entry);
     this.manifest = config.hy4_manifest ? loadManifest(config.hy4_manifest) : null;
     this.authorization = config.fallback_authorization_ref ? {
@@ -398,10 +406,11 @@ export class PoolService {
     };
   }
 
-  async submit(rootId, args) {
+  async submit(rootId, args, frozenPath) {
     if (this.config.runtime_config) throw Error('Managed DSH tasks use the local runtime client.');
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
     const prepared = this._prepare(args, rootId);
+    prepared.dispatchPath = frozenPath ?? this.paths.resolve(rootId);
     const mapKey = `${rootId}:${prepared.key}`;
     const pending = this.inflight.get(mapKey);
     if (pending) {
@@ -413,6 +422,15 @@ export class PoolService {
     const entry = { hash: prepared.requestHash, promise: work };
     this.inflight.set(mapKey, entry);
     try { return await work; } finally { if (this.inflight.get(mapKey) === entry) this.inflight.delete(mapKey); }
+  }
+
+  startProvider(rootId, args, choice) {
+    assertAgentAllowed(choice, args.backend);
+    const { idempotencyKey: key } = args;
+    if (this._readDecision(rootId, key) || this.workBuddyFor(rootId).lookup(key)) {
+      throw new RoutingConflictError('This task key is already owned by the DSH pool.');
+    }
+    return this.providers.start(rootId, { ...args, dispatchPath: choice });
   }
 
   _writeProof(rootId, key, requestHash, taskId, worker) {
@@ -435,12 +453,17 @@ export class PoolService {
   }
 
   async _submitPrepared(rootId, prepared) {
-    const { task, options, requestHash, key } = prepared;
+    const { task, options, requestHash, key, dispatchPath } = prepared;
     const workBuddy = this.workBuddyFor(rootId);
     const workBuddyReplay = workBuddy.replay(key, requestHash);
     if (workBuddyReplay) return workBuddyReplay;
     const prior = this._readDecision(rootId, key);
     if (prior) return this._replay(rootId, prepared, prior);
+    assertAgentAllowed(dispatchPath, 'dsh');
+    if (task.workBuddyContinuationKey) assertAgentAllowed(dispatchPath, 'workbuddy-dsf');
+    try {
+      if (this.providers.get(rootId, { idempotencyKey: key })) throw new RoutingConflictError('This task key is already owned by a local provider.');
+    } catch (error) { if (error.code !== 'PROVIDER_TASK_NOT_FOUND') throw error; }
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
     const requestedWorker = task.sessionId ? this._sessionWorker(rootId, task.sessionId) : undefined;
     const operationId = this.pool.newOperationId();
@@ -480,7 +503,7 @@ export class PoolService {
     }
     let decision;
     try {
-      decision = await entry.coordinator.submit(task, options);
+      decision = await entry.coordinator.submit(task, { ...options, allowHy4Fallback: allowsAgent(dispatchPath, 'hy4') });
     } catch (error) {
       if (error?.admission_state === 'not_accepted') {
         let released = false;
@@ -494,6 +517,7 @@ export class PoolService {
         // validating input, session, exclusive lock and schedule, before spawn.
         const rejection = error.cause;
         if (released && rejection instanceof PreAdmissionRejection && rejection.code === AdmissionCode.WORKBUDDY_DSF_PEAK) {
+          assertAgentAllowed(dispatchPath, 'workbuddy-dsf');
           return workBuddy.offer(task, requestHash, rejection.details.schedule);
         }
       } else {
@@ -600,8 +624,8 @@ export class PoolService {
     }
   }
 
-  async run(rootId, args, onAccepted = null) {
-    const started = await this.submit(rootId, args);
+  async run(rootId, args, onAccepted = null, frozenPath) {
+    const started = await this.submit(rootId, args, frozenPath);
     if (started.workbuddy_dispatch) return started;
     if (typeof onAccepted === 'function' && started.task_id) onAccepted(started);
     if (started.replayed) return started;
@@ -725,6 +749,7 @@ export class PoolService {
   }
 
   hasLiveChildren() {
+    if (this.providers.hasLiveChildren()) return true;
     for (const root of this.roots.values()) {
       if ([...root.workers.values()].some(entry => entry.manager.active)) return true;
       if (root.hy4 && (root.hy4.active.size > 0 || root.hy4.opening.size > 0)) return true;
@@ -735,6 +760,7 @@ export class PoolService {
   async close() {
     if (this.closing) return;
     this.closing = true;
+    await Promise.allSettled([this.providers.close()]);
     // Stop admitting, but let a reservation already in flight reach a proved
     // admission/rejection before deciding. No new query can start work.
     const starts = [...this.starting.values()];

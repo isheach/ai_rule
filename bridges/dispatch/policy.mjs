@@ -16,8 +16,10 @@
 // No backend or model is invented here. Unsupported combinations fail closed
 // and name the supported choices.
 
+import { assertAgentAllowed, dispatchPath, PATH_PROPERTIES } from './path.mjs';
+
 export const DISPATCH_SCHEMA = 1;
-export const DISPATCH_POLICY_VERSION = '2026-11-21.layered-defaults-r1';
+export const DISPATCH_POLICY_VERSION = '2026-12-02.dispatch-path-r1';
 
 export const DispatchSource = Object.freeze({
   SUBSCRIPTION: 'subscription',
@@ -39,9 +41,14 @@ export const PURPOSES = Object.freeze(Object.values(Purpose));
 export const Backend = Object.freeze({
   DSH: 'dsh',
   WORKBUDDY_DSF: 'workbuddy-dsf',
-  TERRA: 'terra'
+  TERRA: 'terra',
+  GEMINI: 'gemini',
+  CLAUDE: 'claude'
 });
 export const BACKENDS = Object.freeze(Object.values(Backend));
+export const BACKEND_NAMES = Object.freeze(['DSH', 'WorkBuddy DSF', 'Terra', 'Gemini', 'Claude']);
+export const LOCAL_PROVIDERS = Object.freeze([Backend.GEMINI, Backend.CLAUDE]);
+const GENERAL_BACKENDS = Object.freeze([Backend.DSH, Backend.WORKBUDDY_DSF, ...LOCAL_PROVIDERS]);
 
 export const SOL_MODEL = 'gpt-6.2-sol';
 export const SOL_REASONING_EFFORT = 'max';
@@ -84,7 +91,11 @@ const BACKEND_ALIASES = Object.freeze({
   'workbuddy-dsf': Backend.WORKBUDDY_DSF,
   wb: Backend.WORKBUDDY_DSF,
   terra: Backend.TERRA,
-  'gpt-6.1-terra': Backend.TERRA
+  'gpt-6.1-terra': Backend.TERRA,
+  gemini: Backend.GEMINI,
+  antigravity: Backend.GEMINI,
+  agy: Backend.GEMINI,
+  claude: Backend.CLAUDE
 });
 
 const SOURCE_ALIASES = Object.freeze({
@@ -133,7 +144,7 @@ export function normalizePurpose(value, fallback = Purpose.GENERAL) {
 
 export function normalizeBackend(value) {
   if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string') throw new DispatchPolicyError('DISPATCH_BACKEND_INVALID', 'backend must be DSH, WorkBuddy DSF or Terra.', { supported: BACKENDS });
+  if (typeof value !== 'string') throw new DispatchPolicyError('DISPATCH_BACKEND_INVALID', `backend must be ${BACKEND_NAMES.join(', ')}.`, { supported: BACKENDS });
   const backend = BACKEND_ALIASES[value.trim().toLowerCase()];
   if (!backend) throw new DispatchPolicyError('DISPATCH_BACKEND_INVALID', `Unsupported backend "${value.trim().slice(0, 80)}".`, { supported: BACKENDS });
   return backend;
@@ -197,11 +208,20 @@ function terraExecutor(source) {
   };
 }
 
+function providerExecutor(backend) {
+  const gemini = backend === Backend.GEMINI;
+  const name = gemini ? 'Gemini' : 'Claude';
+  return {
+    backend, backend_name: name, label: name, provider: gemini ? 'google-antigravity' : 'anthropic',
+    model: null, reasoning_effort: null, transport: gemini ? 'agy-cli' : 'claude-cli'
+  };
+}
+
 export function resolveDispatch(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new DispatchPolicyError('DISPATCH_INPUT_INVALID', 'Dispatch input must be an object.');
   }
-  const allowed = new Set(['source', 'coordinatorMode', 'purpose', 'backend', 'prompt', 'task', 'permissionMode']);
+  const allowed = new Set(['source', 'coordinatorMode', 'purpose', 'backend', 'prompt', 'task', 'permissionMode', ...Object.keys(PATH_PROPERTIES)]);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) throw new DispatchPolicyError('DISPATCH_INPUT_INVALID', `Unsupported dispatch field "${key}".`);
   }
@@ -215,7 +235,10 @@ export function resolveDispatch(input = {}) {
   const purposeExplicit = input.purpose !== undefined && input.purpose !== null && input.purpose !== '';
   const purpose = normalizePurpose(input.purpose);
   const explicitBackend = normalizeBackend(input.backend);
-  const specialist = SPECIALIST_PURPOSES.has(purpose);
+  const choice = dispatchPath(input);
+  const usesExecutor = choice.stopAt === 'executor';
+  const specialist = usesExecutor && SPECIALIST_PURPOSES.has(purpose);
+  if (!usesExecutor && explicitBackend) assertAgentAllowed(choice, explicitBackend);
 
   let backend;
   if (explicitBackend === null) backend = specialist ? Backend.TERRA : Backend.DSH;
@@ -226,13 +249,17 @@ export function resolveDispatch(input = {}) {
   } else if (!specialist && explicitBackend === Backend.TERRA) {
     throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT',
       `Terra is selected only for explicitly specialized purposes; general/coordinating work uses ${SOL_MODEL}.`,
-      { purpose, requested_backend: explicitBackend, supported: [Backend.DSH, Backend.WORKBUDDY_DSF] });
+      { purpose, requested_backend: explicitBackend, supported: GENERAL_BACKENDS });
   } else backend = explicitBackend;
 
-  const executor = backend === Backend.DSH ? dshExecutor()
+  if (usesExecutor) assertAgentAllowed(choice, backend);
+
+  const executor = !usesExecutor ? null : backend === Backend.DSH ? dshExecutor()
     : backend === Backend.WORKBUDDY_DSF ? workBuddyExecutor()
-      : terraExecutor(source);
-  const required = CAPABILITY_POLICY[purpose].required;
+      : backend === Backend.TERRA ? terraExecutor(source) : providerExecutor(backend);
+  const parent = !usesExecutor ? null : specialist || choice.dispatchVia === 'entry' ? choice.entryStructure : 'sol';
+  const direct = usesExecutor && !specialist && parent === 'astra';
+  const required = usesExecutor ? CAPABILITY_POLICY[purpose].required : [];
 
   return Object.freeze({
     schema: DISPATCH_SCHEMA,
@@ -241,23 +268,25 @@ export function resolveDispatch(input = {}) {
     source_explicit: sourceExplicit,
     purpose,
     purpose_explicit: purposeExplicit,
-    layer: specialist ? 'specialist' : 'coordinator',
-    coordinator: specialist ? null : coordinator(source),
-    executor: Object.freeze(executor),
+    layer: specialist ? 'specialist' : direct ? 'direct-executor' : choice.stopAt === 'astra' ? 'entry' : 'coordinator',
+    dispatch_path: choice,
+    executor_parent: parent,
+    coordinator: specialist || direct || choice.stopAt === 'astra' ? null : coordinator(source),
+    executor: executor ? Object.freeze(executor) : null,
     backend_source: explicitBackend === null ? 'default' : 'explicit',
-    output: CAPABILITY_POLICY[purpose].output,
+    output: usesExecutor ? CAPABILITY_POLICY[purpose].output : 'text',
     capabilities: Object.freeze({
       required,
       transport: specialist
         ? (source === DispatchSource.API ? 'protected-terra-actions' : 'native-host')
-        : 'executor-native',
+        : usesExecutor ? 'executor-native' : 'host-self',
       media: 'excluded-by-default',
       keyword_matching: 'disabled'
     }),
     choices: Object.freeze({
       sources: SOURCES,
       purposes: PURPOSES,
-      backends: specialist ? Object.freeze([Backend.TERRA]) : Object.freeze([Backend.DSH, Backend.WORKBUDDY_DSF])
+      backends: specialist ? Object.freeze([Backend.TERRA]) : GENERAL_BACKENDS
     })
   });
 }
@@ -268,14 +297,24 @@ export function resolveDispatch(input = {}) {
 export const resolveLayerDispatch = resolveDispatch;
 export const resolveLayeredDispatch = resolveDispatch;
 
-export function hostHandoff(plan, { reason = null } = {}) {  if (!plan || plan.schema !== DISPATCH_SCHEMA) throw new DispatchPolicyError('DISPATCH_PLAN_INVALID', 'A resolved dispatch plan is required.');
+export function hostHandoff(plan, { reason = null } = {}) {
+  if (!plan || plan.schema !== DISPATCH_SCHEMA) throw new DispatchPolicyError('DISPATCH_PLAN_INVALID', 'A resolved dispatch plan is required.');
+  if (!plan.executor) {
+    const terminal = plan.dispatch_path.stopAt;
+    return { status: 'native_handoff', reason_code: reason ?? 'NATIVE_TERMINAL_REQUIRED', handoff: true,
+      selected_source: plan.source, selected_backend: null, dispatch: plan,
+      next_step: `Complete the task in the authorized ${terminal} host without sending it to a child agent.` };
+  }
   const specialist = plan.layer === 'specialist';
+  const provider = LOCAL_PROVIDERS.includes(plan.executor.backend);
   const nextStep = specialist
     ? `Run the task with the current host's native Terra capability (${TERRA_MODEL}, effort ${TERRA_REASONING_EFFORT}). No billable model was substituted and no native route was invoked by this bridge.`
-    : `Submit the task through the already registered WorkBuddy DSF entry (${WORKBUDDY_SERVER}). This bridge did not redirect the explicit backend to DSH.`;
+    : provider ? `Use the approved local ${plan.executor.transport} adapter for this exact backend.`
+      : plan.executor.backend === Backend.DSH ? 'Submit through the verified root’s dsh-root-pool entry.'
+      : `Submit the task through the already registered WorkBuddy DSF entry (${WORKBUDDY_SERVER}). This bridge did not redirect the explicit backend to DSH.`;
   return {
     status: specialist ? 'native_handoff' : 'not_dispatched',
-    reason_code: reason ?? (specialist ? 'NATIVE_TERRA_REQUIRED' : 'WORKBUDDY_DSF_HOST_HANDOFF'),
+    reason_code: reason ?? (specialist ? 'NATIVE_TERRA_REQUIRED' : provider ? 'LOCAL_PROVIDER_REQUIRED' : 'WORKBUDDY_DSF_HOST_HANDOFF'),
     handoff: true,
     selected_source: plan.source,
     selected_backend: plan.executor.backend,

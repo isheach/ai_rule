@@ -2,6 +2,8 @@
 
 用默认与命名 MCP 服务建立各自的本机任务域。若只需要一个 Sol 在同一根会话并发多个独立任务，可以启用 [DSH 根池](root-pool.md)。 [运行入口选择](../skills/multi-agent-dispatch/references/dsh.md#选择入口)
 
+传统实例可在注册中追加 `--pool-config` 和实际根池 JSON 的绝对路径，以读取相同的根会话路径。绑定后用实际根池 `context` 提交。已经受理的实例任务沿原 `taskId` 使用原生命周期接口。 [传统服务路径作用域](../skills/multi-agent-dispatch/references/dsh.md#选择入口)
+
 ## 实例与 runtime
 
 | 项目 | 默认实例 | 命名实例 |

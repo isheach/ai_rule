@@ -68,6 +68,40 @@ test('policy matrix: both sources, every purpose, fixed model/effort pairs', () 
   assert.equal(resolveDispatch({}).executor.backend, 'dsh');
 });
 
+test('native tasks terminate at the chosen entry or Sol and choose Gemini or Claude under either parent', async () => {
+  const events = [];
+  const agents = Object.fromEntries(['gemini', 'claude', 'dsh', 'nativeTerra', 'nativeLuna'].map(name => [name, {
+    async dispatch() { events.push(name); return { status: 'completed', backend: name }; }
+  }]));
+  const owner = {
+    async coordinate(request) {
+      events.push('sol');
+      if (request.stopAt === 'sol') {
+        assert.equal(request.backend, undefined);
+        assert.equal(request.delegatePeer, undefined);
+      } else await request.backend.submit({ prompt: request.prompt });
+      return { status: 'completed', task_id: 'native-sol', model: SOL_MODEL, reasoning_effort: SOL_REASONING_EFFORT };
+    }
+  };
+  const options = { ...agents, nativeSol: owner, nativeDirectSol: owner,
+    nativeAstra: { async dispatch() { events.push('astra'); return { status: 'completed' }; } } };
+  const input = { prompt: 'Do the work yourself when the call path ends here.' };
+  const submit = overrides => dispatchLayeredTask({ ...input, ...overrides }, options);
+  await submit({ stopAt: 'astra' });
+  await submit({ stopAt: 'sol', purpose: 'writing' });
+  await submit({ entryStructure: 'sol', stopAt: 'sol' });
+  assert.deepEqual(events.splice(0), ['astra', 'sol', 'sol']);
+  for (const backend of ['gemini', 'claude']) {
+    await submit({ backend, dispatchVia: 'entry' });
+    await submit({ backend });
+    await submit({ backend, entryStructure: 'sol' });
+    assert.deepEqual(events.splice(0), [backend, 'sol', backend, 'sol', backend]);
+  }
+  await assert.rejects(submit({ stopAt: 'sol', backend: 'Claude' }), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  await assert.rejects(submit({ backend: 'Gemini', allowedAgents: ['dsh'] }), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  assert.deepEqual(events, []);
+});
+
 test('explicit backend: WorkBuddy selectable, omitted stays DSH, incompatible choices fail closed', () => {
   const defaulted = resolveDispatch({ purpose: 'general' });
   assert.equal(defaulted.executor.backend, 'dsh');

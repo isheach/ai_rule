@@ -9,5 +9,15 @@
   "running_cap": 3,
   "ttl_hours": 24,
   "hy4_manifest": "D:\\ai_rule-state\\codebuddy-acp.local.json",
-  "fallback_authorization_ref": "local-pre-admission-approval-2026-11"
+  "fallback_authorization_ref": "local-pre-admission-approval-2026-11",
+  "providers": {
+    "gemini": {
+      "enabled": false,
+      "capabilities": { "readOnly": true, "workspaceWrite": false }
+    },
+    "claude": {
+      "enabled": false,
+      "capabilities": { "readOnly": true, "workspaceWrite": false, "commands": false }
+    }
+  }
 }

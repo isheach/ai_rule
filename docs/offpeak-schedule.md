@@ -2,6 +2,8 @@
 
 在当前 DSH 会话说“本会话用峰谷模式 2”即可选用该模式。“关闭峰谷”和“开启峰谷”分别对应 1 和 3。各选项、设置工具和续跑边界见 [DSH 调度参考](../skills/multi-agent-dispatch/references/dsh.md#schedulemode-如何作用)。
 
+峰谷针对 DSH 路径生效。截止于 Astra 或 Sol 的任务由目标层直接完成。显式 Gemini 或 Claude 使用各自官方 CLI。模式 2 交接和模式 3 预准入回退使用本次路径允许的对应后端。 [调度路径](../skills/multi-agent-dispatch/references/dispatch-paths.md)
+
 ## 日历与状态
 
 - 默认日历为工作日 UTC+8 的 09:00–12:00、14:00–18:00。例行日历由注册或内置配置提供。启用日历时，DSH 在峰前十分钟关闭新任务准入，谷时检查任务预算及 60 秒余量。 [仓库日历](../config/offpeak.schedule.json) · [OpenCode Go](https://opencode.ai/v2/docs/console/go/)
