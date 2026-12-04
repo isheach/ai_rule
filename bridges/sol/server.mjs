@@ -11,6 +11,7 @@ import { SolService } from './service.mjs';
 import { PURPOSES } from '../dispatch.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 import { PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
+import { executorSettingTools, taskSettingFields } from '../model-settings.mjs';
 import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -21,8 +22,11 @@ const task = { idempotencyKey: text, taskId: text };
 const handoff = {
   ...task, dsfId: text, controllerEpoch: { type: 'integer', minimum: 0 }, coordinatorMode: source, backend: choices(...EXECUTION_BACKENDS), purpose: choices(...PURPOSES), goal: text, cwd: text,
   permissionMode: choices(...EXECUTION_PERMISSIONS), authorizationNote: text, constraints: text, contextSummary: text,
-  acceptance: text, acceptTerraCharges: { type: 'boolean', description: 'Explicit billing consent for a specialist API Terra task. Required before the protected Terra client sends a response.' },
-  model: text, sessionId: text, ...PATH_PROPERTIES,
+  acceptance: text, title: { type: 'string', description: 'Optional short, nonsecret name shown in the local task list.' },
+  acceptSolCharges: { type: 'boolean', description: 'Explicit user consent for this task’s protected Sol Responses charges. Choosing API as a preference is separate.' },
+  acceptTerraCharges: { type: 'boolean', description: 'Explicit billing consent for a specialist API Terra task. Required before the protected Terra client sends a response.' },
+  acceptAntigravityUsage: { type: 'boolean', description: 'Explicit user consent to sending this task’s content to Google Antigravity and using its allowance.' },
+  model: text, sessionId: text, ...taskSettingFields, ...PATH_PROPERTIES,
   providerChildren: { type: 'array', items: choices('gemini', 'claude'), uniqueItems: true, description: 'Explicitly authorized local provider collaborators for independent child work.' },
   acceptPeerCharges: { type: 'boolean', description: 'Explicit billing consent for Sol to call available Terra or Luna collaborators when this API coordination needs one. No calls are made merely by enabling consent.' },
   timeoutMs: { type: 'integer', minimum: DSH_TIMEOUT_MS.minimum, maximum: DSH_TIMEOUT_MS.maximum,
@@ -38,6 +42,7 @@ const tool = (name, description, properties = {}, required = [], readOnlyHint = 
   annotations: { readOnlyHint }
 });
 const TOOLS = [
+  ...executorSettingTools(text),
   ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => tool(name, name.replaceAll('_', ' '), properties, required, name === 'get_dispatch_path')),
   tool('get_sol_entry_structure', 'Read the verified root’s current entry structure.', {}, [], true),
   tool('set_sol_entry_structure', 'Set only the verified root’s entry structure for future work.', { entryStructure: PATH_PROPERTIES.entryStructure }, ['entryStructure']),
@@ -72,6 +77,8 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
   const responses = new ResponsesClient({ config, callBroker });
   const service = new SolService({ config, responses, clock, dispatch });
   const runtime = config.pool.runtime_config ? new RuntimeClient(config.pool.runtime_config) : null;
+  const nativeSessions = sessionsRoot ?? runtime?.config.central?.sessionsRoot;
+  const managedPreferences = config.managedSourceSelection;
   const runs = new Map();
   let initialized = false;
   let input = '';
@@ -85,34 +92,42 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     const selected = TOOLS.find(tool => tool.name === name);
     if (!selected) throw Error('Unknown Sol coordinator tool.');
     validate(selected, args);
-    const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot });
+    const inspectCaller = ['start_sol_coordination', 'run_sol_coordination', 'set_executor_settings'].includes(name);
+    const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot: nativeSessions, inspectCaller });
     const { rootId } = contextRecord;
     const identity = identityFor(contextRecord, 'api', config.pool.allow_write);
     const role = identifyEntryCaller?.(contextRecord);
-    if (['astra', 'sol', 'user', 'host'].includes(role)) identity.role = role;
+    if (['astra', 'sol', 'user', 'host', 'other'].includes(role)) contextRecord.caller = { role, evidence: 'trusted_host_adapter' };
+    identity.role = contextRecord.caller?.role;
     const { context, idempotencyKey: key, taskId } = args;
-    if (name === 'get_sol_coordinator_mode') return service.mode(rootId);
-    if (name === 'set_sol_coordinator_mode') return service.setMode(rootId, args.mode);
+    if (name === 'get_executor_settings' || name === 'set_executor_settings') {
+      if (!runtime) throw Error('A managed runtime is required for worker settings.');
+      const { context: reference, ...selection } = args;
+      return runtime.call(name === 'get_executor_settings' ? 'getExecutorSettings' : 'setExecutorSettings', identity, selection);
+    }
+    if (name === 'get_sol_coordinator_mode') return managedPreferences ? runtime.call('getSolMode', identity) : service.mode(rootId);
+    if (name === 'set_sol_coordinator_mode') return managedPreferences ? runtime.call('setSolMode', identity, { mode: args.mode }) : service.setMode(rootId, args.mode);
     if (Object.hasOwn(PATH_TOOL_FIELDS, name)) return callPathTool(service.paths, name, contextRecord, args);
     if (name === 'get_sol_entry_structure' || name === 'set_sol_entry_structure') {
       const path = name === 'get_sol_entry_structure' ? service.paths.get(rootId) : service.paths.set(rootId, contextRecord.childId, args);
       return { ...path, entry_structure: path.dispatch_path.entryStructure, entry_structure_source: path.path_source };
     }
-    if (name === 'resolve_layer_dispatch') return service.resolve(rootId, {
-      ...(args.purpose === undefined ? {} : { purpose: args.purpose }),
-      ...(args.backend === undefined ? {} : { backend: args.backend }), ...pathFields(args)
-    }, contextRecord.childId);
+    if (name === 'resolve_layer_dispatch') {
+      const resolution = { purpose: args.purpose, backend: args.backend, ...pathFields(args) };
+      return managedPreferences ? runtime.call('sol', identity, { action: 'resolve', input: resolution })
+        : service.resolve(rootId, Object.fromEntries(Object.entries(resolution).filter(([, value]) => value !== undefined)), contextRecord.childId);
+    }
     if (name === 'get_sol_schedule') return runtime ? (await runtime.call('status', identity)).schedule : service.schedule(rootId);
     if (name === 'set_sol_schedule') return runtime ? (await runtime.call('setSchedule', identity, { mode: args.scheduleMode })).schedule : service.setSchedule(rootId, args.scheduleMode);
     if (name === 'transfer_sol_dsf_controller') {
       if (!runtime) throw Error('Managed runtime setup is required before transferring a DSF.');
       const target = resolveContext({ config: args.targetSource === 'api' ? config.contextConfig : config.pool,
-        reference: args.targetContext, purpose: args.targetSource === 'api' ? SERVICE : 'dsh-root-pool', sessionsRoot });
+        reference: args.targetContext, purpose: args.targetSource === 'api' ? SERVICE : 'dsh-root-pool', sessionsRoot: nativeSessions });
       return runtime.call('transfer', identity, { dsfId: args.dsfId, controllerEpoch: args.controllerEpoch,
         target: identityFor(target, args.targetSource), commandId: args.commandId });
     }
     const lifecycle = { get_sol_coordination: 'get', wait_sol_coordination: 'wait', cancel_sol_coordination: 'cancel' }[name];
-    if (runtime && lifecycle && !['Terra', 'Antigravity'].includes(service.journal.get(rootId, key)?.requested_backend)) {
+    if (runtime && lifecycle && (runtime.config.central || !['Terra', 'Antigravity'].includes(service.journal.get(rootId, key)?.requested_backend))) {
       const waitMs = args.waitMs ?? WAIT_MS.default;
       validateWaitMs(waitMs);
       return runtime.call('sol', identity, { action: lifecycle, idempotencyKey: key, taskId, waitMs });
@@ -128,9 +143,13 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     delete taskArgs.context;
     const original = service.journal.get(rootId, key);
     const choice = original ? original.dispatch_path : service.paths.resolve(rootId, args, contextRecord.childId);
-    const managed = runtime && !['Terra', 'Antigravity'].includes(original?.requested_backend)
-      && (choice?.stopAt === 'sol' || ((args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra'));
-    const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs }) : await service.start(rootId, taskArgs, identity);
+    if (!original && choice.entryStructure === 'sol' && identity.role === 'astra') {
+      return { status: 'blocked', error_code: 'DIRECT_SOL_ASTRA_CALLER', dispatch_path: choice };
+    }
+    const managed = runtime && (runtime.config.central || (!['Terra', 'Antigravity'].includes(original?.requested_backend)
+      && (choice?.stopAt === 'sol' || ((args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra'))));
+    const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs })
+      : await service.start(rootId, taskArgs, { ...identity, hostContext: contextRecord });
     if (managed && name === 'run_sol_coordination' && started.status === 'running' && !started.replayed) {
       const deadline = Date.now() + started.timeout_ms + 12000;
       let result = started;
@@ -159,7 +178,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     if (method === 'initialize') {
       initialized = true;
       const protocolVersion = PROTOCOLS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0];
-      return reply(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: SERVICE, version: '1.0.0' } });
+      return reply(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: config.mcpServerName, version: '1.2.0' } });
     }
     if (method === 'ping') return reply(id, {});
     if (!initialized) return error(id, -32002, 'Initialize the MCP connection first.');

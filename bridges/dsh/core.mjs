@@ -277,7 +277,7 @@ export class TaskManager {
   status() {
     const lock = this.lockInfo();
     return { instance: this.instance, instance_id: `dsh:${this.instance}`, mcp_server_name: this.mcpServerName(),
-      bridge_version: VERSION, bridge_pid: process.pid, backend: 'dsh', profile: 'headless', expected_route: ROUTE,
+      bridge_version: VERSION, bridge_pid: process.pid, backend: 'dsh', profile: 'headless', expected_route: this.cli.route ?? ROUTE,
       active_task_id: this.active?.record.task_id || null, allow_workspace_write: this.allowWrite, max_concurrency: 1,
       runtime: this.runtime, instance_metadata_path: this.instanceMetadataPath, transport: 'stdio', starts_opencode_cli: false,
       os_sandbox_attested: false, lock_present: Boolean(lock), lock_owner: lock,
@@ -401,7 +401,7 @@ export class TaskManager {
       // Leave an unreadable or foreign lock in place for human inspection.
     }
   }
-  async start(input, { writes = [], writeScopes = [], commands = [] } = {}) {
+  async start(input, { writes = [], writeScopes = [], commands = [], managedRun, dispatchCaller } = {}) {
     let task;
     try { task = validateTask(input, this.allowWrite); }
     catch (error) {
@@ -459,7 +459,9 @@ export class TaskManager {
     let window;
     let record;
     try {
-      fs.writeFileSync(fd, JSON.stringify({ schema: 1, instance: this.instance, runtime: this.runtime, owner_pid: process.pid, task_id: null, started_at: now() }));
+      const owner = { schema: 1, instance: this.instance, runtime: this.runtime, owner_pid: process.pid,
+        ...(managedRun ? { managed_run: managedRun } : {}) };
+      fs.writeFileSync(fd, JSON.stringify({ ...owner, task_id: null, started_at: now() }));
       fs.closeSync(fd); fd = undefined;
       const recorded = replay();
       if (recorded) {
@@ -512,6 +514,7 @@ export class TaskManager {
       const dir = path.join(this.runtime, id);
       fs.mkdirSync(dir, { mode: 0o700 });
       record = { task_id: id, instance: this.instance, instance_id: `dsh:${this.instance}`, runtime: this.runtime, backend: 'dsh', ...verified,
+        ...(dispatchCaller ? { dispatch_caller: dispatchCaller } : {}),
         requested_route: this.cli.route ?? ROUTE, actual_route: null,
         schedule_at_start: window.enabled ? { mode: window.mode, hard_stop_at: window.hard_stop_at, stop_new_at: window.stop_new_at, timezone: window.timezone, resume_automatically: false } : null,
         session_id: task.sessionId || null, session_resume: Boolean(task.sessionId), session_owner_task_id: sessionOwner?.owner_task_id || null,
@@ -521,7 +524,7 @@ export class TaskManager {
         native_tool_calls: 0, final_reason: null, answer: '', diagnostics: [], receipt_path: this.receiptPath(id), files_changed: null, verification: 'not_yet_reviewed' };
       writeJSON(record.receipt_path, record);
       fs.writeFileSync(requestFile, JSON.stringify({ schema: 2, task_id: id, fingerprint }), { flag: 'wx', mode: 0o600 });
-      fs.writeFileSync(lock, JSON.stringify({ schema: 1, instance: this.instance, runtime: this.runtime, owner_pid: process.pid, task_id: id, started_at: record.started_at }));
+      fs.writeFileSync(lock, JSON.stringify({ ...owner, task_id: id, started_at: record.started_at }));
       let finishPromise;
       const finished = new Promise(resolve => { finishPromise = resolve; });
       const active = { record, child: null, stopReason: null, finished, finishPromise, scheduleTimer: null, scheduleMode: mode };
@@ -529,7 +532,7 @@ export class TaskManager {
       this.pending.set(id, finished);
       const executor = this.cli.launch ?? this.cli;
       const child = spawn(executor.command, [...executor.prefix, ...dshArgs(task)], {
-        cwd: task.cwd, env: this.cli.env ?? executorEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
+        cwd: task.cwd, env: executor.env ?? this.cli.env ?? executorEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
       });
       active.child = child;
       record.pid = child.pid || null;

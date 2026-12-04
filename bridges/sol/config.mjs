@@ -7,7 +7,7 @@ import { loadPoolConfig, validatePoolConfig } from '../pool/service.mjs';
 import { WORKBUDDY_DSF } from '../workbuddy/dispatch.mjs';
 import { loadProjectConfig, PROJECT_CONTRACT, PROJECT_SERVER_ENTRY } from '../workbuddy/project-config.mjs';
 import { DSH_TIMEOUT_MS } from '../task-lifecycle.mjs';
-import { BACKEND_NAMES } from '../dispatch/policy.mjs';
+import { BACKEND_NAMES, SOL_MODEL, SOL_REASONING_EFFORT } from '../dispatch/policy.mjs';
 
 export const SERVICE = 'sol-coordinator';
 export const CoordinatorMode = Object.freeze({ SUBSCRIPTION: 'subscription', API: 'api' });
@@ -131,7 +131,7 @@ function loadWorkBuddy(value, reservedEnv) {
 }
 
 export function validateSolConfig(value, { poolConfig } = {}) {
-  object(value, ['state_dir', 'pool_config', 'openai', 'limits', 'workbuddy', 'antigravity'], 'coordinator configuration');
+  object(value, ['state_dir', 'pool_config', 'openai', 'limits', 'workbuddy', 'antigravity', 'managed_source_selection', 'mcp_server_name'], 'coordinator configuration');
   const poolFilename = absolute(value.pool_config, 'pool_config');
   const pool = poolConfig ? validatePoolConfig(poolConfig) : loadPoolConfig(poolFilename);
   const workspaceRoot = existing(pool.workspace_root, 'workspace_root', 'directory');
@@ -154,6 +154,14 @@ export function validateSolConfig(value, { poolConfig } = {}) {
     throw Error('openai.credential_source must be windows-broker.');
   }
   if (openai.credential_source && reservedEnv.length) throw Error('Remove legacy OpenAI environment references from the broker configuration.');
+  const managedSourceSelection = value.managed_source_selection ?? false;
+  if (typeof managedSourceSelection !== 'boolean') throw Error('managed_source_selection must be boolean.');
+  const mcpServerName = value.mcp_server_name ?? SERVICE;
+  if (typeof mcpServerName !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(mcpServerName)) throw Error('Invalid mcp_server_name.');
+  if (managedSourceSelection && (!pool.runtime_config || openai.credential_source !== 'windows-broker'
+    || openai.model !== SOL_MODEL || openai.reasoning_effort !== SOL_REASONING_EFFORT)) {
+    throw Error('Managed Sol source selection requires the project runtime and the protected GPT-6.2 Sol Max broker.');
+  }
   const supplied = object(value.limits ?? {}, Object.keys(LIMITS), 'limits');
   const limits = Object.fromEntries(Object.entries(LIMITS).map(([key, [fallback, min, max]]) => {
     const number = supplied[key] ?? fallback;
@@ -165,7 +173,7 @@ export function validateSolConfig(value, { poolConfig } = {}) {
   const legacyAntigravity = value.antigravity !== undefined;
   const workbuddy = loadWorkBuddy(value.workbuddy, reservedEnv);
   if (legacyAntigravity && workbuddy?.envVars.includes('GEMINI_API_KEY')) throw Error('The legacy Gemini API key cannot be passed to WorkBuddy.');
-  return { stateDir, workspaceRoot, contextConfig, pool, openai, limits, reservedEnv, legacyAntigravity, workbuddy };
+  return { stateDir, workspaceRoot, contextConfig, pool, openai, limits, reservedEnv, legacyAntigravity, workbuddy, managedSourceSelection, mcpServerName };
 }
 
 export function loadSolConfig(filename) {

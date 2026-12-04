@@ -6,10 +6,14 @@ import { COORDINATOR_MODES, CoordinatorMode, SAFE_KEY } from './config.mjs';
 export const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 export const now = () => new Date().toISOString();
 
-function ensureDirectory(dir) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+function checkDirectory(dir) {
   const canonical = fs.realpathSync(dir);
   if (path.relative(dir, canonical) || !fs.lstatSync(dir).isDirectory()) throw Error('Coordinator state directory has an unexpected canonical path.');
+}
+
+function ensureDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  checkDirectory(dir);
 }
 
 function read(file) {
@@ -44,14 +48,17 @@ export class SolJournal {
     this.directory = directory;
   }
 
-  root(rootId) {
+  root(rootId, create = true) {
     const dir = path.join(this.directory, 'root-' + digest(rootId));
-    ensureDirectory(dir);
+    if (create) ensureDirectory(dir);
+    else checkDirectory(dir);
     return dir;
   }
 
   mode(rootId) {
-    const record = read(path.join(this.root(rootId), 'mode.json'));
+    let record;
+    try { record = read(path.join(this.root(rootId, false), 'mode.json')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (!record) return { coordinator_mode: CoordinatorMode.SUBSCRIPTION, updated_at: null };
     if (record.schema !== 1 || record.root_id !== rootId || !COORDINATOR_MODES.includes(record.coordinator_mode)) throw Error('Invalid recorded coordinator mode.');
     return { coordinator_mode: record.coordinator_mode, updated_at: record.updated_at };

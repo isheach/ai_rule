@@ -28,6 +28,8 @@ Sol 在自己的宿主 shell 从已注册入口获取短期 opaque `context_ref`
 
 上下文默认有效 5 分钟，从原宿主上下文刷新。引用的用途是路由和根绑定。本机同 OS 账户的进程仍处于同一信任边界。公开工具接收 `context` 与本根任务的键或 ID。每个子进程的控制仍取决于原所有者。
 
+Windows 上已有运行目录可能以另一条路径记录。根池会核对目录的物理身份、派生的 worker 路径及每一级目录归属。两个写法指向同一受管目录时，原任务、租约和活动锁可继续使用。其他目录、链接和无法核实的归属仍会阻止准入。
+
 同一根池的 `get_dispatch_path` 读回当前根路径。已验证的原根使用 `set_dispatch_path` 更新后续任务的路径，`hold_dispatch_path` 与 `release_dispatch_path` 覆盖一次原生交接。截止到 Sol 或 Astra 时，执行层任务请求不会创建 DSH worker 或派发 Gemini/Claude。已有任务继续按原键及原入口查询。 [会话设置与一次性覆盖](../skills/multi-agent-dispatch/references/dispatch-paths.md#会话设置与仅本次覆盖)
 
 | 状态 | 归属与处理 |

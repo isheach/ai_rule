@@ -2,12 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { assertAgentAllowed } from '../dispatch/path.mjs';
 import { sha256, taskFingerprint } from '../hy4/policy.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
-import { normalizeProviderTask, prepareLaunch, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, validateProviderConfig } from './config.mjs';
+import { normalizeProviderTask, prepareLaunch, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, usesAntigravity, validateProviderConfig } from './config.mjs';
+import { LOCAL_PROVIDERS } from '../dispatch/policy.mjs';
 import { ProviderStream, sanitizeProviderText } from './protocol.mjs';
+import { cleanTaskTitle, taskTitle } from '../task-title.mjs';
+import { providerSessionKey, terminalActivity } from '../runtime/session-retention.mjs';
 
 export { validateProviderConfig };
 
@@ -15,10 +19,12 @@ const keyFile = key => `task-${sha256(key)}.json`;
 const isTaskFile = name => /^task-[a-f0-9]{64}\.json$/.test(name);
 const now = () => new Date().toISOString();
 const terminal = new Set(['completed', 'failed', 'refused', 'cancelled', 'timed_out', 'unknown_after_disconnect', 'not_accepted']);
+const confirmedTerminal = new Set([...terminal].filter(status => status !== 'unknown_after_disconnect'));
 const reject = (code, message) => { throw providerError(code, message); };
 const stateError = () => providerError('PROVIDER_RECEIPT_UNREADABLE', 'The local provider receipt is unreadable. Inspect the original handle before retrying.', 'unknown');
 const notFound = () => providerError('PROVIDER_TASK_NOT_FOUND', 'No provider receipt matches this scope and task handle.');
 const validKey = value => typeof value === 'string' && SAFE_PROVIDER_KEY.test(value) && sanitizeProviderText(value) === value;
+const providersByName = { gemini: 'Gemini', claude: 'Claude Code', 'antigravity-claude': 'Antigravity Claude' };
 
 function validateScope(scope) {
   if (typeof scope !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(scope) || sanitizeProviderText(scope) !== scope) {
@@ -38,9 +44,12 @@ function readRecord(directory, filename, scope) {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > 256000) throw stateError();
     const record = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (record?.schema !== 1 || record.scope !== scope || !validKey(record.idempotency_key)
+    const validScope = scope === undefined
+      ? typeof record?.scope === 'string' && path.basename(directory) === `root-${sha256(record.scope)}`
+      : record?.scope === scope;
+    if (record?.schema !== 1 || !validScope || !validKey(record.idempotency_key)
       || keyFile(record.idempotency_key) !== filename || !PROVIDER_SESSION_ID.test(record.task_id ?? '')
-      || !['gemini', 'claude'].includes(record.backend) || !(record.status === 'running' || terminal.has(record.status))) throw stateError();
+      || !LOCAL_PROVIDERS.includes(record.backend) || !(record.status === 'running' || terminal.has(record.status))) throw stateError();
     return record;
   } catch (error) {
     if (error.code === 'ENOENT') return null;
@@ -75,9 +84,11 @@ function signalChild(child, force) {
   catch { try { child.kill(signal); } catch {} }
 }
 
+const sessionLockPath = (directory, backend, id) => path.join(directory, `session-${sha256(`${backend}:${id}`)}.lock`);
+
 function lockSession(directory, task, taskId) {
   if (!task.sessionId) return null;
-  const lock = path.join(directory, `session-${sha256(`${task.backend}:${task.sessionId}`)}.lock`);
+  const lock = sessionLockPath(directory, task.backend, task.sessionId);
   try { fs.writeFileSync(lock, `${taskId}\n`, { flag: 'wx', mode: 0o600 }); }
   catch (error) {
     if (error.code === 'EEXIST') reject('PROVIDER_SESSION_BUSY', 'The original provider session has a live or unresolved continuation. Query that task first.');
@@ -92,7 +103,7 @@ function releaseSession(lock) {
 }
 
 function publicReceipt(record, owner) {
-  const { schema, fingerprint, scope, requested_session_id, execution_identity, authorization_hash, ...receipt } = record;
+  const { schema, fingerprint, scope, requested_session_id, execution_identity, authorization_hash, worker_cwd, ...receipt } = record;
   if (!owner && receipt.status === 'running') {
     receipt.status = 'unknown_after_disconnect';
     receipt.admission_state = 'unknown';
@@ -103,8 +114,9 @@ function publicReceipt(record, owner) {
     final: terminal.has(receipt.status) ? { reason: { kind: receipt.status, code: receipt.error_code, message: receipt.message } } : null };
 }
 
-export class ProviderTasks {
+export class ProviderTasks extends EventEmitter {
   constructor({ stateDir, config, workspaceRoot, allowWrite = false }) {
+    super();
     if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw Error('An absolute provider state directory is required.');
     if (typeof workspaceRoot !== 'string' || !path.isAbsolute(workspaceRoot)) throw Error('An absolute provider workspace root is required.');
     this.config = validateProviderConfig(config && Object.hasOwn(config, 'providers') ? config.providers : config);
@@ -114,6 +126,104 @@ export class ProviderTasks {
     this.versionCache = new Map();
     this.active = new Map();
     this.closing = null;
+    this.taskSummaries = new Map();
+    this.unreadableReceipts = 0;
+    for (const root of fs.readdirSync(this.stateDir, { withFileTypes: true })) {
+      if (!root.isDirectory() || !/^root-[a-f0-9]{64}$/.test(root.name)) continue;
+      const directory = path.join(this.stateDir, root.name);
+      try {
+        for (const filename of fs.readdirSync(directory).filter(isTaskFile)) {
+          try {
+            const record = readRecord(directory, filename);
+            if (record) this.remember(record);
+          } catch { this.unreadableReceipts++; }
+        }
+      } catch { this.unreadableReceipts++; }
+    }
+  }
+
+  remember(record) {
+    const { task_id: id, scope, backend, status, session_id, requested_session_id, configured_model, returned_model,
+      created_at, ended_at, usage, cumulative_usage, error_code } = record;
+    this.taskSummaries.set(id, { id, title: cleanTaskTitle(record.title), scope, backend, status, session_id, requested_session_id, model: returned_model ?? configured_model,
+      settings_model: record.executor_settings?.model ?? configured_model, project_directory: record.workspace_root ?? null, working_directory: record.cwd ?? null,
+      created_at, ended_at, usage, cumulative_usage, error_code });
+  }
+
+  changed(record) {
+    this.remember(record);
+    this.emit('change');
+  }
+
+  snapshot(scope) {
+    const records = [...this.taskSummaries.values()].filter(task => scope === undefined || task.scope === scope)
+      .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    const bySession = new Map();
+    const tasks = [];
+    for (const record of records) {
+      const active = this.active.get(record.id);
+      let status = record.status;
+      if (status === 'running') status = active ? (active.stopReason ? 'stopping' : 'running') : 'unknown_after_disconnect';
+      const { requested_session_id, settings_model, ...metadata } = record;
+      const task = { ...metadata, status };
+      const id = providerSessionKey(task.backend, task.scope, task.session_id ?? task.id);
+      if (!bySession.has(id)) bySession.set(id, { items: [], origin: null });
+      const session = bySession.get(id);
+      session.items.push(task);
+      if (!requested_session_id && !session.origin) session.origin = task;
+      tasks.push(task);
+    }
+    const sessions = [...bySession].map(([id, { items, origin }]) => {
+      const last = items.at(-1);
+      const current = items.findLast(task => ['running', 'stopping', 'unknown_after_disconnect'].includes(task.status));
+      const usage = items.findLast(task => task.cumulative_usage ?? task.usage);
+      const fallback = `${providersByName[last.backend]} ${(last.session_id ?? last.id).slice(0, 8)}`;
+      return { id, kind: 'provider', name: origin?.title ?? fallback, name_source: origin?.title ? 'task' : 'default',
+        project_directory: last.project_directory, working_directory: last.working_directory,
+        backend: last.backend, model: last.model, schedule_scope: last.scope, session_id: last.session_id,
+        state: current?.status ?? 'idle', active_task_id: current?.id ?? null, last_activity_at: last.ended_at ?? last.created_at,
+        usage: usage?.cumulative_usage ?? usage?.usage ?? null,
+        tasks: items.slice(-8).reverse().map(({ scope, cumulative_usage, project_directory, working_directory, ...task }) => task) };
+    });
+    return { sessions, tasks, unreadable_receipts: this.unreadableReceipts };
+  }
+
+  retentionActivity() {
+    const evidence = new Map();
+    if (this.unreadableReceipts) return evidence;
+    for (const task of this.taskSummaries.values()) {
+      for (const id of new Set([task.session_id ?? task.id, task.requested_session_id].filter(Boolean))) {
+        const key = providerSessionKey(task.backend, task.scope, id);
+        if (!evidence.has(key)) evidence.set(key, { tasks: [], id, scope: task.scope, backend: task.backend });
+        evidence.get(key).tasks.push(task);
+      }
+    }
+    const activity = new Map();
+    for (const [key, group] of evidence) {
+      const lock = sessionLockPath(path.join(this.stateDir, `root-${sha256(group.scope)}`), group.backend, group.id);
+      const ownsTask = group.tasks.some(task => this.active.has(task.id));
+      let pinned;
+      try { pinned = Boolean(fs.lstatSync(lock, { throwIfNoEntry: false })); }
+      catch { pinned = true; }
+      activity.set(key, pinned || ownsTask ? null : terminalActivity(group.tasks, confirmedTerminal));
+    }
+    return activity;
+  }
+
+  geminiSettingsModel(id, scope) {
+    const matches = [...this.taskSummaries.values()].filter(task => task.backend === 'gemini'
+      && (!scope || task.scope === scope) && (task.id === id || task.session_id === id) && task.status !== 'not_accepted');
+    const models = new Set(matches.map(task => task.settings_model));
+    return models.size === 1 ? matches[0].settings_model : null;
+  }
+
+  configuredProviders() {
+    return Object.entries(this.config).filter(([, config]) => config.enabled).map(([backend, config]) => ({
+      backend, transport: usesAntigravity(backend) ? 'agy-cli' : 'claude-cli',
+      ...(config.model ? { configured_model: config.model } : {}), ...(config.models ? { allowed_models: config.models } : {}),
+      ...(config.version ? { configured_cli_version: config.version } : {}),
+      ...(usesAntigravity(backend) ? { local_proxy_configured: Boolean(config.proxy), usage_consent_required: backend === 'antigravity-claude' || config.requireUsageConsent === true } : {})
+    }));
   }
 
   directory(scope, create = false) {
@@ -157,45 +267,75 @@ export class ProviderTasks {
     return { ...publicReceipt(record, this.active.has(record.task_id)), replayed: true };
   }
 
-  previous(directory, scope, task, identity, configuredModel, authorizationHash) {
+  previous(directory, scope, task) {
     if (!task.sessionId) return null;
     const previous = this.records(directory, scope).filter(record => record.backend === task.backend
       && (record.session_id === task.sessionId || record.requested_session_id === task.sessionId) && record.status !== 'not_accepted')
       .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
     if (!previous || previous.session_id !== task.sessionId || previous.cwd !== task.cwd || previous.permission_mode !== task.permissionMode
-      || previous.capability !== task.capability || previous.execution_identity !== identity || previous.configured_model !== configuredModel
-      || previous.authorization_hash !== authorizationHash) {
+      || previous.capability !== task.capability) {
       reject('PROVIDER_SESSION_SCOPE_MISMATCH', 'The requested provider session has no matching prior receipt in this workspace and permission scope.');
     }
     if (['running', 'unknown_after_disconnect'].includes(previous.status)) reject('PROVIDER_SESSION_BUSY', 'The previous provider task outcome is unresolved. Query its original receipt.');
     return previous;
   }
 
-  start(scope, input) {
+  start(scope, input, caller, { workspaceRoot = this.workspaceRoot, textWorkspace, allowWrite = this.allowWrite, resolveWorkerSettings } = {}) {
     const directory = this.directory(scope, true);
-    const task = normalizeProviderTask(input, this.workspaceRoot);
-    const fingerprint = sha256(JSON.stringify({ task: taskFingerprint(task), model: task.model ?? null,
+    const { title: suppliedTitle, model, reasoningEffort, settingsRef, ...request } = input ?? {};
+    if (!resolveWorkerSettings && (reasoningEffort !== undefined || settingsRef !== undefined)) {
+      reject('SETTINGS_BACKEND_INVALID', 'Select a managed DSH or Gemini worker to use these settings.');
+    }
+    if (!resolveWorkerSettings && model !== undefined) request.model = model;
+    const strict = this.config[input?.backend]?.strictTextOnly;
+    const defaultCapability = input?.capability === undefined || input.capability === 'default';
+    const task = normalizeProviderTask(strict && defaultCapability ? { ...request, capability: 'text-only' } : request, workspaceRoot);
+    const title = taskTitle(suppliedTitle, task.prompt);
+    const fingerprint = sha256(JSON.stringify({ task: taskFingerprint(task), model: model ?? null,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(settingsRef === undefined ? {} : { settingsRef }),
+      ...(task.acceptAntigravityUsage === true ? { acceptAntigravityUsage: true } : {}),
       parentIdempotencyKey: task.parentIdempotencyKey ?? null, dispatchPath: task.dispatchPath ?? null }));
     const old = readRecord(directory, keyFile(task.idempotencyKey), scope);
     if (old) return this.existing(old, fingerprint);
     if (this.closing) reject('PROVIDER_BRIDGE_CLOSED', 'The provider bridge is closing.');
     if (task.dispatchPath) assertAgentAllowed(task.dispatchPath, task.backend);
-    const launch = prepareLaunch(task, this.config[task.backend], this.workspaceRoot, this.allowWrite, this.versionCache);
-    const identity = sha256(JSON.stringify([launch.executable, os.homedir()]));
     const authorizationHash = sha256(JSON.stringify([task.writes, task.writeScopes, task.commands]));
     const taskId = randomUUID();
-    let lock;
-    let previous;
-    const record = { schema: 1, fingerprint, scope, execution_identity: identity, authorization_hash: authorizationHash, task_id: taskId,
-      idempotency_key: task.idempotencyKey, backend: task.backend, status: 'running', admission_state: 'accepted',
-      cwd: task.cwd, permission_mode: task.permissionMode, capability: task.capability, timeout_ms: task.timeoutMs,
-      dispatch_path: task.dispatchPath ?? null, parent_idempotency_key: task.parentIdempotencyKey ?? null,
-      configured_model: launch.model, returned_model: null, cli_version: launch.version, cli_agent: launch.agent,
-      requested_session_id: task.sessionId ?? null, session_id: null, answer: null, usage: null, cumulative_usage: null,
-      usage_unknown: true, created_at: now(), ended_at: null, exit_code: null, signal: null, error_code: null, message: null };
+    let lock, previous, launch, record, workerTask;
     try {
       lock = lockSession(directory, task, taskId);
-      previous = this.previous(directory, scope, task, identity, launch.model, authorizationHash);
+      previous = this.previous(directory, scope, task);
+      if (textWorkspace && (!strict || !usesAntigravity(task.backend) || task.capability !== 'text-only')) {
+        reject('PROVIDER_SCOPE_UNSUPPORTED', 'The central runtime uses the strict text-only Antigravity profile.');
+      }
+      const workerCwd = previous ? previous.worker_cwd ?? task.cwd : textWorkspace ?? task.cwd;
+      if ((previous?.workspace_root && previous.workspace_root !== workspaceRoot)
+        || (workerCwd !== task.cwd && workerCwd !== textWorkspace)
+        || (textWorkspace && fs.realpathSync.native(workerCwd) !== workerCwd)) {
+        reject('PROVIDER_SESSION_SCOPE_MISMATCH', 'The original provider workspace no longer matches.');
+      }
+      const pair = resolveWorkerSettings?.({ model, reasoningEffort, settingsRef }, previous?.configured_model);
+      const selectedModel = pair?.model ?? task.model ?? (task.backend === 'gemini' ? previous?.configured_model : undefined);
+      workerTask = { ...task, cwd: workerCwd, ...(selectedModel ? { model: selectedModel } : {}) };
+      launch = prepareLaunch(workerTask, this.config[task.backend], workerCwd === textWorkspace ? textWorkspace : workspaceRoot, allowWrite, this.versionCache);
+      const identity = sha256(JSON.stringify([launch.executable, os.homedir()]));
+      if (previous && (previous.execution_identity !== identity || previous.configured_model !== launch.model
+        || previous.authorization_hash !== authorizationHash)) {
+        reject('PROVIDER_SESSION_SCOPE_MISMATCH', 'The requested provider session has no matching prior receipt in this workspace and permission scope.');
+      }
+      record = { schema: 1, fingerprint, scope, execution_identity: identity, authorization_hash: authorizationHash, task_id: taskId,
+      idempotency_key: task.idempotencyKey, backend: task.backend, status: 'running', admission_state: 'accepted',
+      ...(title ? { title } : {}),
+      ...(usesAntigravity(task.backend) ? { provider: 'google-antigravity', transport: 'agy-cli' } : {}),
+      ...(task.acceptAntigravityUsage === true ? { antigravity_usage_consent: true } : {}),
+      cwd: task.cwd, permission_mode: task.permissionMode, capability: task.capability, timeout_ms: task.timeoutMs,
+      ...(textWorkspace ? { workspace_root: workspaceRoot, worker_cwd: workerCwd } : {}),
+      ...(caller ? { dispatch_caller: caller } : {}),
+      dispatch_path: task.dispatchPath ?? null, parent_idempotency_key: task.parentIdempotencyKey ?? null,
+      configured_model: launch.model, returned_model: null, cli_version: launch.version, cli_agent: launch.agent,
+      ...(pair ? { executor_settings: pair, settings_ref: previous?.settings_ref ?? previous?.task_id ?? taskId } : {}),
+      requested_session_id: task.sessionId ?? null, session_id: null, answer: null, usage: null, cumulative_usage: null,
+      usage_unknown: true, created_at: now(), ended_at: null, exit_code: null, signal: null, error_code: null, message: null };
       writeRecord(directory, record, true);
     } catch (error) {
       releaseSession(lock);
@@ -215,19 +355,24 @@ export class ProviderTasks {
       entry.inputSent = true;
       entry.child.stdin.end(launch.input);
     };
-    const stream = new ProviderStream(task, launch, {
+    const stream = new ProviderStream(workerTask, launch, {
       onSession: sessionId => {
         record.session_id = sessionId;
         try { writeRecord(directory, record); }
         catch { this.stop(entry, 'unknown_after_disconnect', 'PROVIDER_RECEIPT_UNREADABLE'); }
+        this.changed(record);
       },
       onScopeMismatch: () => this.stop(entry, entry.inputSent ? 'unknown_after_disconnect' : 'not_accepted', 'PROVIDER_SCOPE_MISMATCH'),
-      onReady: () => { if (task.backend === 'gemini') sendPrompt(); }
+      onReady: () => {
+        if (launch.permissionMode === 'strict') record.native_tool_permission = 'strict';
+        if (usesAntigravity(task.backend)) sendPrompt();
+      }
     });
     entry.stream = stream;
     this.active.set(taskId, entry);
+    this.changed(record);
     try {
-      const child = spawn(launch.executable, launch.args, { cwd: task.cwd, env: launch.env, shell: false, windowsHide: true,
+      const child = spawn(launch.executable, launch.args, { cwd: workerTask.cwd, env: launch.env, shell: false, windowsHide: true,
         detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
       entry.child = child;
       child.stdin.on('error', () => {});
@@ -278,6 +423,7 @@ export class ProviderTasks {
       record.message = 'The bridge could not commit the terminal provider receipt. Inspect the original handle.';
     }
     this.active.delete(record.task_id);
+    this.changed(record);
     entry.resolve();
     return publicReceipt(record, false);
   }
@@ -285,6 +431,7 @@ export class ProviderTasks {
   stop(entry, status, code) {
     if (entry.stopReason || entry.child?.exitCode != null || entry.child?.signalCode != null) return;
     entry.stopReason = { status, code };
+    this.changed(entry.record);
     signalChild(entry.child, false);
     if (process.platform !== 'win32') entry.escalation = setTimeout(() => signalChild(entry.child, true), 750);
     entry.reapDeadline = setTimeout(() => {

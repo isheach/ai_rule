@@ -83,7 +83,7 @@ export function issueContext({ config, env = process.env, sessionsRoot = default
   return { context_ref: id, expires_at: value.expires_at };
 }
 
-export function resolveContext({ config, reference, sessionsRoot = defaultSessionsRoot(), clock = () => new Date(), purpose = 'dsh-root-pool' } = {}) {
+export function resolveContext({ config, reference, sessionsRoot = defaultSessionsRoot(), clock = () => new Date(), purpose = 'dsh-root-pool', inspectCaller = false } = {}) {
   const allowRoot = purpose === 'sol-coordinator' || (purpose === 'dsh-root-pool' && Boolean(config?.runtime_config));
   if (!['sol-coordinator', 'dsh-root-pool'].includes(purpose)) throw Error('Unsupported local context purpose.');
   const { dir, file } = contextFile(config, reference);
@@ -110,9 +110,15 @@ export function resolveContext({ config, reference, sessionsRoot = defaultSessio
   if (expires - created > 15 * 60 * 1000) throw Error('context reference lifetime is invalid');
   // Resolve the host parent chain AGAIN from the file's child ID. A stale or
   // edited root_chat_id is not followed, and the UUID alone is not an identity.
+  // The cwd fields come only from that fresh rollout resolution; the context
+  // file is not allowed to report a directory of its own.
   let resolved;
-  try { resolved = resolveRootChain({ childId: value.child_id, sessionsRoot, allowRoot }); }
+  try { resolved = resolveRootChain({ childId: value.child_id, sessionsRoot, allowRoot, inspectCaller }); }
   catch (error) { throw Error(`context host chain cannot be re-resolved: ${error.message}`); }
   if (resolved.rootChatId !== value.root_chat_id) throw Error('context root does not match the current host parent chain');
-  return { rootId: resolved.rootChatId, childId: value.child_id, contextId: reference, expiresAt: value.expires_at, chainLength: resolved.chain.length };
+  return { rootId: resolved.rootChatId, childId: value.child_id, contextId: reference, expiresAt: value.expires_at,
+    chainLength: resolved.chain.length, rootCwd: resolved.rootCwd, childCwd: resolved.childCwd,
+    rootWorkspaceRoots: resolved.rootWorkspaceRoots, childWorkspaceRoots: resolved.childWorkspaceRoots,
+    activeRootCwd: resolved.activeRootCwd, activeChildCwd: resolved.activeChildCwd, workspaceWrite: resolved.workspaceWrite,
+    ...(inspectCaller ? { caller: resolved.caller } : {}) };
 }

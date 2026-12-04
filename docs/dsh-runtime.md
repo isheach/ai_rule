@@ -1,13 +1,27 @@
 # DSH 常驻调度与控制台
 
-订阅 Sol 的 `dsh-root-pool` 与受保护 API Sol 的 `sol-coordinator` 可以共用一个本机调度域。逻辑 DSF、名称、账号和任务回执保存在同一个运行时。首次打开控制台或调用已接入的 MCP 时，Windows 任务计划程序按需启动普通用户的 Node 进程。关闭聊天、MCP 或控制台不会停止运行时。重启机器后首次使用时再启动。
+在另一台电脑部署当前 Windows 用户共用的入口时，从 [给 AI 的 Windows 安装指南](windows-framework-install.md) 开始。
+
+订阅 Sol 的 `dsh-root-pool` 与受保护 API Sol 的 `sol-coordinator` 可以共用一个本机调度域。逻辑 DSF、名称、账号和任务回执保存在同一个运行时。已接入的 MCP 可通过 Windows 计划任务按需启动普通用户的 Node 进程。桌面托盘连接已经运行的服务。关闭窗口会收进托盘，选择「退出面板」会结束面板，后台服务和原任务继续运行。
+
+## Windows 桌面控制台
+
+有正式历史的运行时可以在 `dsh-runtime.local.json` 设置 `recovery_dir`，使用普通用户的独立私有目录，放在 Codex 应用缓存和项目目录之外。Windows 安装脚本会核对或准备目录权限。用已有的原连接文件和账本启动后，服务会在该目录维护带校验的检查点。检查点包括原本机连接凭据和中央账本，按私有运行资料保管。供应商原始回执、模型会话文件和 Windows 凭据服务各自使用原有存储。
+
+服务先独占本机端口，再打开或恢复存储。存在有效检查点时，可按原连接身份补回缺失的缓存文件。原文件与检查点冲突、校验失败或两边都缺失时，入口会报告需要恢复原资料。已经监听的旧进程应保留，先用原连接身份核对现有任务及账本修订号。存量运行时的恢复目录由原资料建立。
+
+构建后双击 `dist\DSH Console.exe` 打开独立预览。隔离预览首选 `http://127.0.0.2:47887/`。首选端口被占用时，系统在同一回环地址分配空闲端口，界面顶部显示实际地址。每个窗口使用独立的示例数据和管理会话，关闭即清除。启动器使用 Node 22 以上和系统 Microsoft Edge WebView2 Runtime，请把它保留在本副本的 `dist` 目录内。
+
+需要从源码构建时，在 Windows 使用 `scripts\build-console.ps1`。已有正在运行并获授权的常驻调度服务时，可以在资源管理器中把它的运行时配置文件拖到 EXE，也可用 `DSH Console.exe --connect` 打开 Windows 文件选择器。经常连接同一服务时，可给快捷方式传入 `--config "D:\实际绝对路径\dsh-runtime.local.json"`。正式运行时继续使用 `127.0.0.1` 及其配置端口（默认 `47831`）。连接使用该服务的一次性控制台链接，功能以该服务的版本为准。关闭连接窗口后，设置保留在服务中，原任务继续执行。
 
 ## 本机准备
 
 1. 获取并核对指定提交。准备 64 位 Windows、Node 22 或更新版本、支持 `--patch` 的 DSH headless，以及 [已批准项目的根池配置](root-pool.md)。新版 DSH 需要支持 `llm-pi-ai` 自定义 OpenAI Chat Completions 路由。常驻运行时为每个 DSF 使用独立的 DSH home 和本地推理代理。 [DSH 配置说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/reference/README.md)
-2. 安装或升级同一 [Windows 凭据 Broker](sol-coordinator.md#windows-安装) 到本修订，保留现有策略、API 角色和配额。Broker 通过独立服务身份保护 OpenCode Go 密钥。普通用户用预先安装的 Broker 与运行时通信。对已有 Broker 可用 `scripts\setup-sol.ps1 -ExpectedRevision $revision -EnableOpenCodeGo` 预览升级，加 `-Apply` 应用，其中 `$revision` 是已核对的完整 Git 提交。先等在途调用结束。Broker 正在运行时需显式传入 `-AllowBriefRestart`。
+2. 安装或升级同一 [Windows 凭据 Broker](sol-coordinator.md#本机设置) 到本修订，保留现有策略、API 角色和配额。Broker 通过独立服务身份保护 OpenCode Go 密钥。普通用户用预先安装的 Broker 与运行时通信。对已有 Broker 可用 `scripts\setup-sol.ps1 -ExpectedRevision $revision -EnableOpenCodeGo` 预览升级，加 `-Apply` 应用，其中 `$revision` 是已核对的完整 Git 提交。先等在途调用结束。Broker 正在运行时需显式传入 `-AllowBriefRestart`。
 3. 复制 [运行时模板](../config/dsh-runtime.example.json)，填写本机绝对路径。`pool_config` 指向现有根池配置。若也使用 API Sol 或已配置的 WorkBuddy DSF，在运行时配置中加入 `sol_config` 指向已核对的 Sol 配置，该配置需指向同一个根池。可选 `workbuddy_probe_cwd` 取已授权的 WorkBuddy 项目路径。`state_dir` 与批准项目、旧运行目录及会话上下文目录分开。端口默认 `47831`。
 4. 用同一个普通 Windows 用户在 PowerShell 注册 Demand 任务。任务以 InteractiveToken 和 Limited 权限运行，无登录或开机触发器，也没有固定执行时限。Broker 保持独立服务身份。Windows 注销、挂起与管理员停止任务可能影响系统是否保留进程，之后以重新连接状态和原回执为准。
+
+使用 `recovery_dir` 的全新环境运行 `install-runtime.ps1 -RuntimeConfig $config -Initialize -Start`，启动后用 `node $runtime probe --config $config` 只读确认。已有环境省略 `-Initialize`，使用原账本、身份配对和正式配置。
 
 ```powershell
 $repo = 'D:\ai_rule'
@@ -17,11 +31,13 @@ $runtime = Join-Path $repo 'bridges\runtime\cli.mjs'
 node $runtime console --config $config
 ```
 
-用本机浏览器打开命令给出的两分钟一次性链接。控制台可独立弹出，也可在页面内折叠、拖动和上下滚动。控制台使用本机管理会话。添加凭据时，先在 OpenCode Console 关闭该订阅的 Extra Usage，再在 OpenCode Go 表单输入密钥。额度探测使用只读 Usage API。 [OpenCode Go 额度和 Extra Usage](https://opencode.ai/docs/console/go/)
+用本机浏览器打开命令给出的两分钟一次性链接。控制台可独立弹出，活动与闲置会话共用一个列表滚动区。窄窗口可在「会话」和「设置与额度」间切换。控制台使用本机管理会话。添加凭据时，先在 OpenCode Console 关闭该订阅的 Extra Usage，再在 OpenCode Go 表单输入密钥。额度探测使用只读 Usage API。 [OpenCode Go 额度和 Extra Usage](https://opencode.ai/docs/console/go/)
 
 ## 迁移与切换
 
 先让原入口的活动任务、未确认的 WorkBuddy/HY4 交接以及 API 协调取得原回执。迁移预览会盘点标准根池、标准独立 DSH 实例及所配置的 Sol 协调回执。活动或未知任务、旧运行锁、超出已批准项目的记录会阻止导入。保留旧源码指向的运行状态，关掉旧 MCP 的启动者或守护项后执行切换。自定义运行目录和第三方守护项由目标宿主逐项核实。
+
+多项目共用用户运行目录时，可在运行时配置用 `"legacy_instances": ["default", "project-name"]` 指定本次迁移的标准独立实例。`default` 对应 `dsh-opencode-go`，其他名称对应同名实例。空列表只检查根池和配置的 Sol 历史，省略字段沿用原有的全部标准实例扫描。预览、导入、核验和退役使用同一份选择。所选实例的锁、未确认任务和工作区检查继续生效。
 
 ```powershell
 node $runtime migrate --config $config
@@ -47,23 +63,61 @@ node $runtime migrate --config $config --cutover --retire dsh-opencode-go --code
 |---|---|
 | 新任务 | 使用原 `start_pool_task` / `run_pool_task` 或 `start_sol_coordination` / `run_sol_coordination`，携带已核实的宿主 `context` 与原权限参数。 |
 | 订阅 Sol 直达 | 启用运行时后，受支持的 Codex 根会话可以为真实订阅 Sol 签发根池 `context`。宿主仍须实际提供所选 Sol。 |
-| 查询与等待 | 保存原 `task_id` / `idempotencyKey` 和 `dsf_id`。重新打开正常入口后按原回执观察。跨 scope 查询同时提供 `dsfId` 和任务 ID。 |
+| 查询与等待 | 保存原 `task_id` / `idempotencyKey` 和 `dsf_id`。重新打开正常入口后按原回执观察。跨 scope 查询同时提供 `dsfId` 和任务 ID。回执的 `controller_epoch` 为当前版本，`admitted_controller_epoch` 为任务受理时版本。 |
 | 继续或取消 | 有权的 Sol 提供稳定 `dsfId` 与当前 `controllerEpoch`。继续执行使用同一个 DSF、工作区、账号版本和新的任务键。 |
 | 控制权转交 | `transfer_pool_controller` 或 `transfer_sol_dsf_controller` 校验转入方 `targetContext`、`targetSource`、`controllerEpoch` 和新的 `commandId`。只有一个控制者可继续提交或取消。 |
 | 原聊天已退出 | 本机用户可以用 `takeover --config ... --context ... --source subscription\|api --dsf ... --epoch ...` 授予另一个已核验的 Sol 控制权。导入项初次认领使用 epoch `0`。 |
 
-六槽统计启动中、模型请求、工具阶段、停止中与未知仍可能活动的 DSF。空闲 DSF 和已确认没有在途执行的配额等待项释放槽。请求按提交次序检查，某个固定账号不可用时继续检查后续任务。旧 worker 状态未知且工作区重叠时等待可核实结果。崩溃重启后，已排队任务可以继续派发，运行中的任务只有得到与原运行版本匹配的停止证据或已核实的机器重启才释放槽。保留旧回执与工作区状态。
+托管运行时允许符合原调度和供应商配额的独立任务并行运行。账号的最大并行数可留空，或设为正整数。旧版所有账号均受六条全局限制，旧数据没有区分手填的六和默认的六。升级将旧的六视为原默认值，保留旧数据中实际起约束作用的更小账号上限。升级后明确保存的并行数会按所填值执行。请求按提交次序检查，某个固定账号不可用时继续检查后续任务。崩溃重启后保留原任务回执和已接工作。旧 worker 状态未知且工作区重叠时，后续任务继续等待可核实结果。
+
+Windows 会记录启动事件标识。新版本机 Job 启动器确认原进程组清空后，也可以写下对应任务和运行版本的停止证据。恢复先核对原 DSH 请求、实例和活动锁，仅对能够确认归属的记录做收尾。缺少证据的任务继续等待，旧版本只记录启动时长时也按未核实处理。
 
 控制权交接使用独立的 controller epoch，并保留运行 epoch、绑定版本与最小接续信息。绑定更新不会重写旧任务的计费归属。已运行的 DSF 进入待换绑时会完成在途请求和工具阶段，拒绝新的模型请求，等 worker 退出并提交本地会话检查点后才原子切换。手动换号后的继续使用本地 DSH 会话的消息历史。远端账号专属响应 ID 由原账号管理。
+
+## 会话名称、记录和 Sol 来源
+
+新会话可使用派单时提供的简短 `title`。省略时，本机尝试从首项任务提取简短主题。DSF、Gemini 和反重力 Claude 都支持中文标题和「重命名」。同一执行会话继续接单时保留名称。旧回执有适合公开显示的任务标题时可据此补名，信息不足时显示渠道和短 ID。命名只在本机处理。
+
+任务到达终态后释放当次执行占用，仍保留会话、接续标识和任务回执。闲置执行会话按 [七天归档规则](#执行会话归档) 移出活动列表。详情显示最近八项任务，更早的可按原 ID 或幂等键查找。旧的非托管根池默认在空闲 24 小时后清除绑定索引，旧目录及回执仍保留。控制台登录有效期为 12 小时，启动链接为两分钟一次性链接。
+
+开启项目的 `managed_source_selection` 后，按对话在「Sol 协调来源」选择「订阅」或「受保护 API」，再点「保存 Sol 来源」。同一对话的「下一项执行者」另行选择。全新对话默认订阅 Sol，执行者缺省为 DSH。状态检查读取项目代理的实际就绪状态。已受理的任务用原入口和回执继续查看，旧 DSF 仍须由拥有其控制权的来源和会话续跑。 [项目 API 协调入口](sol-coordinator.md#同一项目的会话来源)
 
 ## 额度、用量与日程
 
 - 同一个 OpenCode Go 订阅的多个 Key 设为同一个额度池。默认所有 OpenCode Go 账号都在共同额度池。分别购买且额度独立的订阅可显式设置不同池。系统以同池较保守的已核实窗口限制派发，并分开管理账号允许的并行数。账号可以同时服务多个 DSF。
+- 受管 OpenCode Go 启动配置将 DSF 的输出预算对齐到本地受保护代理的 64,000 token 上限。会话继续使用本地标题，避免另发标题生成请求。
 - 后台约每分钟取一次 5 小时、周、月窗口，采集与界面独立。派发与模型调用检查有效快照，失败退避并显示状态。窗口用量和重置来自官方 API。百分比是额度用量，账号卡片另有本机已记录的 token 总量。若上游返回余额扣费，运行时阻止该额度池的后续推理，等用户确认修复并验证凭据。 [OpenCode Go Usage](https://opencode.ai/docs/console/go/#usage-endpoint)
 - 会话累计、当前任务与账号累计分别展示 input、output、cache read/write 和命中率。OpenAI 协议中总输入已计入缓存读取。`usage.opencode.tokens` 中的独立缓存项按官方口径合成总输入。output 已包含 reasoning 时保留原 output；缺失字段显示“未提供”。控制台区分有记录的请求数量与完整用量。 [OpenCode Cost](https://opencode.ai/docs/console/api/inference#cost)
 - 界面管理命令走本机 API。重命名、换绑、账号登记与日程切换没有生成式模型调用。登记的新密钥只提交给固定 Windows Broker，在服务身份下加密。当前可登记的 API 供应商为 OpenCode Go。
-- 全域默认 `1`。已保存的根 scope 选择继续优先。`2` 在峰时用已核实的 WorkBuddy DSF，`3` 用原峰谷和明确配置的 HY4 预准入规则。模式 `2` 或 `3` 未就绪时界面显示具体路由状态。日程切换只影响随后受理的任务。原任务按已受理时的模式和后端执行，谷时 DSH 仍按原日历硬停。 [峰谷日历](offpeak-schedule.md)
+- 在已识别的 DSF 行，从「下次接单」选择模式并点本行「应用」。同一 Codex 根对话内的 DSF 共用设置。选择「继承全局」可以取消对话覆盖。右栏「全局默认峰谷」用于设置默认值，也可按 ID 查找其他已保存的根对话。已受理的任务继续按受理时的模式和后端执行。 [峰谷日历](offpeak-schedule.md)
+- 有有效日历时可保存模式 `2` 和 `3`。模式 `2` 在谷时用 DSH，符合条件的峰时新任务需要已为本项目就绪的 WorkBuddy DSF，否则峰时请求会拒绝。模式 `3` 应用原峰谷日历，HY4 预准入回退可以单独授权和配置。界面标注依赖状态。日历仍约束 DSH 的峰前准入、谷时预算及峰时硬停。 [WorkBuddy 项目入口](workbuddy-project-entry.md)
+- 在正式控制台的「Google Antigravity」点「刷新额度」，读取当前已登录的官方 CLI `/usage` 面板。程序在独立的本地终端会话读取已验证分组和窗口，无模型调用。组内 5 小时、每周的剩余百分比和记录时间各自保存。官方给出相对重置时，显示按读取时刻换算的约略时间。读取失败保留原值，手工记录和官方读取分别标注。仍可打开官方 CLI 输入 `/usage` 查看原始面板。 [Antigravity 官方额度说明](https://antigravity.google/docs/cli/commands/usage/)
+
+## Antigravity 项目执行入口
+
+Windows 从源码部署额度刷新时，在启动正式运行时前运行 `scripts\build-antigravity-quota.ps1`。生成的 `dist\AntigravityQuotaPty.exe` 与该版源码放在同一部署目录。运行时以已登录 `agy` 的同一 Windows 用户启动，读取器复用所配置的 CLI 本机代理。独立预览仅能使用示例或手工记录。
+
+用运行项目常驻进程的 Windows 用户在官方 `agy` 登录。将 [文本 worker 配置](../bridges/provider/antigravity/ai-rule-worker-text.md) 放在批准项目的 `.agents/agents/ai-rule-worker-text/agent.md`，并在根池 JSON 的 `providers` 中配置 `gemini` 或 `antigravity-claude`。实测 `agy` 1.5.21 的空子目录能由该子目录的 Git 根发现这份配置。`executable` 指向官方 `agy.exe`，`models` 列出该账户获准的模型标识，`model` 选默认值。需要本机代理时，`proxy` 只传给 Antigravity 子进程，回环地址仍直连。独立 Claude Code 使用 `claude`。 [CLI Headless](https://antigravity.google/docs/cli/headless/) [Google 第三方调用说明](https://antigravity.google/docs/faq/)
+
+在经核实的 CLI 版本上，可设 `strictTextOnly: true`，将 `readOnly` 和 `workspaceWrite` 两个工作区能力设为 `false`。单次进程使用官方严格权限，拒绝文件、终端、网页和 MCP 操作。桥在发送正文前验证实际权限、模型、工作目录、Agent 和工具注册表，随后只发任务文本。 [CLI 权限](https://antigravity.google/docs/cli-permissions) [官方设置架构](https://antigravity.google/schemas/v1/settings.json)
+
+用 `node bridges/provider/check-antigravity.mjs --config <绝对根池JSON>` 核对实际账户的目录、代理和文本 worker，命令只读取 `agy models`。项目常驻进程完成原任务后重新加载，`get_pool_status` 的 `local_providers` 显示已加载模型，控制台按渠道显示活动、等待、已完成及待确认的任务。用原任务键查看完整回执。
+
+用户可以在同一 Codex 对话指定后续任务路线，中途也可以改。默认由 GPT-6.2 Sol Max 派发 OpenCode Go DSF。用户明确选择后，由已验证的根或实际 Sol 调项目 MCP 的 `set_pool_route`，或在控制台的会话行保存。用 `get_pool_route` 查当前选择和该对话的模型会话。普通任务省略 `backend` 时按此选择执行，单项可明确指定 `backend`。已受理的任务与幂等键保留原路线。加载新版项目 MCP 后可使用这两个新工具。 [路径说明](../skills/multi-agent-dispatch/references/dispatch-paths.md)
+
+Gemini 和 Antigravity Claude 沿各账号的原权限执行。用户批准该项内容和 Google 用量后，才可传 `acceptAntigravityUsage: true`。正式纯文本配置只接受提供的文本，不会自动传入 Codex 聊天历史。明确续接时，前一项完成后保持相同后端、模型、目录、权限和 Google 运行身份，用新任务键并传原回执的 `session_id`。已明确选择 Antigravity Claude 时，默认派发路径接受这项选择，已定制的允许列表和临时限制仍有效。独立 Claude Code 使用 `Claude`，对应另一入口。
 
 ## 验证
 
 可运行 `npm test` 做离线验证。Linux 用隔离凭据和工具 fixture 验证双 MCP、队列、断开续等、控制权、绑定和真实 loopback 协议。Windows 还需核实实际 Demand 任务、普通用户身份、Broker 启动、实际 DSH 版本、到官方 OpenCode Go 的连接，以及用户授权的最小模型请求及回执。
+## 执行会话归档
+
+正式后台在成功启动时检查一次，随后每分钟检查。DSF、Gemini、Claude 等执行会话在所有任务确认结束、末次确认活动满 168 小时后移入「已归档」。运行中、排队、结果待确认、执行锁未释放和结束时间缺失的会话继续保留。DSF 的当前执行账号绑定释放，并保留原绑定信息供续接核验。
+
+在「已归档」页可以查看原会话 ID、最近任务和归档时间，也可以恢复到执行列表。主动恢复后会在执行列表保留至少七天。获准的继续请求沿用原会话 ID 和权限。原账号绑定仍可用时沿用它。账号绑定变动的 DSF 先按面板选定可用账号再继续。根聊天、原任务查询、执行历史和提供方回执继续保留。每次实际归档的时间、执行者计数和判定活动时间保存在正式账本的 `session_retention.audit`。
+
+## 当前 Windows 用户共用框架
+
+一套托管配置可用于该 Windows 用户的可信 Codex 项目。将程序、配置和严格纯文本 Antigravity 工作目录放在用户级中央路径。用 `central_codex.user_config` 指向该用户的真实 Codex 配置，`central_codex.python` 指向物理 Python 3.11 及以上解释器，以读取 Codex 的项目信任标志。根池 `workspace_root` 指向中央纯文本工作目录，运行时、池、Sol 和上下文状态各自保留。升级已有常驻服务时，可通过 `central_codex.legacy_client` 保留原连接记录中精确的 `workspace_root` 和 `pool_config` 配对。无需重发或读出原账号凭据。
+
+把同一中央池和 Sol 桥分别用 `dsh-framework` 与 `sol-coordinator-framework` 注册在当前用户的 Codex 配置。运行时使用真实对话根和调用者的宿主项目元数据、当前信任及已批准目录判定新任务范围。可信项目在自己的 Codex 对话中使用同一入口，项目的原专用流程和已受理任务按原回执继续。各对话的 Sol 来源、执行者和峰谷设置分别保存。管理控制台可看共享额度和各项目会话。项目入口按原归属查询本对话任务。

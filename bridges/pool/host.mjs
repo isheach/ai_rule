@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 
 const UUID = /^[a-f0-9-]{36}$/i;
 const MAX_META = 256 * 1024;
+const MAX_CALLER_SCAN = 1024 * 1024;
 const MAX_DEPTH = 16;
 
 export function defaultSessionsRoot() {
@@ -57,6 +59,106 @@ function readMeta(file) {
   try { return JSON.parse(line); } catch { throw Error('invalid rollout metadata'); }
 }
 
+function readTurn(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    // Search from the end with bounded memory. A long tool turn can push its
+    // metadata far outside the final MiB. The overlap completes split lines.
+    for (let end = size; end > 0;) {
+      const start = Math.max(0, end - MAX_CALLER_SCAN);
+      const offset = Math.max(0, start - 1);
+      const buffer = Buffer.alloc(Math.min(size, end + MAX_META + 1) - offset);
+      const count = fs.readSync(fd, buffer, 0, buffer.length, offset);
+      if (count !== buffer.length) throw Error('rollout changed while reading turn metadata');
+      const firstNewline = start ? buffer.indexOf(10) : -1;
+      let at = start && firstNewline < 0 ? count : firstNewline + 1;
+      let last = null;
+      while (at < end - offset) {
+        const newline = buffer.indexOf(10, at);
+        const stop = newline < 0 ? count : newline;
+        const header = buffer.toString('utf8', at, Math.min(stop, at + 200));
+        if (/^\s*\{\s*(?:(?:"timestamp"\s*:\s*"[^"]*"|"ordinal"\s*:\s*\d+)\s*,\s*)*"type"\s*:\s*"turn_context"\s*[,}]/.test(header)) {
+          if (stop - at > MAX_META) throw Error('turn metadata exceeds the local limit');
+          const event = JSON.parse(buffer.toString('utf8', at, stop));
+          if (!event.payload || typeof event.payload !== 'object') throw Error('invalid turn metadata');
+          last = event.payload;
+        }
+        at = stop + 1;
+      }
+      if (last) return last;
+      end = start;
+    }
+    return null;
+  } finally { fs.closeSync(fd); }
+}
+
+function activeTurn(anchor, files, sessionsRoot) {
+  const id = anchor.id.toLowerCase();
+  const suffix = new RegExp('-' + id + '_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.jsonl$', 'i');
+  const segments = files.filter(file => suffix.test(path.basename(file)));
+  if (!segments.length) return readTurn(anchor.file);
+
+  // Only the desktop's read-only thread index selects a continuation. The
+  // original rollout remains authoritative for the parent chain and scopes.
+  const dbFile = path.join(path.dirname(sessionsRoot), 'state_5.sqlite');
+  const dbStat = fs.lstatSync(dbFile);
+  if (!dbStat.isFile() || dbStat.isSymbolicLink()) throw Error('host thread index is not a regular local file');
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const db = new DatabaseSync(dbFile, { readOnly: true });
+  let indexed;
+  try {
+    indexed = db.prepare('select rollout_path from threads where id = ?').get(anchor.id)?.rollout_path;
+  } finally { db.close(); }
+  if (typeof indexed !== 'string' || !path.isAbsolute(indexed)) throw Error('active rollout is missing from the host thread index');
+  let indexedFile;
+  try {
+    const stat = fs.lstatSync(indexed);
+    if (stat.isFile() && !stat.isSymbolicLink()) indexedFile = path.toNamespacedPath(fs.realpathSync.native(indexed));
+  } catch {}
+  // The host index and sessions directory can use different spellings of the same physical Windows path.
+  const selected = indexedFile && [anchor.file, ...segments].find(file =>
+    path.relative(path.toNamespacedPath(file), indexedFile) === '');
+  if (!selected) throw Error('indexed rollout is outside the verified files for this thread');
+  if (selected !== anchor.file) {
+    const first = readMeta(anchor.file).payload;
+    const entry = readMeta(selected);
+    const current = entry.payload;
+    if (entry.type !== 'session_meta' || current?.id !== anchor.id || current.history_base?.thread_id !== anchor.id
+      || JSON.stringify(current.source) !== JSON.stringify(first.source)
+      || ['session_id', 'creator_user_id', 'creator_account_id'].some(key => (first[key] ?? null) !== (current[key] ?? null))) {
+      throw Error('active rollout does not belong to the verified host thread');
+    }
+  }
+  const turn = readTurn(selected);
+  if (!turn || callerFromTurn(turn).role === 'unverified') throw Error('indexed rollout lacks verifiable turn metadata');
+  return turn;
+}
+
+function callerFromTurn(turn) {
+  const { model, effort } = turn ?? {};
+  if (typeof model !== 'string' || !/^[a-z0-9][a-z0-9_.:-]{0,95}$/i.test(model)) return { role: 'unverified', evidence: 'host_chain_only' };
+  const reasoning = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort) ? effort : null;
+  const role = model === 'gpt-6.2-sol' ? (reasoning === 'max' ? 'sol' : reasoning ? 'other' : 'unverified')
+    : ['gpt-6-astra', 'gpt-6.2-astra'].includes(model) ? 'astra' : 'other';
+  return { role, evidence: 'codex_turn_metadata', model, reasoning_effort: reasoning };
+}
+
+// The cwd is descriptive host metadata, not an admission decision. Keep only a
+// plain absolute string; realpath and workspace trust belong to the central
+// host. Missing, relative, or non-string values become null.
+function absoluteCwd(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0')) return null;
+  return path.isAbsolute(value) ? value : null;
+}
+
+function declaredWorkspaceRoots(payload) {
+  const roots = payload.runtime_workspace_roots;
+  return Array.isArray(roots) && roots.length <= 64 ? roots.map(absoluteCwd).filter(Boolean) : [];
+}
+
+const turnCanWrite = turn => ['workspace-write', 'danger-full-access'].includes(turn?.sandbox_policy?.type);
+
 // A root rollout must prove a known host origin. A missing or arbitrary source
 // at the end of the chain is not treated as a root.
 function knownRootSource(payload) {
@@ -70,7 +172,7 @@ function knownRootSource(payload) {
   return false;
 }
 
-export function resolveRootChain({ sessionsRoot = defaultSessionsRoot(), childId, maxDepth = MAX_DEPTH, allowRoot = false } = {}) {
+export function resolveRootChain({ sessionsRoot = defaultSessionsRoot(), childId, maxDepth = MAX_DEPTH, allowRoot = false, inspectCaller = false } = {}) {
   if (!UUID.test(childId || '')) throw Error('child thread ID must be a UUID');
   let root;
   try { root = (fs.realpathSync.native || fs.realpathSync)(sessionsRoot); } catch { throw Error('Codex sessions root is missing or unreadable'); }
@@ -79,6 +181,8 @@ export function resolveRootChain({ sessionsRoot = defaultSessionsRoot(), childId
   walk(root, 0, files);
   const seen = new Set();
   const chain = [];
+  let childCwd = null;
+  let childWorkspaceRoots = [];
   let current = childId;
   for (let depth = 0; depth < maxDepth; depth++) {
     if (seen.has(current)) throw Error('cyclic rollout parent chain');
@@ -101,11 +205,23 @@ export function resolveRootChain({ sessionsRoot = defaultSessionsRoot(), childId
       || parent === undefined || parent === null || parent === '')) {
       throw Error('malformed subagent parent metadata in rollout chain');
     }
+    const cwd = absoluteCwd(payload.cwd);
+    if (chain.length === 0) {
+      childCwd = cwd;
+      childWorkspaceRoots = declaredWorkspaceRoots(payload);
+    }
     chain.push({ id: current, file, has_parent: parent !== undefined && parent !== null && parent !== '' });
     if (parent === undefined || parent === null || parent === '') {
       if (chain.length < 2 && !allowRoot) throw Error('child has no known subagent source/parent metadata');
       if (!knownRootSource(payload)) throw Error('root session source is missing or not recognized');
-      return { childId, rootChatId: current, chain };
+      const rootWorkspaceRoots = declaredWorkspaceRoots(payload);
+      const result = { childId, rootChatId: current, rootCwd: cwd, childCwd, rootWorkspaceRoots, childWorkspaceRoots, chain };
+      if (!inspectCaller) return result;
+      const childTurn = activeTurn(chain[0], files, root);
+      const rootTurn = chain.length === 1 ? childTurn : activeTurn(chain.at(-1), files, root);
+      return { ...result, caller: callerFromTurn(childTurn),
+        activeRootCwd: absoluteCwd(rootTurn?.cwd), activeChildCwd: absoluteCwd(childTurn?.cwd),
+        workspaceWrite: turnCanWrite(rootTurn) && (!childTurn?.sandbox_policy || turnCanWrite(childTurn)) };
     }
     if (!spawn || typeof spawn !== 'object' || Array.isArray(spawn) || !UUID.test(parent) || parent === current) {
       throw Error('malformed subagent parent metadata in rollout chain');

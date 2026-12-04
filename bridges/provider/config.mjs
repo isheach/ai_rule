@@ -7,17 +7,20 @@ import { dispatchPath, PATH_PROPERTIES } from '../dispatch/path.mjs';
 import { redact } from '../dsh/core.mjs';
 import { canonicalDirectoryWithin, DENY_READ, isInside, normalizeTaskAuthorization, pathKey } from '../hy4/policy.mjs';
 import { DSH_TIMEOUT_MS } from '../task-lifecycle.mjs';
+import { antigravityEnvironment, isAntigravityProxy } from './antigravity-network.mjs';
 
-const executables = Object.freeze({ gemini: 'agy', claude: 'claude' });
+const executables = Object.freeze({ gemini: 'agy', claude: 'claude', 'antigravity-claude': 'agy' });
+export const usesAntigravity = backend => executables[backend] === 'agy';
 const providerKeys = ['enabled', 'executable', 'model', 'version', 'capabilities'];
+const antigravityKeys = ['proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
 const capabilityKeys = ['readOnly', 'workspaceWrite', 'commands'];
 const taskKeys = ['backend', 'prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability',
-  'writes', 'writeScopes', 'commands', 'sessionId', 'authorizationNote', 'model', 'parentIdempotencyKey', 'dispatchPath'];
+  'writes', 'writeScopes', 'commands', 'sessionId', 'authorizationNote', 'model', 'parentIdempotencyKey', 'dispatchPath', 'acceptAntigravityUsage'];
 const systemEnv = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
   'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
   'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
 const versions = /^(\d{1,3})\.(\d{1,4})\.(\d{1,5})$/;
-const minimum = { gemini: '1.5.14', claude: '2.1.314' };
+const minimum = { gemini: '1.5.14', claude: '2.1.314', 'antigravity-claude': '1.5.14' };
 const geminiDefault = 'gemini-3.6-flash-medium';
 const geminiTools = Object.freeze({
   'text-only': ['ask_question'],
@@ -29,6 +32,12 @@ const readTools = ['Read', 'Glob', 'Grep'];
 const claudeTools = Object.freeze({ 'text-only': [], 'workspace-read': readTools, 'workspace-write': [...readTools, 'Edit', 'Write'] });
 const fileDenyRules = [...DENY_READ, ...DENY_READ.map(rule => rule.replace(/^Read/, 'Edit'))];
 const claudeScopeHook = fileURLToPath(new URL('./claude-scope-hook.mjs', import.meta.url));
+// AGY 1.5.21 reports its built-in registry in init even when strict permissions block tool actions.
+const strictAntigravityRegistries = Object.freeze({
+  '1.5.21': '87c25834bedc27f810079b457e6425c7b4c54e3fc0bacd74ccead610fd82c997'
+});
+const strictAntigravitySettings = JSON.stringify({ toolPermission: 'strict', allowNonWorkspaceAccess: false, modelProvider: '',
+  permissions: { allow: [], ask: [], deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)'] } });
 
 export const SAFE_PROVIDER_KEY = /^[A-Za-z0-9_.:-]{1,100}$/;
 export const PROVIDER_SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -41,27 +50,38 @@ const isObject = value => value && typeof value === 'object' && !Array.isArray(v
 const validFields = (value, keys) => isObject(value) && Object.keys(value).every(key => keys.includes(key));
 const safeString = (value, pattern) => typeof value === 'string' && pattern.test(value) && redact(value) === value;
 const validModel = (backend, value) => safeString(value, /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/)
-  && (backend !== 'gemini' || value.startsWith('gemini-'));
+  && (backend !== 'gemini' || value.startsWith('gemini-'))
+  && (backend !== 'antigravity-claude' || /^claude-(?:sonnet|opus|haiku)-/.test(value));
 const basename = backend => executables[backend] + (process.platform === 'win32' ? '.exe' : '');
 
 export function validateProviderConfig(providers = {}) {
-  if (!validFields(providers, Object.keys(executables))) throw Error('providers must contain only gemini or claude entries.');
+  if (!validFields(providers, Object.keys(executables))) throw Error('providers must contain only gemini, claude or antigravity-claude entries.');
   return Object.freeze(Object.fromEntries(Object.entries(providers).map(([backend, value]) => {
     const invalid = message => { throw Error(`Invalid providers.${backend}: ${message}`); };
-    if (!validFields(value, providerKeys)) invalid('use only enabled, executable, model, version and capabilities.');
+    if (!validFields(value, usesAntigravity(backend) ? [...providerKeys, ...antigravityKeys] : providerKeys)) invalid('use only enabled, executable, model, version and capabilities, with AGY-specific settings on Antigravity routes.');
     if (value.enabled !== undefined && typeof value.enabled !== 'boolean') invalid('enabled must be boolean.');
     if (value.executable !== undefined && (typeof value.executable !== 'string' || !path.isAbsolute(value.executable)
       || /[\x00-\x1f]/.test(value.executable) || path.basename(value.executable).toLowerCase() !== basename(backend))) {
       invalid(`executable must be the absolute path of the native ${basename(backend)} program.`);
     }
     if (value.model !== undefined && !validModel(backend, value.model)) invalid('model must be a non-secret provider model slug.');
+    if (value.proxy !== undefined && !isAntigravityProxy(value.proxy)) invalid('proxy must be an approved loopback HTTP proxy.');
+    if (value.requireUsageConsent !== undefined && typeof value.requireUsageConsent !== 'boolean') invalid('requireUsageConsent must be boolean.');
+    if (value.strictTextOnly !== undefined && typeof value.strictTextOnly !== 'boolean') invalid('strictTextOnly must be boolean.');
+    if (value.models !== undefined && (!Array.isArray(value.models) || value.models.length < 1 || value.models.length > 32
+      || new Set(value.models).size !== value.models.length || value.models.some(model => !validModel(backend, model))
+      || (value.model !== undefined && !value.models.includes(value.model)))) invalid('models must list distinct allowed CLI model slugs containing the configured default.');
+    if (backend === 'antigravity-claude' && value.enabled !== false && value.models === undefined) invalid('configure the allowed models from the official Antigravity CLI catalog.');
     if (value.version !== undefined && !safeString(value.version, versions)) invalid('version must be an exact numeric CLI version.');
     const capabilities = value.capabilities ?? {};
     if (!validFields(capabilities, capabilityKeys) || Object.values(capabilities).some(capability => typeof capability !== 'boolean')) {
       invalid('capabilities accepts boolean readOnly, workspaceWrite and commands.');
     }
     if (capabilities.commands && (backend !== 'claude' || capabilities.workspaceWrite !== true)) invalid('commands requires the Claude workspaceWrite capability.');
-    return [backend, Object.freeze({ ...value, enabled: value.enabled !== false,
+    if (value.strictTextOnly && (capabilities.readOnly !== false || capabilities.workspaceWrite === true || !strictAntigravityRegistries[value.version])) {
+      invalid('strictTextOnly requires a verified AGY version and both workspace capabilities disabled.');
+    }
+    return [backend, Object.freeze({ ...value, ...(value.models ? { models: Object.freeze([...value.models]) } : {}), enabled: value.enabled !== false,
       capabilities: Object.freeze({ readOnly: capabilities.readOnly !== false, workspaceWrite: capabilities.workspaceWrite === true,
         commands: capabilities.commands === true }) })];
   })));
@@ -70,7 +90,7 @@ export function validateProviderConfig(providers = {}) {
 export function normalizeProviderTask(input, workspaceRoot) {
   const invalid = message => { throw providerError('PROVIDER_INVALID_PARAMS', message); };
   if (!validFields(input, taskKeys)) invalid('Provider task arguments have an unknown field or are not an object.');
-  if (!Object.hasOwn(executables, input.backend)) invalid('The provider must be gemini or claude.');
+  if (!Object.hasOwn(executables, input.backend)) invalid('The provider must be gemini, claude or antigravity-claude.');
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 60000 || input.prompt.includes('\0')) {
     invalid('prompt must contain 1..60000 UTF-8 bytes without NUL.');
   }
@@ -87,6 +107,7 @@ export function normalizeProviderTask(input, workspaceRoot) {
   if ((capability === 'workspace-write') !== (permissionMode === 'workspace-write')) invalid('The provider task capability and permissionMode do not match.');
   if (input.sessionId !== undefined && !safeString(input.sessionId, PROVIDER_SESSION_ID)) invalid('Use an exact provider session UUID from a prior receipt.');
   if (input.model !== undefined && !validModel(input.backend, input.model)) invalid('Invalid provider model slug.');
+  if (input.acceptAntigravityUsage !== undefined && (!usesAntigravity(input.backend) || typeof input.acceptAntigravityUsage !== 'boolean')) invalid('acceptAntigravityUsage must be a boolean on an Antigravity route.');
   if (input.authorizationNote !== undefined && (typeof input.authorizationNote !== 'string' || input.authorizationNote.length > 2000)) {
     invalid('authorizationNote must be a string of at most 2000 characters.');
   }
@@ -103,8 +124,8 @@ export function normalizeProviderTask(input, workspaceRoot) {
   try { scope = normalizeTaskAuthorization({ ...input, cwd, permissionMode, capability }); }
   catch (error) { invalid(error.message); }
   for (const key of ['writes', 'writeScopes', 'commands']) {
-    if (scope[key].length && input.backend === 'gemini') {
-      throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The Gemini worker cannot enforce per-task ${key} with Antigravity headless settings.`);
+    if (scope[key].length && usesAntigravity(input.backend)) {
+      throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The Antigravity worker cannot enforce per-task ${key} with headless settings.`);
     }
   }
   if (scope.commands.some(command => redact(command) !== command || /[\x24%~^*?\[\]]/.test(command))) {
@@ -166,9 +187,9 @@ function optionalFile(filename, limit) {
   }
 }
 
-function optionalSettings(filename) {
+function optionalSettings(filename, emptyIsAbsent = false) {
   const source = optionalFile(filename, 262144);
-  if (source === undefined) return {};
+  if (source === undefined || (emptyIsAbsent && source === '')) return {};
   try {
     const value = JSON.parse(source);
     if (isObject(value)) return value;
@@ -184,17 +205,23 @@ function discoveryDirectories(cwd, home) {
   }
 }
 
-function verifyGeminiProfile(agent, cwd) {
-  const home = os.homedir();
-  const expected = fs.readFileSync(new URL(`./antigravity/${agent}.md`, import.meta.url), 'utf8').replace(/\r\n/g, '\n').trim();
-  let found = false;
-  for (const directory of discoveryDirectories(cwd, home)) {
+export function verifyAntigravityCustomizations(cwd) {
+  const directories = discoveryDirectories(cwd, os.homedir());
+  for (const directory of directories) {
     const hooks = optionalSettings(path.join(directory, 'hooks.json'));
-    const servers = optionalSettings(path.join(directory, 'mcp_config.json')).mcpServers;
+    const servers = optionalSettings(path.join(directory, 'mcp_config.json'), true).mcpServers;
     if (Object.values(hooks).some(hook => hook?.enabled !== false)
       || (servers && (!isObject(servers) || Object.values(servers).some(server => server?.disabled !== true)))) {
       throw providerError('PROVIDER_PROFILE_UNVERIFIED', 'The Antigravity worker requires a local profile without active hooks or MCP servers.');
     }
+  }
+  return directories;
+}
+
+function verifyGeminiProfile(agent, cwd) {
+  const expected = fs.readFileSync(new URL(`./antigravity/${agent}.md`, import.meta.url), 'utf8').replace(/\r\n/g, '\n').trim();
+  let found = false;
+  for (const directory of verifyAntigravityCustomizations(cwd)) {
     for (const profile of [path.join(directory, 'agents', `${agent}.md`), path.join(directory, 'agents', agent, 'agent.md')]) {
       const installed = optionalFile(profile, 16384);
       if (installed === undefined) continue;
@@ -203,33 +230,75 @@ function verifyGeminiProfile(agent, cwd) {
     }
   }
   if (!found) throw providerError('PROVIDER_PROFILE_UNVERIFIED', `Install the shipped Antigravity worker profile ${agent}.md in an official agent discovery directory.`);
-  const settings = optionalSettings(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'));
+  const settings = optionalSettings(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json'));
   if (settings.allowNonWorkspaceAccess === true || settings.toolPermission === 'always-proceed'
     || settings.permissions?.allow?.some?.(rule => typeof rule !== 'string' || /^(?:read_file|write_file)\s*\(/i.test(rule.trim()))) {
     throw providerError('PROVIDER_PROFILE_UNVERIFIED', 'The Antigravity worker cannot use a local setting that independently grants file access or bypasses review.');
   }
 }
 
+function providerProcess(backend, config, workspaceRoot) {
+  const executable = resolveExecutable(backend, config, workspaceRoot);
+  const env = childEnvironment();
+  return { executable, env: usesAntigravity(backend) ? antigravityEnvironment(env, config.proxy) : env };
+}
+
+export function checkAntigravityCatalog(providers, workspaceRoot) {
+  const checked = Object.entries(validateProviderConfig(providers)).filter(([backend, config]) => usesAntigravity(backend) && config.enabled);
+  if (!checked.length) throw providerError('PROVIDER_NOT_CONFIGURED', 'This project has no enabled Antigravity worker.');
+  const cwd = canonicalDirectoryWithin(workspaceRoot, workspaceRoot, 'cwd');
+  verifyGeminiProfile(geminiAgents['text-only'], cwd);
+  const catalogs = new Map(), versions = new Map();
+  return checked.map(([backend, config]) => {
+    const { executable, env } = providerProcess(backend, config, workspaceRoot);
+    const version = probeVersion(backend, executable, env, config, versions);
+    const transport = JSON.stringify([executable, config.proxy]);
+    if (!catalogs.has(transport)) {
+      const reply = spawnSync(executable, ['models'], { cwd, env, shell: false, windowsHide: true, encoding: 'utf8',
+        timeout: 35000, maxBuffer: 1048576, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (reply.error?.code === 'ETIMEDOUT') throw providerError('PROVIDER_CATALOG_TIMEOUT', 'The official Antigravity CLI catalog timed out.');
+      if (reply.status !== 0) throw providerError('PROVIDER_CATALOG_UNAVAILABLE', 'The official Antigravity CLI did not return a catalog. Check the selected account and network in its official window.');
+      const output = String(reply.stdout ?? '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+      catalogs.set(transport, new Set(output.match(/\b(?:gemini|claude)-[A-Za-z0-9][A-Za-z0-9_.-]{0,109}\b/g) ?? []));
+    }
+    const model = config.model ?? (backend === 'gemini' ? geminiDefault : null);
+    const allowed = config.models ?? (model ? [model] : []);
+    const available = allowed.filter(item => catalogs.get(transport).has(item));
+    return { backend, provider: 'google-antigravity', transport: 'agy-cli', cli_version: version, profile: geminiAgents['text-only'],
+      local_proxy_configured: Boolean(config.proxy), configured_model: model, catalog_models: available, missing_models: allowed.filter(item => !available.includes(item)) };
+  });
+}
+
 export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsCache) {
   const { backend, capability } = task;
   if (config?.enabled !== true) throw providerError('PROVIDER_NOT_CONFIGURED', `The ${backend} worker is not enabled in the local provider configuration.`);
+  if ((backend === 'antigravity-claude' || config.requireUsageConsent) && task.acceptAntigravityUsage !== true) {
+    throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent to the task content and Google usage.');
+  }
+  if ((backend === 'antigravity-claude' || config.strictTextOnly) && capability !== 'text-only') {
+    throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The local ${backend} worker is limited to text-only tasks.`);
+  }
   if ((capability === 'workspace-write' && (!allowWrite || !config.capabilities.workspaceWrite))
     || (capability === 'workspace-read' && !config.capabilities.readOnly)) {
     throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The local ${backend} worker does not allow ${capability}.`);
   }
   if (task.commands.length && !config.capabilities.commands) throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'The local Claude worker has no command capability enabled.');
   const model = task.model ?? config.model ?? (backend === 'gemini' ? geminiDefault : null);
-  const executable = resolveExecutable(backend, config, workspaceRoot);
-  const env = childEnvironment();
-  const agent = backend === 'gemini' ? geminiAgents[capability] : null;
+  if (config.models && !config.models.includes(model)) throw providerError('PROVIDER_MODEL_UNAVAILABLE', 'Select a model allowed by this project’s Antigravity catalog.');
+  const agy = usesAntigravity(backend);
+  const { executable, env } = providerProcess(backend, config, workspaceRoot);
+  const agent = agy ? geminiAgents[capability] : null;
   if (agent) verifyGeminiProfile(agent, task.cwd);
   const version = probeVersion(backend, executable, env, config, versionsCache);
   const write = capability === 'workspace-write';
-  if (backend === 'gemini') {
+  if (agy) {
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--mode', write ? 'accept-edits' : 'default',
       '--disable-slash-commands', '--model', model, '--agent', agent];
+    const strict = config.strictTextOnly === true;
+    if (strict) args.push('--settings', strictAntigravitySettings);
     if (task.sessionId) args.push('--conversation', task.sessionId);
     return { executable, env, args, version, model, agent, tools: geminiTools[capability],
+      ...(strict ? { permissionMode: 'strict', registeredToolsHash: strictAntigravityRegistries[version] } : {}),
       input: JSON.stringify({ event: 'user', message: { content: task.prompt } }) + '\n' };
   }
   const tools = task.commands.length ? [...claudeTools[capability], 'Bash'] : claudeTools[capability];

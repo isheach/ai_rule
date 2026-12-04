@@ -2,6 +2,11 @@ import http from 'node:http';
 import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { RuntimeError } from './store.mjs';
+import { openAntigravityWindow } from './antigravity-window.mjs';
+import { ROUTE } from '../dsh/core.mjs';
+
+export const CONSOLE_PREVIEW_HOST = '127.0.0.2';
+export const CONSOLE_PREVIEW_PORT = 47887;
 
 const random = () => randomBytes(32).toString('base64url');
 const textType = 'text/plain; charset=utf-8';
@@ -9,7 +14,7 @@ const safeHeaders = { 'cache-control': 'no-store', 'x-content-type-options': 'no
   'cross-origin-resource-policy': 'same-origin', 'x-frame-options': 'DENY',
   'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
 const files = new Map([['/', ['index.html', 'text/html; charset=utf-8']], ['/index.html', ['index.html', 'text/html; charset=utf-8']],
-  ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']]]);
+  ['/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/connection.js', ['connection.js', 'text/javascript; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']]]);
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length &&
   /^[A-Za-z0-9_-]+$/.test(a) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -36,10 +41,27 @@ function reply(res, status, value, type = 'application/json; charset=utf-8', hea
   res.end(type.startsWith('application/json') && !Buffer.isBuffer(value) ? JSON.stringify(value) : value);
 }
 
-export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
-  const host = `127.0.0.1:${port}`;
-  const origin = `http://${host}`;
-  const cookieName = `dsh_console_${port}=`;
+export async function listenConsolePreview(server, preferredPort = CONSOLE_PREVIEW_PORT) {
+  const listen = port => new Promise((resolve, reject) => {
+    const failed = error => { server.off('listening', ready); reject(error); };
+    const ready = () => { server.off('error', failed); resolve(); };
+    server.once('error', failed);
+    server.once('listening', ready);
+    server.listen({ host: CONSOLE_PREVIEW_HOST, port, exclusive: true });
+  });
+  try { await listen(preferredPort); }
+  catch (error) {
+    if (!['EADDRINUSE', 'EACCES'].includes(error.code)) throw error;
+    await listen(0);
+  }
+}
+
+export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = false, clock = Date.now, verifyAdmission, inferenceKeepAliveMs = 15000, launchAntigravity = openAntigravityWindow } = {}) {
+  const hostname = preview ? CONSOLE_PREVIEW_HOST : '127.0.0.1';
+  const listeningPort = () => server.address()?.port ?? port;
+  const host = () => `${hostname}:${listeningPort()}`;
+  const origin = () => `http://${host()}`;
+  const cookieName = () => `${preview ? 'dsh_preview' : 'dsh_console'}_${listeningPort()}=`;
   const tickets = new Map(), sessions = new Map(), proxies = new Map(), streams = new Set();
   let runtime;
   let sol;
@@ -51,7 +73,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     if (tickets.size >= 64) throw browserError('TICKET_LIMIT', 'Too many pending console tickets.', 429);
     const ticket = random();
     tickets.set(ticket, clock() + 120000);
-    return { url: `${origin}/#ticket=${ticket}`, expires_in_seconds: 120 };
+    return { url: `${origin()}/#ticket=${ticket}`, expires_in_seconds: 120 };
   }
   function exchange(ticket) {
     if (typeof ticket !== 'string' || (tickets.get(ticket) ?? 0) <= clock()) throw browserError('TICKET_INVALID', 'Reopen the console with the local launcher.', 401);
@@ -63,13 +85,14 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     return id;
   }
   function browserSession(req) {
-    const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(cookieName));
-    const session = cookie && sessions.get(cookie.slice(cookieName.length));
+    const name = cookieName();
+    const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(name));
+    const session = cookie && sessions.get(cookie.slice(name.length));
     if (!session || session.expire <= clock()) throw browserError('LOGIN_REQUIRED', 'Open the local console from its launcher.', 401);
     return session;
   }
   function verifyOrigin(req, required = false) {
-    if ((required || req.headers.origin) && req.headers.origin !== origin) throw browserError('ORIGIN_DENIED', 'The console requires its local origin.', 403);
+    if ((required || req.headers.origin) && req.headers.origin !== origin()) throw browserError('ORIGIN_DENIED', 'The console requires its local origin.', 403);
     if (req.headers['sec-fetch-site'] === 'cross-site') throw browserError('ORIGIN_DENIED', 'The console requires its local origin.', 403);
   }
   function publish() {
@@ -88,7 +111,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     const capability = random();
     const entry = { control, pending: new Set() };
     proxies.set(capability, entry);
-    return { url: `${origin}/inference/v1`, capability, close: () => proxies.delete(capability),
+    return { url: `${origin()}/inference/v1`, capability, close: () => proxies.delete(capability),
       drain: () => Promise.allSettled([...entry.pending]) };
   }
   async function proxy(req, res) {
@@ -96,69 +119,108 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     const entry = auth && proxies.get(auth[1]);
     if (!entry || req.headers.origin || req.headers.cookie) throw browserError('INFERENCE_DENIED', 'Inference capability is unavailable.', 403);
     const body = await readJson(req, 4 * 1024 * 1024);
-    if (!body || typeof body !== 'object' || Array.isArray(body) || body.model !== 'deepseek-v4.1-flash' || !Array.isArray(body.messages)
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.model !== ROUTE.model || !Array.isArray(body.messages)
       || 'previous_response_id' in body || 'api_key' in body || 'base_url' in body) throw browserError('MODEL_DENIED', 'The worker requested an unsupported model or protocol.', 400);
     if (body.stream === true) body.stream_options = { ...body.stream_options, include_usage: true };
-    const work = runtime.infer(entry.control, body, 'openai-chat-completions', AbortSignal.timeout(195000));
+    const disconnected = new AbortController();
+    const onClose = () => disconnected.abort();
+    res.once('close', onClose);
+    const signal = AbortSignal.any([disconnected.signal, entry.control.abort.signal, AbortSignal.timeout(930000)]);
+    if (res.destroyed) disconnected.abort();
+    const streamHeaders = { ...safeHeaders, 'content-type': 'text/event-stream; charset=utf-8' };
+    // The worker can keep its HTTP connection alive while the credential broker validates the full reply.
+    const heartbeat = body.stream === true ? setInterval(() => {
+      if (res.destroyed || res.writableEnded || res.writableNeedDrain) return;
+      if (!res.headersSent) res.writeHead(200, streamHeaders);
+      res.write(': waiting for verified inference\n\n');
+    }, inferenceKeepAliveMs).unref() : null;
+    const work = Promise.resolve().then(() => runtime.infer(entry.control, body, 'openai-chat-completions', signal));
     entry.pending.add(work);
     try {
-      const result = await work;
-      if (!result.ok || result.status !== 200 || typeof result.body !== 'string') {
+      const result = await work.catch(() => ({ status: 502 }));
+      if (res.destroyed) return;
+      const streaming = result.content_type === 'text/event-stream';
+      if (!result.ok || result.status !== 200 || typeof result.body !== 'string' || (res.headersSent && !streaming)) {
         const status = [400, 401, 403, 409, 429, 502, 503, 504].includes(result.status) ? result.status : 502;
-        return reply(res, status, { error: { message: 'Local managed inference is unavailable.', type: 'managed_inference' } });
+        const messages = {
+          OPENCODE_GO_LOCAL_TIMEOUT: 'DSF 达到本机单次推理的等待上限。',
+          OPENCODE_GO_UPSTREAM_HTTP: `OpenCode Go 返回 HTTP ${Number.isInteger(result.status) ? result.status : 502}。`,
+          OPENCODE_GO_RESPONSE_INVALID: 'OpenCode Go 的响应未通过完整性检查。',
+          OPENCODE_GO_UPSTREAM_UNKNOWN: '未能确认 OpenCode Go 是否完成了本次推理。'
+        };
+        const known = Object.hasOwn(messages, result.code);
+        const error = { type: 'managed_inference', message: known ? messages[result.code] : 'Local managed inference is unavailable.',
+          ...(known ? { code: result.code } : {}) };
+        if (res.headersSent) return res.end('data: ' + JSON.stringify({ error }) + '\n\n');
+        return reply(res, status, { error });
       }
-      const type = result.content_type === 'text/event-stream' ? 'text/event-stream' : 'application/json';
-      return reply(res, 200, Buffer.from(result.body), type);
-    } finally { entry.pending.delete(work); }
+      if (res.headersSent) return res.end(Buffer.from(result.body));
+      return reply(res, 200, Buffer.from(result.body), streaming ? 'text/event-stream' : 'application/json');
+    } finally {
+      clearInterval(heartbeat);
+      res.off('close', onClose);
+      entry.pending.delete(work);
+    }
   }
   async function rpc(req, res) {
-    if (req.headers.origin || req.headers.cookie || !equal(req.headers.authorization?.slice(7), rpcToken)
+    if (typeof rpcToken !== 'string' || req.headers.origin || req.headers.cookie || !equal(req.headers.authorization?.slice(7), rpcToken)
       || !req.headers.authorization?.startsWith('Bearer ')) throw browserError('RPC_DENIED', 'The runtime client is unauthorized.', 403);
     const body = await readJson(req, 256000);
     const { method, identity, args } = body ?? {};
-    if (method === 'ping') return reply(res, 200, { protocol: 1, pid: process.pid, capacity: 6 });
+    const caller = () => scoped ? verifyAdmission(identity, identity?.source) : identity;
+    if (method === 'ping') return reply(res, 200, { protocol: 1, pid: process.pid, capacity: null });
     if (method === 'console') return reply(res, 200, issueTicket());
     if (method === 'snapshot') return reply(res, 200, runtime.snapshot());
     if (method === 'sol') {
       if (!sol || identity?.source !== 'api' || typeof identity.scope !== 'string' || !/^[a-f0-9-]{36}$/i.test(identity.scope)) throw browserError('SOL_NOT_CONFIGURED', 'The persistent API Sol coordinator is unavailable.', 409);
       const { action, taskId, idempotencyKey, waitMs, input } = args;
       const scope = identity.scope;
-      if (action === 'start') return reply(res, 200, await sol.start(scope, input, identity));
+      if (action === 'start') return reply(res, 200, await sol.start(scope, input, verifyAdmission(identity, 'api')));
+      if (action === 'resolve') return reply(res, 200, sol.resolve(scope, input, verifyAdmission(identity, 'api').session_id));
+      if (scoped) caller();
       if (action === 'get') return reply(res, 200, sol.get(scope, idempotencyKey, taskId));
       if (action === 'wait') return reply(res, 200, await sol.wait(scope, idempotencyKey, taskId, waitMs));
       if (action === 'cancel') return reply(res, 200, await sol.cancel(scope, idempotencyKey, taskId));
       throw browserError('METHOD_UNSUPPORTED', 'The local coordinator method is unavailable.', 404);
     }
     if (method === 'import-legacy' && runtime.importLegacy) return reply(res, 200, runtime.importLegacy(args));
-    if (method === 'status') return reply(res, 200, { ...runtime.snapshot(), schedule: runtime.schedule(identity?.scope ?? 'runtime') });
-    if (method === 'setSchedule') return reply(res, 200, await runtime.setSchedule(identity, args.mode));
-    if (method === 'submit') return reply(res, 200, runtime.submit(identity, args));
+    if (method === 'status') return reply(res, 200, runtime.status(identity ? caller() : null));
+    if (method === 'getExecutorSettings') return reply(res, 200, runtime.getExecutorSettings(verifyAdmission(identity, identity?.source)));
+    if (method === 'setExecutorSettings') return reply(res, 200, runtime.setExecutorSettings(verifyAdmission(identity, identity?.source), args));
+    if (method === 'getRoute') return reply(res, 200, runtime.conversationRoute(caller()));
+    if (method === 'taskRoute') return reply(res, 200, runtime.taskRoute(caller(), args));
+    if (method === 'setRoute') return reply(res, 200, runtime.setConversationRoute(verifyAdmission(identity, 'subscription'), args.backend));
+    if (method === 'getSolMode') return reply(res, 200, await runtime.getSolMode(verifyAdmission(identity, identity?.source)));
+    if (method === 'setSolMode') return reply(res, 200, await runtime.setSolMode(verifyAdmission(identity, identity?.source), args.mode));
+    if (method === 'setSchedule') return reply(res, 200, await runtime.setSchedule(caller(), args.mode));
+    if (method === 'submit') return reply(res, 200, runtime.submit(verifyAdmission(identity, 'subscription'), args));
     if (method === 'provider') {
       const stopped = new AbortController();
       res.once('close', () => stopped.abort());
-      const result = await runtime.provider(identity, args, stopped.signal);
+      const actor = args.action === 'start' ? verifyAdmission(identity, 'subscription') : caller();
+      const result = await runtime.provider(actor, args, stopped.signal);
       if (!res.destroyed) return reply(res, 200, result);
       return;
     }
-    if (method === 'get') return reply(res, 200, runtime.get(identity, args));
-    if (method === 'cancel') return reply(res, 200, await runtime.cancel(identity, args));
-    if (method === 'takeover') return reply(res, 200, runtime.takeover(identity, args));
-    if (method === 'transfer') return reply(res, 200, runtime.transfer(identity, args));
+    if (method === 'get') return reply(res, 200, runtime.get(caller(), args));
+    if (method === 'cancel') return reply(res, 200, await runtime.cancel(caller(), args));
+    if (method === 'takeover') return reply(res, 200, runtime.takeover(caller(), args));
+    if (method === 'transfer') return reply(res, 200, runtime.transfer(caller(), scoped ? { ...args, target: verifyAdmission(args.target, args.target?.source) } : args));
     if (method === 'wait') {
       const stopped = new AbortController();
       res.once('close', () => stopped.abort());
-      const result = await runtime.wait(identity, args, args.waitMs, stopped.signal);
+      const result = await runtime.wait(caller(), args, args.waitMs, stopped.signal);
       if (!res.destroyed) return reply(res, 200, result);
       return;
     }
     throw browserError('METHOD_UNSUPPORTED', 'The local runtime method is unavailable.', 404);
   }
   async function serve(req, res) {
-    if (req.headers.host !== host) return reply(res, 403, 'The service accepts its exact loopback host.', textType);
+    if (req.headers.host !== host()) return reply(res, 403, 'The service accepts its exact loopback host.', textType);
     if (!runtime) return reply(res, 503, { error: { code: 'STARTING', message: 'Runtime startup in progress.' } });
     const route = req.url.split('?')[0];
-    if (route === '/internal/rpc' && req.method === 'POST') return rpc(req, res);
-    if (route === '/inference/v1/chat/completions' && req.method === 'POST' && route === req.url) return proxy(req, res);
+    if (!preview && route === '/internal/rpc' && req.method === 'POST') return rpc(req, res);
+    if (!preview && route === '/inference/v1/chat/completions' && req.method === 'POST' && route === req.url) return proxy(req, res);
     if (req.method === 'GET' && staticFiles.has(route)) {
       const [content, type] = staticFiles.get(route);
       return reply(res, 200, content, type);
@@ -166,7 +228,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     if (route === '/api/session' && req.method === 'POST') {
       verifyOrigin(req, true);
       const body = await readJson(req, 2048);
-      return reply(res, 200, { ready: true }, undefined, { 'set-cookie': `${cookieName}${exchange(body?.ticket)}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=43200` });
+      return reply(res, 200, { ready: true }, undefined, { 'set-cookie': `${cookieName()}${exchange(body?.ticket)}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=43200` });
     }
     if (route === '/api/snapshot' && req.method === 'GET') {
       verifyOrigin(req);
@@ -185,11 +247,19 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
       res.on('drain', publish);
       return;
     }
-    if (route === '/api/command' && req.method === 'POST') {
+    if (['/api/command', '/api/antigravity/open', '/api/antigravity/refresh'].includes(route) && req.method === 'POST') {
       verifyOrigin(req, true);
       const session = browserSession(req);
       if (!equal(req.headers['x-dsh-csrf'], session.csrf)) throw browserError('CSRF_DENIED', 'Refresh the console session.', 403);
       const command = await readJson(req, 12000);
+      if (route !== '/api/command') {
+        if (!command || Array.isArray(command) || typeof command !== 'object' || Object.keys(command).length) {
+          throw browserError('INVALID_REQUEST', 'Antigravity console actions do not accept arguments.', 400);
+        }
+        if (route === '/api/antigravity/open') return reply(res, 200, await launchAntigravity());
+        const result = await runtime.refreshAntigravityQuotas();
+        return reply(res, 200, { ...result, snapshot: runtime.snapshot() });
+      }
       const result = await runtime.command(command);
       return reply(res, 200, { ...result, snapshot: runtime.snapshot() });
     }
@@ -199,7 +269,7 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
     void serve(req, res).catch(error => {
       if (res.headersSent || res.destroyed) { if (!res.destroyed) res.end(); return; }
       const safe = error instanceof RuntimeError;
-      const structured = typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_|DISPATCH_PATH_|PROVIDER_)[A-Z0-9_]+$/.test(error.code);
+      const structured = typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_|DISPATCH_PATH_|PROVIDER_|WORKSPACE_|CODEX_PROJECT_)[A-Z0-9_]+$/.test(error.code);
       reply(res, safe ? error.status : structured ? 409 : 500, { error: {
         code: safe || structured ? error.code : 'RUNTIME_REQUEST_FAILED',
         message: safe || error?.admission_state === 'not_accepted' && structured ? error.message
@@ -213,7 +283,10 @@ export function createRuntimeHttp({ port, rpcToken, clock = Date.now } = {}) {
       else if (!stream.res.writableNeedDrain) stream.res.write(': keep-alive\n\n');
     }
   }, 12000).unref();
-  return { server, origin, proxy: { open }, attach(service, coordinator) { runtime = service; sol = coordinator; service.on('change', publish); },
+  return { server, get origin() { return origin(); }, issueTicket, proxy: { open }, attach(service, coordinator, boundToken) {
+    if (boundToken !== undefined) rpcToken = boundToken;
+    runtime = service; sol = coordinator; service.on('change', publish);
+  },
     async close() {
       clearInterval(heartbeat);
       clearTimeout(flushTimer);

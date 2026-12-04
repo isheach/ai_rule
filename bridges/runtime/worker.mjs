@@ -1,24 +1,64 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { discoverDsh, redact, TaskManager } from '../dsh/core.mjs';
+import { discoverDsh, redact, ROUTE, TaskManager } from '../dsh/core.mjs';
+import { resolveSettings } from '../model-settings.mjs';
 import { AdmissionCode, PreAdmissionRejection, RoutingCoordinator } from '../dsh/routing.mjs';
 import { loadManifest } from '../hy4/manifest.mjs';
 import { Hy4AcpManager } from '../hy4/acp.mjs';
 import { WorkBuddyConnection } from '../sol/workbuddy.mjs';
 import { contains } from './config.mjs';
 import { TERMINAL } from './runtime.mjs';
-import { writePrivateJson } from './store.mjs';
+import { writePrivate, writePrivateJson } from './store.mjs';
 
 const patch = fileURLToPath(new URL('dsh.patch.yml', import.meta.url));
 const hostEnv = /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|TEMP|TMP|TMPDIR|LANG|LC_.+|NUMBER_OF_PROCESSORS)$/i;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const windowsBoot = /^windows:([1-9]\d{0,19}):([1-9]\d{0,19})$/;
+const dshActive = new Set(['starting', 'running', 'cancelling']);
+const instanceFor = dsfId => `dsf-${dsfId.replaceAll('-', '').slice(0, 24)}`;
+
 function bootIdentity() {
+  if (process.platform === 'win32') {
+    const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    // Kernel-General event 12 records OS startup. Its record ID and time do
+    // not change when the daemon restarts or the system clock is adjusted.
+    const query = "$event = Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-General';Id=12} -MaxEvents 1 -ErrorAction Stop; "
+      + "if ($event.RecordId -and $event.TimeCreated) { 'windows:{0}:{1}' -f $event.RecordId,$event.TimeCreated.ToUniversalTime().Ticks }";
+    const probe = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query], {
+      encoding: 'utf8', windowsHide: true, timeout: 5000, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const identity = probe.stdout?.trim();
+    return probe.status === 0 && windowsBoot.test(identity) ? identity : null;
+  }
   if (process.platform === 'linux') {
-    try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch {}
+    try {
+      const identity = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (uuid.test(identity)) return identity;
+    } catch {}
   }
   return null;
+}
+
+function provedRestart(before, after) {
+  if (typeof before !== 'string' || typeof after !== 'string' || before === after) return false;
+  const oldEvent = windowsBoot.exec(before), newEvent = windowsBoot.exec(after);
+  if (oldEvent && newEvent) return BigInt(newEvent[1]) > BigInt(oldEvent[1]) && BigInt(newEvent[2]) > BigInt(oldEvent[2]);
+  return uuid.test(before) && uuid.test(after);
+}
+
+function readEvidence(file, parse = JSON.parse, limit = 256 * 1024) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > limit) throw Error('Invalid worker evidence file');
+    return { stat, value: parse(fs.readFileSync(file, 'utf8')) };
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 const rejected = code => new PreAdmissionRejection(code, 'The local executor could not admit this task.', { allowFallback: false });
@@ -46,14 +86,15 @@ async function drainProcessGroup(pid) {
 }
 
 export class RuntimeWorker {
-  constructor(config, proxy, jobLauncher) {
+  constructor(config, proxy, jobLauncher, { readBootIdentity = bootIdentity, workspacePolicy } = {}) {
+    this.workspacePolicy = workspacePolicy;
     this.config = config;
     this.proxy = proxy;
     this.jobLauncher = jobLauncher;
     this.cli = discoverDsh(config.pool.dsh_entry);
     this.root = path.join(config.stateDir, 'workers');
     this.workbuddy = config.sol?.workbuddy;
-    this.boot = bootIdentity();
+    this.boot = readBootIdentity();
     this.hy4Manifest = config.pool.hy4_manifest && config.pool.fallback_authorization_ref ? loadManifest(config.pool.hy4_manifest) : null;
   }
 
@@ -82,26 +123,74 @@ export class RuntimeWorker {
     return { workbuddy: workbuddy.value === true, hy4: hy4Ready.value === true };
   }
 
-  bootStamp() { return { id: this.boot, uptime: Math.floor(os.uptime()) }; }
+  bootStamp() { return { id: this.boot }; }
 
   recover(task) {
-    const marker = path.join(this.root, task.dsf_id, `closed-${task.id}.json`);
+    if (!uuid.test(task.id) || !uuid.test(task.dsf_id) || !Number.isSafeInteger(task.run_epoch) || task.run_epoch < 1) return null;
+    const directory = path.join(this.root, task.dsf_id);
     try {
-      const proof = JSON.parse(fs.readFileSync(marker, 'utf8'));
-      if (proof.task_id === task.id && proof.run_epoch === task.run_epoch && TERMINAL.has(proof.result?.status)) return proof.result;
+      const closed = readEvidence(path.join(directory, `closed-${task.id}.json`), JSON.parse, 2 * 1024 * 1024)?.value;
+      const job = task.backend === 'dsh' && readEvidence(path.join(directory, `job-closed-${task.id}.txt`), text => text.trim(), 128)?.value;
+      let result;
+      if (closed?.task_id === task.id && closed.run_epoch === task.run_epoch && TERMINAL.has(closed.result?.status)) result = closed.result;
+      else if (job === `AI_RULE_DSH_JOB_EMPTY_v1:${task.run_epoch}`) result = { status: 'failed', error_code: 'ORIGINAL_WORKER_JOB_STOPPED' };
+      else if (task.backend === 'dsh' && provedRestart(task.boot?.id, this.boot)) result = { status: 'failed', error_code: 'ORIGINAL_WORKER_STOPPED_BY_REBOOT' };
+      else return null;
+      return task.backend === 'dsh' ? this.reconcileDsh(task, directory, result) : result;
     } catch {}
-    const prior = task.boot;
-    if (prior && ((this.boot && prior.id && this.boot !== prior.id) || (Number.isInteger(prior.uptime) && os.uptime() + 60 < prior.uptime))) {
-      return { status: 'failed', error_code: 'ORIGINAL_WORKER_STOPPED_BY_REBOOT' };
-    }
     return null;
+  }
+
+  reconcileDsh(task, directory, result) {
+    const bridge = path.join(directory, 'bridge');
+    try {
+      if (path.relative(bridge, fs.realpathSync.native(bridge))) return null;
+    } catch (error) {
+      if (error.code === 'ENOENT') return result;
+      throw error;
+    }
+    const lockFile = path.join(bridge, 'active.lock');
+    const lock = readEvidence(lockFile);
+    const requestKey = createHash('sha256').update(task.id).digest('hex');
+    const request = readEvidence(path.join(bridge, 'requests', `${requestKey}.json`))?.value;
+    if (request && (request.schema !== 2 || !uuid.test(request.task_id))) return null;
+    const instance = instanceFor(task.dsf_id);
+    if (lock) {
+      const owner = lock.value;
+      const managed = owner.managed_run;
+      if (owner.schema !== 1 || owner.instance !== instance || owner.runtime !== bridge
+        || (managed && (managed.task_id !== task.id || managed.run_epoch !== task.run_epoch))
+        || (owner.task_id === null ? !managed : owner.task_id !== request?.task_id)) return null;
+    }
+    if (request) {
+      const receiptDirectory = path.join(bridge, request.task_id);
+      if (path.relative(receiptDirectory, fs.realpathSync.native(receiptDirectory))) return null;
+      const receiptFile = path.join(receiptDirectory, 'RUN_RECEIPT.json');
+      const receipt = readEvidence(receiptFile)?.value;
+      if (!receipt || receipt.task_id !== request.task_id || receipt.instance !== instance || receipt.runtime !== bridge || receipt.cwd !== task.cwd) return null;
+      if (dshActive.has(receipt.status)) {
+        Object.assign(receipt, { status: 'failed', finished_at: new Date().toISOString(), recovery_code: result.error_code ?? 'ORIGINAL_WORKER_STOPPED' });
+        writePrivateJson(receiptFile, receipt);
+      } else if (!TERMINAL.has(receipt.status)) return null;
+      result = result.receipt ? result : { ...result, status: receipt.status, receipt };
+    }
+    if (lock) {
+      const current = fs.lstatSync(lockFile);
+      if (current.dev !== lock.stat.dev || current.ino !== lock.stat.ino || current.mtimeMs !== lock.stat.mtimeMs) return null;
+      fs.unlinkSync(lockFile);
+    }
+    return result;
   }
 
   async run({ task, dsf, control, update }) {
     if (control.abort.signal.aborted) return { status: 'cancelled' };
     // Recheck the exact directory immediately before running the external tool.
     try {
-      if (fs.realpathSync.native(task.cwd) !== task.cwd || !contains(this.config.workspaceRoot, task.cwd)) throw Error();
+      if (this.workspacePolicy) {
+        const expected = task.workspace_root ?? this.config.central.legacyClient?.workspace_root;
+        const grant = this.workspacePolicy.recheck(expected, task.cwd);
+        if (grant.cwd !== task.cwd || grant.root !== expected) throw Error();
+      } else if (fs.realpathSync.native(task.cwd) !== task.cwd || !contains(this.config.workspaceRoot, task.cwd)) throw Error();
     } catch { throw rejected(AdmissionCode.PERMISSION_REFUSED); }
     const directory = path.join(this.root, dsf.id);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -118,15 +207,28 @@ export class RuntimeWorker {
   async runDsh({ task, dsf, control, update, directory }) {
     const runtime = path.join(directory, 'bridge');
     const home = path.join(directory, 'home');
+    const pair = resolveSettings('dsh', { model: task.executor_settings?.model, reasoningEffort: task.executor_settings?.reasoning_effort });
+    let taskPatch = patch;
+    if (pair.reasoning_effort !== ROUTE.reasoningEffort) {
+      taskPatch = path.join(directory, `model-${task.id}.patch.yml`);
+      const template = fs.readFileSync(patch, 'utf8');
+      const setting = '    reasoningEffort: max';
+      if (template.split(setting).length !== 2) throw Error('Invalid managed DSH model template.');
+      writePrivate(taskPatch, template.replace(setting, '    reasoningEffort: ' + pair.reasoning_effort));
+    }
     const proxy = this.proxy.open(control);
     const env = workerEnvironment(home, proxy);
-    const cli = { ...this.cli, prefix: [...this.cli.prefix, '--patch', patch], env };
-    if (this.jobLauncher) cli.launch = { command: this.jobLauncher, prefix: ['launch-job', cli.command, ...cli.prefix] };
+    const cli = { ...this.cli, prefix: [...this.cli.prefix, '--patch', taskPatch], env,
+      route: { ...ROUTE, reasoningEffort: pair.reasoning_effort } };
+    if (this.jobLauncher) {
+      cli.launch = { command: this.jobLauncher, prefix: ['launch-job', cli.command, ...cli.prefix],
+        env: { ...env, AI_RULE_DSH_JOB_STOP_RECEIPT: path.join(directory, `job-closed-${task.id}.txt`), AI_RULE_DSH_JOB_RUN_EPOCH: String(task.run_epoch) } };
+    }
     else if (process.platform === 'win32') { proxy.close(); throw rejected('WORKER_CONTAINMENT_UNAVAILABLE'); }
     let manager;
     let stop;
     try {
-      manager = new TaskManager({ cli, runtime, instance: `dsf-${dsf.id.replaceAll('-', '').slice(0, 24)}`, allowWrite: this.config.pool.allow_write,
+      manager = new TaskManager({ cli, runtime, instance: instanceFor(dsf.id), allowWrite: this.config.pool.allow_write,
         schedule: this.config.calendar, scheduleModeForRoot: () => task.schedule_mode,
         onState: (state, receipt) => {
           // The child was already spawned. If persisting this projection fails,
@@ -137,7 +239,8 @@ export class RuntimeWorker {
       const note = !dsf.harness_session_id && dsf.checkpoint?.kind === 'legacy_receipt' && dsf.checkpoint.note;
       if (note) input.prompt = `[Local checkpoint from the legacy receipt. Review existing workspace evidence.]\n${note.slice(0, 3000)}\n\n${input.prompt}`.slice(0, 59000);
       const started = await manager.start({ ...input, idempotencyKey: task.id, scheduleMode: task.schedule_mode,
-        ...(dsf.harness_session_id ? { sessionId: dsf.harness_session_id } : {}) }, { writes, writeScopes, commands });
+        ...(dsf.harness_session_id ? { sessionId: dsf.harness_session_id } : {}) },
+      { writes, writeScopes, commands, managedRun: { task_id: task.id, run_epoch: task.run_epoch } });
       if (!started?.task_id) throw rejected(AdmissionCode.SCHEDULE_GATE);
       stop = () => manager.cancel(started.task_id, 'user_cancelled');
       control.abort.signal.addEventListener('abort', stop, { once: true });
@@ -148,6 +251,7 @@ export class RuntimeWorker {
       return { status: receipt.status, receipt };
     } finally {
       proxy.close();
+      if (taskPatch !== patch) fs.rmSync(taskPatch, { force: true });
       if (stop) control.abort.signal.removeEventListener('abort', stop);
     }
   }

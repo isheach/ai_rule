@@ -1,7 +1,8 @@
 export const ENTRY_STRUCTURES = Object.freeze(['astra', 'sol']);
 export const STOP_LAYERS = Object.freeze(['astra', 'sol', 'executor']);
 export const DISPATCH_PARENTS = Object.freeze(['sol', 'entry']);
-export const CHILD_AGENTS = Object.freeze(['dsh', 'workbuddy-dsf', 'hy4', 'gemini', 'claude', 'terra', 'luna']);
+const DEFAULT_CHILD_AGENTS = Object.freeze(['dsh', 'workbuddy-dsf', 'hy4', 'gemini', 'claude', 'terra', 'luna']);
+export const CHILD_AGENTS = Object.freeze([...DEFAULT_CHILD_AGENTS, 'antigravity-claude']);
 
 export const PATH_PROPERTIES = Object.freeze({
   entryStructure: { type: 'string', enum: ENTRY_STRUCTURES },
@@ -10,7 +11,7 @@ export const PATH_PROPERTIES = Object.freeze({
   allowedAgents: { type: 'array', uniqueItems: true, items: { type: 'string', enum: CHILD_AGENTS } }
 });
 
-export const DEFAULT_PATH = Object.freeze({ entryStructure: 'astra', stopAt: 'executor', dispatchVia: 'sol', allowedAgents: CHILD_AGENTS });
+export const DEFAULT_PATH = Object.freeze({ entryStructure: 'astra', stopAt: 'executor', dispatchVia: 'sol', allowedAgents: DEFAULT_CHILD_AGENTS });
 
 export class DispatchPathError extends Error {
   constructor(code, message) {
@@ -50,6 +51,25 @@ export function assertAgentAllowed(choice, agent) {
   if (!allowsAgent(choice, agent)) {
     throw new DispatchPathError('DISPATCH_PATH_AGENT_DENIED', `The selected call path does not allow ${agent}.`);
   }
+}
+
+export function authorizeDispatchCaller(choice, context) {
+  if (!context) throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'Dispatch requires a verified host context.');
+  const { rootId, childId, chainLength } = context;
+  const caller = context.caller ?? { role: 'unverified', evidence: 'host_chain_only' };
+  const root = rootId === childId && chainLength === 1;
+  let route;
+  if (choice.entryStructure === 'sol') {
+    if (root && caller.role === 'sol') route = 'verified_sol_root';
+  } else if (choice.dispatchVia === 'entry') {
+    if (root && ['astra', 'unverified', 'user', 'host'].includes(caller.role)) route = 'authorized_root_dispatch';
+  } else if (!root && chainLength === 2 && ['sol', 'unverified'].includes(caller.role)) {
+    route = caller.role === 'sol' ? 'verified_sol_child' : 'authorized_legacy_child';
+  }
+  if (!route) {
+    throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'The verified host caller cannot dispatch on this path. Use the assigned Sol or an explicitly authorized root path.');
+  }
+  return { ...caller, thread_kind: root ? 'root' : 'child', route };
 }
 
 export const samePath = (left, right) => JSON.stringify(left) === JSON.stringify(right);

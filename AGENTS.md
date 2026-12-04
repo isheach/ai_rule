@@ -11,7 +11,8 @@
 
 ## 常驻 DSH 运行时
 
-- 本机配置 `runtime_config` 后，订阅 Sol 的 `dsh-root-pool` 与 API Sol 的 `sol-coordinator` 连接同一个按需启动的运行时。已有历史与回执沿原归属。普通 DSH 槽位上限为六，关闭聊天不会结束运行时的任务。用原 DSF、任务和控制 epoch 查回执，凭同一入口继续。
+- 本机配置 `runtime_config` 后，订阅 Sol 的 `dsh-root-pool` 与 API Sol 的 `sol-coordinator` 连接同一个按需启动的运行时。已有历史与回执沿原归属。托管 DSF 沿供应商配额、用户设定的账号上限及原日程运行。关闭聊天不会结束运行时的任务。用原 DSF、任务和控制 epoch 查回执，凭同一入口继续。
+- 管理版项目根池用 `get_pool_route` 查看会话所选路线与原模型会话，`set_pool_route` 仅用于用户明确要求的持久选择。一般任务未选择时仍由 GPT-6.2 Sol Max 派给 OpenCode Go DSF。已受理任务按原回执，单项明确指定的后端仅适用该项。Gemini 与 Antigravity Claude 沿用原 Google 授权及范围，明确续接时传原模型会话 ID 和新任务键。
 - 用户可直接使用实际宿主中的订阅 Sol。Astra 的交接规则用于 Astra 发起的任务。用户授权的跨会话接管与 API/订阅切换使用控制权转交，保留已受理任务、权限、账号版本和最小接续信息。
 - 控制台是用户的本机管理入口。名称、OpenCode Go 密钥和峰谷选择可在界面维护。已受理任务按原日程与后端运行。余额、用量和缓存只引用实际回执。多 Key 属于同一订阅时登记到同一额度池。启动、接管和迁移按 [本机运行时说明](docs/dsh-runtime.md) 处理。
 

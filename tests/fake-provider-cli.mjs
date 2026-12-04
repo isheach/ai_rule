@@ -15,7 +15,7 @@ const approvalEvent = (session, tool, input) => ({ session_id: session, cwd: pro
 
 fs.appendFileSync(path.join(installed, `${binary}.calls`), JSON.stringify(args) + '\n');
 if (args.includes('--version')) {
-  process.stdout.write(gemini ? '1.5.14\n' : '2.1.314 (Claude Code)\n');
+  process.stdout.write(gemini ? (fs.existsSync(path.join(installed, 'agy.strict')) ? '1.5.21\n' : '1.5.14\n') : '2.1.314 (Claude Code)\n');
   process.exit(0);
 }
 
@@ -24,6 +24,7 @@ const resume = args.includes(sessionFlag);
 const session = resume ? argument(sessionFlag) : randomUUID();
 const model = args.includes('--model') ? argument('--model') : 'claude-sonnet-fixture';
 const mode = argument(gemini ? '--mode' : '--permission-mode');
+const strict = gemini && args.includes('--settings') && JSON.parse(argument('--settings')).toolPermission === 'strict';
 const agent = gemini ? argument('--agent') : null;
 const files = ['read_file', 'list_dir', 'grep_search'];
 const scopes = { 'ai-rule-worker-text': ['ask_question'], 'ai-rule-worker-read': files,
@@ -31,7 +32,7 @@ const scopes = { 'ai-rule-worker-text': ['ask_question'], 'ai-rule-worker-read':
 const tools = gemini ? scopes[agent] : argument('--tools').split(',').filter(Boolean);
 if (gemini) {
   if (model === 'gemini-fixture-wrong-profile') tools.push('invoke_subagent');
-  emit({ event: 'init', conversation_id: session, init: { cwd: process.cwd(), agent, model, tools, permission_mode: 'request-review' } });
+  emit({ event: 'init', conversation_id: session, init: { cwd: process.cwd(), agent, model, tools, permission_mode: strict ? 'strict' : 'request-review' } });
 }
 
 const read = fs.readFileSync(0, 'utf8');
@@ -48,7 +49,15 @@ if (turnName === 'fixture:unauthenticated') {
 if (turnName === 'fixture:malformed') process.stdout.write('{truncated\n');
 if (!gemini) emit({ type: 'system', subtype: 'init', session_id: session, cwd: process.cwd(), model, tools, mcp_servers: [], permissionMode: mode });
 
-if (turnName === 'fixture:hold') await new Promise(resolve => setTimeout(resolve, 30_000));
+if (turnName === 'fixture:hold') {
+  if (strict) {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(`${model}.release`)) {
+      if (Date.now() >= deadline) process.exit(3);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  } else await new Promise(resolve => setTimeout(resolve, 30_000));
+}
 if (turnName === 'fixture:disconnect') process.exit(0);
 
 let permissionDenials = [];

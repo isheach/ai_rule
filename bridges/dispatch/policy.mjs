@@ -28,6 +28,11 @@ export const DispatchSource = Object.freeze({
 export const SOURCES = Object.freeze(Object.values(DispatchSource));
 export const DEFAULT_SOURCE = DispatchSource.SUBSCRIPTION;
 
+export function coordinatorEntry(plan, serverName) {
+  if (plan.source !== DispatchSource.API || !plan.coordinator || !serverName) return plan;
+  return { ...plan, coordinator: { ...plan.coordinator, server_name: serverName } };
+}
+
 export const Purpose = Object.freeze({
   GENERAL: 'general',
   COMPUTER_OPERATION: 'computer_operation',
@@ -43,11 +48,12 @@ export const Backend = Object.freeze({
   WORKBUDDY_DSF: 'workbuddy-dsf',
   TERRA: 'terra',
   GEMINI: 'gemini',
-  CLAUDE: 'claude'
+  CLAUDE: 'claude',
+  ANTIGRAVITY_CLAUDE: 'antigravity-claude'
 });
 export const BACKENDS = Object.freeze(Object.values(Backend));
-export const BACKEND_NAMES = Object.freeze(['DSH', 'WorkBuddy DSF', 'Terra', 'Gemini', 'Claude']);
-export const LOCAL_PROVIDERS = Object.freeze([Backend.GEMINI, Backend.CLAUDE]);
+export const BACKEND_NAMES = Object.freeze(['DSH', 'WorkBuddy DSF', 'Terra', 'Gemini', 'Claude', 'Antigravity Claude']);
+export const LOCAL_PROVIDERS = Object.freeze([Backend.GEMINI, Backend.CLAUDE, Backend.ANTIGRAVITY_CLAUDE]);
 const GENERAL_BACKENDS = Object.freeze([Backend.DSH, Backend.WORKBUDDY_DSF, ...LOCAL_PROVIDERS]);
 
 export const SOL_MODEL = 'gpt-6.2-sol';
@@ -95,7 +101,9 @@ const BACKEND_ALIASES = Object.freeze({
   gemini: Backend.GEMINI,
   antigravity: Backend.GEMINI,
   agy: Backend.GEMINI,
-  claude: Backend.CLAUDE
+  claude: Backend.CLAUDE,
+  'antigravity claude': Backend.ANTIGRAVITY_CLAUDE,
+  'antigravity-claude': Backend.ANTIGRAVITY_CLAUDE
 });
 
 const SOURCE_ALIASES = Object.freeze({
@@ -209,11 +217,11 @@ function terraExecutor(source) {
 }
 
 function providerExecutor(backend) {
-  const gemini = backend === Backend.GEMINI;
-  const name = gemini ? 'Gemini' : 'Claude';
+  const agy = backend !== Backend.CLAUDE;
+  const name = backend === Backend.GEMINI ? 'Gemini' : agy ? 'Antigravity Claude' : 'Claude';
   return {
-    backend, backend_name: name, label: name, provider: gemini ? 'google-antigravity' : 'anthropic',
-    model: null, reasoning_effort: null, transport: gemini ? 'agy-cli' : 'claude-cli'
+    backend, backend_name: name, label: name, provider: agy ? 'google-antigravity' : 'anthropic',
+    model: null, reasoning_effort: null, transport: agy ? 'agy-cli' : 'claude-cli'
   };
 }
 

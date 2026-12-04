@@ -45,7 +45,7 @@ function legacyRecord(receipt) {
 }
 
 export function scanLegacy(config, { legacyBase = runtimeBase() } = {}) {
-  const { pool, workspaceRoot } = config;
+  const { pool, workspaceRoot, legacyInstances } = config;
   const groups = [], blockers = [], schedules = {}, archives = [];
   const rootIds = new Map();
   const bindingState = load(path.join(pool.pool_root, 'bindings.json'));
@@ -89,10 +89,19 @@ export function scanLegacy(config, { legacyBase = runtimeBase() } = {}) {
     readWorkBuddyArchive(path.join(root, 'workbuddy-dsf'), scope, archives, blockers);
   }
   const addStandalone = (dir, instance) => groups.push({ dir, scope: stableId(`legacy-instance:${instance}`), scope_known: false, route: new Map(), backend: 'dsh' });
-  addStandalone(path.join(legacyBase, 'dsh'), 'default');
-  for (const row of entries(path.join(legacyBase, 'dsh-instances'))) if (row.isDirectory()) {
-    try { validateInstanceName(row.name); } catch { continue; }
-    addStandalone(path.join(legacyBase, 'dsh-instances', row.name), row.name);
+  const instancesRoot = path.join(legacyBase, 'dsh-instances');
+  if (legacyInstances !== undefined) {
+    if (legacyInstances.some(name => name !== 'default')) entries(instancesRoot);
+    for (const name of legacyInstances) {
+      const directory = name === 'default' ? path.join(legacyBase, 'dsh') : path.join(instancesRoot, name);
+      addStandalone(directory, name);
+    }
+  } else {
+    addStandalone(path.join(legacyBase, 'dsh'), 'default');
+    for (const row of entries(instancesRoot)) if (row.isDirectory()) {
+      try { validateInstanceName(row.name); } catch { continue; }
+      addStandalone(path.join(instancesRoot, row.name), row.name);
+    }
   }
   const sessions = new Map();
   const tasks = new Map();
@@ -142,7 +151,8 @@ export function scanLegacy(config, { legacyBase = runtimeBase() } = {}) {
       else if (UUID.test(receipt?.task_id ?? '')) archives.push({ id: receipt.task_id, scope: receipt.root_id, backend: 'sol', status: receipt.status, receipt: receiptFile });
     }
   }
-  const result = { schedules, archives, dsfs: [...sessions.values()], tasks: [...tasks.values()], blockers: [...new Set(blockers)] };
+  const result = { schedules, archives, dsfs: [...sessions.values()], tasks: [...tasks.values()], blockers: [...new Set(blockers)],
+    ...(legacyInstances === undefined ? {} : { legacy_instances: legacyInstances }) };
   return { ...result, fingerprint: hash(JSON.stringify(result)) };
 }
 
@@ -159,7 +169,8 @@ function readWorkBuddyArchive(dir, scope, archives, blockers) {
 
 export function migrationView(plan) {
   return { fingerprint: plan.fingerprint, dsfs: plan.dsfs.length, tasks: plan.tasks.length, schedule_scopes: Object.keys(plan.schedules).length,
-    archived_receipts: plan.archives.length, native_session_handles: plan.dsfs.filter(dsf => dsf.legacy_session_id).length, blockers: plan.blockers, ready: plan.blockers.length === 0 };
+    archived_receipts: plan.archives.length, native_session_handles: plan.dsfs.filter(dsf => dsf.legacy_session_id).length, blockers: plan.blockers,
+    ...(plan.legacy_instances === undefined ? {} : { legacy_instances: plan.legacy_instances }), ready: plan.blockers.length === 0 };
 }
 
 function copyNativeSession(config, dsf, oldHome) {
@@ -191,9 +202,9 @@ function copyNativeSession(config, dsf, oldHome) {
   return true;
 }
 
-export function attachLegacyImporter(runtime, config) {
+export function attachLegacyImporter(runtime, config, { legacyBase, oldHome } = {}) {
   runtime.importLegacy = ({ action, expected } = {}) => {
-    const plan = scanLegacy(config);
+    const plan = scanLegacy(config, { legacyBase });
     const view = migrationView(plan);
     if (action === 'plan') return view;
     if (action === 'verify') {
@@ -204,15 +215,15 @@ export function attachLegacyImporter(runtime, config) {
     if (action !== 'apply' || expected !== plan.fingerprint || !view.ready) throw blocked('The legacy inventory changed or includes unconfirmed work. Rerun the migration plan.');
     if (runtime.state.imports[plan.fingerprint]) return { ...view, imported: true, repeated: true };
     if (Object.values(runtime.state.tasks).some(task => LIVE.has(task.status))) throw blocked('Wait for the active managed runtime tasks to finish before migration.');
-    const oldHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const sessionHome = oldHome ?? (process.env.DSH_HOME || path.join(os.homedir(), '.dsh'));
     for (const dsf of plan.dsfs) {
       if (Object.hasOwn(runtime.state.dsfs, dsf.id)) continue;
-      if (copyNativeSession(config, dsf, oldHome)) dsf.harness_session_id = dsf.legacy_session_id;
+      if (copyNativeSession(config, dsf, sessionHome)) dsf.harness_session_id = dsf.legacy_session_id;
     }
-    if (scanLegacy(config).fingerprint !== expected) throw blocked('Legacy tasks changed during import. Keep the old services idle and rerun the plan.');
+    if (scanLegacy(config, { legacyBase }).fingerprint !== expected) throw blocked('Legacy tasks changed during import. Keep the old services idle and rerun the plan.');
     runtime.commit(next => {
       if (plan.dsfs.some(dsf => dsf.binding) && !Object.hasOwn(next.accounts, LEGACY_ACCOUNT)) next.accounts[LEGACY_ACCOUNT] = {
-        id: LEGACY_ACCOUNT, name: 'legacy-default', provider: 'opencode-go', pool_id: 'opencode-go', max_parallel: 6,
+        id: LEGACY_ACCOUNT, name: 'legacy-default', provider: 'opencode-go', pool_id: 'opencode-go', max_parallel: null,
         credential_ref: `ocg_${LEGACY_ACCOUNT.replaceAll('-', '')}`, credential_version: 0, extra_usage_disabled: false
       };
       for (const [scope, mode] of Object.entries(plan.schedules)) if (!Object.hasOwn(next.schedules, scope)) next.schedules[scope] = mode;

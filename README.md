@@ -18,7 +18,7 @@
 
 ## 常驻运行时和控制台
 
-[DSH 运行时安装与迁移](docs/dsh-runtime.md) 将现有根池与 API Sol 接入同一六槽调度域。控制台可查看活动与闲置 DSF、重命名、管理 OpenCode Go 账号、核对用量与缓存、切换峰谷。首次使用按需启动，聊天和面板可独立关闭。
+[给 AI 的 Windows 安装指南](docs/windows-framework-install.md) 提供当前 Windows 用户的跨项目共用安装、升级和只读验收步骤。控制台支持断线重连，后台每分钟检查已确认结束的执行会话，闲置满七天后归档并保留历史。[运行时说明和旧版迁移](docs/dsh-runtime.md)
 
 ## Windows 安装
 

@@ -4,17 +4,23 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { AdmissionCode, PreAdmissionRejection } from '../dsh/routing.mjs';
 import { redact } from '../dsh/core.mjs';
-import { schedulePolicySnapshot } from '../dsh/schedule.mjs';
+import { ScheduleMode, schedulePolicySnapshot } from '../dsh/schedule.mjs';
 import { preparePoolTask } from '../pool/service.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { QuotaCollector, credentialKey } from './quota.mjs';
 import { RuntimeError } from './store.mjs';
 import { combineUsage, usageFromResponse } from './usage.mjs';
-import { assertAgentAllowed, dispatchPath, DispatchPathError, PATH_PROPERTIES } from '../dispatch/path.mjs';
-import { LOCAL_PROVIDERS } from '../dispatch/policy.mjs';
+import { assertAgentAllowed, authorizeDispatchCaller, dispatchPath, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
+import { Backend, LOCAL_PROVIDERS, normalizeBackend } from '../dispatch/policy.mjs';
+import { antigravityQuotaView, mergeAntigravityQuotaReadings, recordAntigravityQuota } from './antigravity-quota.mjs';
+import { taskTitle } from '../task-title.mjs';
+import { DEFAULT_SETTINGS, DSH_EFFORTS, GEMINI_CATALOG, profileRef, referenceName, resolveSettings,
+  sameSettings, settingsBackend, settingsError } from '../model-settings.mjs';
+import { dsfRetentionKey, dueSessions, needsSessionRebind, restoreExecutionSession, sessionArchive,
+  sessionRetentionSummary, terminalActivity, writeSessionArchive } from './session-retention.mjs';
 
-export const CAPACITY = 6;
 export const PROVIDER = 'opencode-go';
+export const CONVERSATION_BACKENDS = Object.freeze([Backend.DSH, Backend.GEMINI, Backend.ANTIGRAVITY_CLAUDE]);
 export const LIVE = new Set(['starting', 'running', 'tools', 'stopping', 'unknown-live']);
 export const PENDING = new Set(['queued', 'wait_quota']);
 export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
@@ -41,6 +47,24 @@ const inside = (dir, target) => {
 };
 const overlaps = (a, b) => inside(a, b) || inside(b, a);
 const sameController = (current, identity) => current && current.session_id === identity.session_id && current.source === identity.source && current.scope === identity.scope;
+const scheduleScope = dsf => dsf.controller?.scope ?? (dsf.scope_known === false ? null : dsf.scope);
+const savedTaskTitle = task => taskTitle(task?.title, task?.input?.prompt);
+const defaultDsfName = id => `DSF ${id.slice(0, 8)}`;
+function dsfName(dsf, tasks) {
+  const fallback = defaultDsfName(dsf.id);
+  if (dsf.name && (dsf.name_source === 'manual' || dsf.name !== fallback)) {
+    return { name: dsf.name, name_source: dsf.name_source ?? 'manual' };
+  }
+  const title = savedTaskTitle(tasks?.[0]);
+  return { name: title ?? fallback, name_source: title ? 'task' : 'default' };
+}
+const unknown = task => ['unknown-live', 'unknown_after_disconnect'].includes(task.status);
+const running = task => LIVE.has(task.status) && !unknown(task);
+
+function countTasks(tasks) {
+  return { active_count: tasks.filter(running).length, queued_count: tasks.filter(task => PENDING.has(task.status)).length,
+    unknown_count: tasks.filter(unknown).length, completed_count: tasks.filter(task => task.status === 'completed').length };
+}
 
 function cleanIdentity(identity) {
   checkId(identity?.scope);
@@ -56,22 +80,37 @@ function requireController(dsf, identity, epoch) {
 }
 
 const commandFields = {
+  'restore-session': ['session_key'],
   'rename-dsf': ['dsf_id', 'name'],
+  'rename-provider-session': ['session_key', 'name'],
   'rebind-dsf': ['dsf_id', 'account_id', 'credential_version'],
   'set-schedule': ['scope', 'mode'],
+  'set-conversation-route': ['scope', 'backend'],
+  'set-sol-coordinator-mode': ['scope', 'mode'],
+  'record-antigravity-quota': ['group', 'windows'],
   'save-account': ['account_id', 'name', 'pool_id', 'max_parallel', 'api_key', 'extra_usage_disabled']
 };
 
 export class DshRuntime extends EventEmitter {
-  constructor({ store, broker, worker, workspaceRoot, allowWrite = true, calendar, clock = Date.now, freshnessMs, paths, providers } = {}) {
+  constructor({ store, broker, worker, workspaceRoot, workspacePolicy, originalWorkspace, allowWrite = true, calendar, clock = Date.now,
+    freshnessMs, paths, providers, preview = false, readAntigravityQuota } = {}) {
     super();
     this.store = store;
     this.broker = broker;
     this.worker = worker;
     this.workspaceRoot = fs.realpathSync.native(workspaceRoot);
+    this.workspacePolicy = workspacePolicy;
+    this.originalWorkspace = originalWorkspace ?? this.workspaceRoot;
     this.allowWrite = allowWrite;
     this.paths = paths;
     this.providers = providers;
+    this.solCoordinator = null;
+    this.solReadiness = { configured: false, ready: false, code: 'PROJECT_SOL_NOT_CONFIGURED' };
+    this.providerChanged = () => this.emit('change');
+    this.providers?.on?.('change', this.providerChanged);
+    this.preview = preview;
+    this.readAntigravityQuota = preview ? null : readAntigravityQuota;
+    this.antigravityRefresh = null;
     this.calendar = calendar;
     this.clock = clock;
     this.managementReady = false;
@@ -80,6 +119,7 @@ export class DshRuntime extends EventEmitter {
     this.routes = { workbuddy: false, hy4: false };
     this.quota = new QuotaCollector({ broker, clock, freshnessMs, changed: () => { this.emit('change'); this.pump(); } });
     this.closing = false;
+    this.retentionCheck = null;
     if (values(store.state.tasks).some(task => LIVE.has(task.status) && task.status !== 'unknown-live')) {
       this.commit(next => {
         for (const task of values(next.tasks)) if (LIVE.has(task.status)) {
@@ -100,7 +140,7 @@ export class DshRuntime extends EventEmitter {
 
   async readiness() {
     const results = await Promise.allSettled([
-      this.broker.ready?.(), this.worker.readiness?.(), this.recoverProvisioning()
+      this.broker.ready?.(), this.worker.readiness?.(), this.recoverProvisioning(), this.checkSolReadiness()
     ]);
     this.recoverWorkers();
     this.managementReady = results[0].status === 'fulfilled' && results[0].value === true;
@@ -108,6 +148,68 @@ export class DshRuntime extends EventEmitter {
     this.routes = { workbuddy: adapters?.workbuddy === true, hy4: adapters?.hy4 === true };
     this.emit('change');
     this.pollQuota();
+  }
+
+  attachSol(service) {
+    this.solCoordinator = service;
+    this.solReadiness = { configured: true, ready: false, code: 'SOL_BROKER_CHECKING', model: service.config.openai.model,
+      server_name: service.config.mcpServerName,
+      reasoning_effort: service.config.openai.reasoning_effort };
+  }
+
+  async checkSolReadiness() {
+    if (this.solCoordinator) {
+      const result = await this.solCoordinator.responses.readiness();
+      this.solReadiness = { ...this.solReadiness, ready: result.ready, code: result.code ?? 'ready' };
+    }
+    return this.solReadiness;
+  }
+
+  solPreference(scope) {
+    return this.solCoordinator?.journal.mode(scope) ?? { coordinator_mode: 'subscription', updated_at: null };
+  }
+
+  async getSolMode(rawIdentity) {
+    const { scope } = cleanIdentity(rawIdentity);
+    if (!this.solCoordinator) return { ...this.solPreference(scope), ...this.solReadiness, source_configured: false,
+      broker_status: this.solReadiness.code, default_source: 'subscription' };
+    const mode = await this.solCoordinator.mode(scope);
+    this.solReadiness = { ...this.solReadiness, ready: mode.source_configured, code: mode.broker_status };
+    return { ...mode, ...this.solReadiness };
+  }
+
+  writeSolMode(scope, mode) {
+    if (!this.solCoordinator) throw conflict('PROJECT_SOL_NOT_CONFIGURED', 'This project has no protected Sol coordinator.');
+    const current = this.solPreference(scope);
+    if (current.coordinator_mode !== mode || !current.updated_at) this.solCoordinator.journal.setMode(scope, mode);
+  }
+
+  setSolMode(rawIdentity, mode) {
+    const identity = this.requirePreferenceController(rawIdentity);
+    this.writeSolMode(identity.scope, mode);
+    if (!Object.hasOwn(this.state.coordinator_scopes, identity.scope)) {
+      this.commit(next => { next.coordinator_scopes[identity.scope] = true; });
+    } else this.emit('change');
+    return this.getSolMode(identity);
+  }
+
+  assertExecutorKey(scope, key) {
+    if (values(this.state.tasks).some(task => task.scope === scope && task.idempotency_key === key) || this.recordedProvider(scope, key)) {
+      throw conflict('SOL_EXECUTOR_KEY_EXISTS', 'This key has an original executor receipt. Read it through the original pool task entry.');
+    }
+  }
+
+  assertNativeSource(identity, key, choice, coordinatorMode, continuation = false) {
+    if (coordinatorMode !== undefined && (coordinatorMode !== 'subscription' || identity.source !== 'subscription')) {
+      throw conflict('SOL_SOURCE_MISMATCH', 'Use the actual coordinator entry for the explicitly selected source.');
+    }
+    if (!this.solCoordinator || identity.source !== 'subscription') return;
+    if (this.solCoordinator.journal.get(identity.scope, key)) {
+      throw conflict('SOL_COORDINATION_KEY_EXISTS', `This key has an original protected Sol receipt. Read it with get_sol_coordination on ${this.solReadiness.server_name}.`);
+    }
+    if (coordinatorMode === undefined && !continuation && choice.dispatchVia !== 'entry' && this.solPreference(identity.scope).coordinator_mode === 'api') {
+      throw conflict('SOL_API_SELECTED', `This conversation selected protected API Sol. Use ${this.solReadiness.server_name} with separate billing consent, or explicitly select subscription. Reload the project MCP if that entry is missing.`);
+    }
   }
 
   recoverWorkers() {
@@ -120,16 +222,272 @@ export class DshRuntime extends EventEmitter {
 
   effectiveMode(scope) { return own(this.state.schedules, scope) ?? this.state.schedules.runtime; }
 
+  scheduleModes() {
+    const configured = Boolean(this.calendar);
+    const workbuddyReady = configured && this.routes.workbuddy;
+    return [
+      { mode: ScheduleMode.UNRESTRICTED, selectable: true, ready: true },
+      { mode: ScheduleMode.WORKBUDDY_AT_PEAK, selectable: configured, ready: workbuddyReady,
+        ...(workbuddyReady ? {} : { reason: configured ? 'workbuddy-unavailable' : 'calendar-unavailable' }) },
+      { mode: ScheduleMode.OFFPEAK_ONLY, selectable: configured, ready: configured,
+        fallback_ready: configured && this.routes.hy4, ...(configured ? {} : { reason: 'calendar-unavailable' }) }
+    ];
+  }
+
+  assertScheduleSelectable(mode) {
+    if (!this.scheduleModes().find(option => option.mode === mode)?.selectable) {
+      throw conflict('SCHEDULE_UNAVAILABLE', 'This schedule mode requires a configured calendar.');
+    }
+  }
+
   schedule(scope = 'runtime') {
     const mode = this.effectiveMode(scope);
-    const modes = [
-      { mode: 1, ready: true },
-      { mode: 2, ready: Boolean(this.calendar && this.routes.workbuddy), reason: !this.calendar ? 'calendar-unavailable' : 'workbuddy-unavailable' },
-      { mode: 3, ready: Boolean(this.calendar && this.routes.hy4), reason: !this.calendar ? 'calendar-unavailable' : 'hy4-unavailable' }
-    ].map(item => item.ready ? { mode: item.mode, ready: true } : item);
+    const modes = this.scheduleModes();
+    const selected = modes.find(item => item.mode === mode);
     const window = schedulePolicySnapshot(this.calendar, mode, new Date(this.clock()));
-    return { ...window, scope, mode, modes, ready: modes.find(item => item.mode === mode).ready,
-      configured: Boolean(this.calendar), accept_new_tasks: mode === 1 || Boolean(this.calendar && window.accept_new_tasks) };
+    const backend = window.new_task_backend === 'workbuddy-dsf' && !selected.ready ? null : window.new_task_backend;
+    return { ...window, scope, mode, modes, inherited: scope !== 'runtime' && !Object.hasOwn(this.state.schedules, scope),
+      ready: selected.ready, new_task_backend: selected.selectable ? backend : null,
+      configured: Boolean(this.calendar), accept_new_tasks: selected.selectable && window.accept_new_tasks };
+  }
+
+  routeChoices() {
+    const enabled = this.providers?.configuredProviders?.().map(item => item.backend) ?? [];
+    return CONVERSATION_BACKENDS.filter(backend => backend === Backend.DSH || enabled.includes(backend));
+  }
+
+  routeSummary(scope) {
+    const backend = own(this.state.conversation_routes, scope);
+    const source = this.solPreference(scope);
+    return { scope, backend: backend ?? Backend.DSH, source: backend ? 'conversation' : 'default',
+      coordinator_mode: source.coordinator_mode, coordinator_mode_updated_at: source.updated_at };
+  }
+
+  conversationRoute(rawIdentity) {
+    const { scope } = cleanIdentity(rawIdentity);
+    return { ...this.routeSummary(scope), choices: this.routeChoices(),
+      provider_sessions: this.providerSnapshot(scope).sessions };
+  }
+
+  providerSnapshot(scope) {
+    const provider = this.providers?.snapshot?.(scope) ?? { sessions: [], tasks: [], unreadable_receipts: 0 };
+    const activity = Object.values(this.state.session_retention?.records ?? {}).some(record => record.kind === 'provider' && !record.restored_at)
+      ? this.providers?.retentionActivity?.() : undefined;
+    return { ...provider, sessions: provider.sessions.map(session => {
+      const name = own(this.state.provider_session_names, session.id);
+      const archive = sessionArchive(this.state, session.id, activity?.get(session.id) ?? null);
+      return { ...session, project_directory: session.project_directory ?? this.originalWorkspace,
+        ...(archive ? { state: 'archived', archive: { at: archive.archived_at, last_activity_at: archive.last_activity_at, key: session.id } } : {}),
+        ...(name ? { name, name_source: 'manual' } : {}) };
+    }) };
+  }
+
+  checkSessionRetention() {
+    if (this.preview || this.closing) return;
+    const now = this.clock();
+    const checked_at = dates(now);
+    try {
+      const byDsf = new Map();
+      for (const task of values(this.state.tasks)) {
+        if (!byDsf.has(task.dsf_id)) byDsf.set(task.dsf_id, []);
+        byDsf.get(task.dsf_id).push(task);
+      }
+      const candidates = [];
+      for (const dsf of values(this.state.dsfs)) {
+        if (dsf.scope_known === false || dsf.import_blocked || dsf.pending_binding) continue;
+        const tasks = byDsf.get(dsf.id) ?? [];
+        if (tasks.some(task => this.controls.has(task.id))) continue;
+        const activity = terminalActivity(tasks, TERMINAL, dsf.last_activity_at);
+        candidates.push({ key: dsfRetentionKey(dsf.id), id: dsf.id, kind: 'dsf', backend: dsf.backend ?? tasks.at(-1)?.backend ?? 'dsh', activity });
+      }
+      const providerEvidence = this.providers?.retentionActivity?.();
+      for (const session of this.providers?.snapshot?.().sessions ?? []) {
+        candidates.push({ key: session.id, id: session.id, kind: 'provider', backend: session.backend, activity: providerEvidence?.get(session.id) ?? null });
+      }
+      const due = dueSessions(this.state, candidates, now);
+      this.retentionCheck = { checked_at, archived: due.length };
+      if (due.length) this.commit(next => writeSessionArchive(next, due, now));
+      return this.retentionCheck;
+    } catch (error) {
+      this.retentionCheck = { checked_at, archived: 0, error_code: error.code ?? 'SESSION_RETENTION_CHECK_FAILED' };
+      return this.retentionCheck;
+    }
+  }
+
+  knownScope(scope) {
+    return Object.hasOwn(this.state.model_settings, scope) || Object.hasOwn(this.state.conversation_routes, scope) || Object.hasOwn(this.state.coordinator_scopes, scope)
+      || Object.hasOwn(this.state.schedules, scope)
+      || values(this.state.dsfs).some(dsf => scheduleScope(dsf) === scope)
+      || (this.providers?.snapshot?.(scope).sessions.length ?? 0) > 0;
+  }
+
+  taskPath(identity, input, backend) {
+    const choice = this.paths?.resolve(identity.scope, input, identity.session_id) ?? dispatchPath(input);
+    // An explicit selection of Antigravity Claude is an opt-in on the
+    // default path. A saved allowlist, an active hold or a task override
+    // still controls admission. The provider separately checks usage consent.
+    if (choice.stopAt === 'executor' && backend === Backend.ANTIGRAVITY_CLAUDE && !Object.hasOwn(input, 'allowedAgents')
+      && (this.paths?.get(identity.scope).path_source ?? 'default') === 'default') {
+      return dispatchPath({ allowedAgents: [...new Set([...choice.allowedAgents, backend])] }, choice);
+    }
+    return choice;
+  }
+
+  selectConversationBackend(identity, backend) {
+    const selected = normalizeBackend(backend);
+    if (!this.routeChoices().includes(selected)) throw conflict('ROUTE_UNAVAILABLE', 'Select a configured conversation backend.');
+    assertAgentAllowed(this.taskPath(identity, {}, selected), selected);
+    return selected;
+  }
+
+  requirePreferenceController(rawIdentity) {
+    const identity = cleanIdentity(rawIdentity);
+    const host = rawIdentity.hostContext;
+    if (!host) throw conflict('DISPATCH_PATH_CALLER_DENIED', 'Use a verified root or its assigned Sol to set a conversation preference.');
+    if (identity.scope !== identity.session_id) {
+      const caller = authorizeDispatchCaller(this.taskPath(identity, {}, null), host);
+      if (caller.role !== 'sol') throw conflict('DISPATCH_PATH_CALLER_DENIED', 'The assigned Sol requires verified model and effort metadata.');
+    }
+    return identity;
+  }
+
+  conversationWorkerSettings(scope) {
+    const choices = own(this.state.model_settings, scope) ?? {};
+    return { dsh: choices.dsh ?? DEFAULT_SETTINGS.dsh,
+      ...(this.usesGeminiSettings() ? { gemini: choices.gemini ?? DEFAULT_SETTINGS.gemini } : {}) };
+  }
+
+  getExecutorSettings(rawIdentity) {
+    const { scope } = cleanIdentity(rawIdentity);
+    const preferences = own(this.state.model_settings, scope) ?? {};
+    const enabled = this.providers?.configuredProviders?.().find(row => row.backend === 'gemini');
+    const models = GEMINI_CATALOG.filter(model => enabled && (!enabled.allowed_models || enabled.allowed_models.includes(model)));
+    const describe = backend => {
+      const pair = preferences[backend] ?? DEFAULT_SETTINGS[backend];
+      return { ...pair, source: preferences[backend] ? 'conversation' : 'default', settings_ref: profileRef(backend, pair) };
+    };
+    return { dsh: describe('dsh'), gemini: describe('gemini'), defaults: DEFAULT_SETTINGS,
+      supported: { dsh: DSH_EFFORTS, gemini: models } };
+  }
+
+  referencedSettings(backend, name) {
+    referenceName(name);
+    const saved = own(this.state.settings_references[backend], name);
+    if (saved) return saved;
+    if (name.startsWith('profile.')) {
+      const pairs = backend === 'dsh' ? DSH_EFFORTS.map(reasoningEffort => resolveSettings(backend, { reasoningEffort }))
+        : GEMINI_CATALOG.map(model => resolveSettings(backend, { model }));
+      const pair = pairs.find(pair => profileRef(backend, pair) === name);
+      if (pair) return pair;
+    }
+    if (UUID.test(name)) {
+      if (backend === 'dsh') {
+        const worker = own(this.state.dsfs, name);
+        if (worker && (worker.executor_settings || worker.backend === 'dsh')) return worker.executor_settings ?? DEFAULT_SETTINGS.dsh;
+      } else {
+        const model = this.providers?.geminiSettingsModel?.(name);
+        if (GEMINI_CATALOG.includes(model)) return resolveSettings(backend, { model });
+      }
+    }
+    throw settingsError('SETTINGS_REFERENCE_UNKNOWN', 'No worker profile matches that name or identifier for this backend.');
+  }
+
+  workerSettings(scope, backend, input = {}, frozen, acceptedSettings) {
+    const fromRef = input.settingsRef === undefined ? null : this.referencedSettings(backend, input.settingsRef);
+    const base = fromRef ?? frozen ?? acceptedSettings ?? own(this.state.model_settings, scope)?.[backend] ?? DEFAULT_SETTINGS[backend];
+    const pair = resolveSettings(backend, input, base);
+    if (frozen && !sameSettings(frozen, pair)) {
+      throw settingsError('WORKER_SETTINGS_FROZEN', 'This worker retains its original model and thinking level. Select a new worker to change them.');
+    }
+    if (backend === 'gemini') {
+      const enabled = this.providers?.configuredProviders?.().find(item => item.backend === backend);
+      if (!enabled || (enabled.allowed_models && !enabled.allowed_models.includes(pair.model))) {
+        throw settingsError('SETTINGS_MODEL_UNAVAILABLE', 'The selected Gemini model is unavailable in this installation.');
+      }
+    }
+    return pair;
+  }
+
+  setExecutorSettings(rawIdentity, input) {
+    const { scope } = this.requirePreferenceController(rawIdentity);
+    const backend = settingsBackend(input.backend);
+    const { model, reasoningEffort, settingsRef, saveAs } = input;
+    if ([model, reasoningEffort, settingsRef, saveAs].every(value => value === undefined)) {
+      throw settingsError('SETTINGS_MISSING', 'Specify a model, thinking level, saved reference or name.');
+    }
+    const pair = this.workerSettings(scope, backend, { model, reasoningEffort, settingsRef });
+    if (saveAs !== undefined) {
+      referenceName(saveAs, true);
+      const old = own(this.state.settings_references[backend], saveAs);
+      if (old && !sameSettings(old, pair)) throw conflict('SETTINGS_NAME_TAKEN', 'That name already identifies different settings. Choose another name.');
+    }
+    const previous = own(this.state.model_settings, scope)?.[backend];
+    if (!previous || !sameSettings(previous, pair) || (saveAs && !own(this.state.settings_references[backend], saveAs))) {
+      this.commit(next => {
+        (next.model_settings[scope] ??= {})[backend] = pair;
+        if (saveAs) next.settings_references[backend][saveAs] = pair;
+      });
+    }
+    return { ...this.getExecutorSettings(rawIdentity), ...(saveAs ? { saved_as: saveAs } : {}) };
+  }
+
+  setConversationRoute(rawIdentity, backend) {
+    const identity = this.requirePreferenceController(rawIdentity);
+    const selected = this.selectConversationBackend(identity, backend);
+    if (own(this.state.conversation_routes, identity.scope) !== selected) {
+      this.commit(next => { next.conversation_routes[identity.scope] = selected; });
+    }
+    return this.conversationRoute(identity);
+  }
+
+  recordedProvider(scope, key) {
+    if (!key || !this.providers) return null;
+    try { return this.providers.get(scope, { idempotencyKey: key }); }
+    catch (error) {
+      if (!['PROVIDER_TASK_NOT_FOUND', 'PROVIDER_INVALID_PARAMS'].includes(error.code)) throw error;
+      return null;
+    }
+  }
+
+  sessionBackend(scope, sessionId) {
+    if (!sessionId) return null;
+    if (values(this.state.dsfs).some(dsf => scheduleScope(dsf) === scope
+      && [dsf.id, dsf.harness_session_id, dsf.legacy_session_id].includes(sessionId))) return Backend.DSH;
+    const matches = this.providers?.snapshot?.(scope).sessions.filter(session => session.session_id === sessionId) ?? [];
+    if (matches.length > 1) throw conflict('PROVIDER_SESSION_SCOPE_MISMATCH', 'Select the original backend for this provider session.');
+    return matches[0]?.backend ?? null;
+  }
+
+  taskRoute(rawIdentity, input) {
+    const identity = cleanIdentity(rawIdentity);
+    const { backend, purpose, idempotencyKey, dsfId, controllerEpoch, workBuddyContinuationKey, sessionId, ...override } = input;
+    const requested = normalizeBackend(backend);
+    const provider = this.recordedProvider(identity.scope, idempotencyKey);
+    const managed = provider || !idempotencyKey ? null
+      : values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === idempotencyKey);
+    const previous = provider?.backend ?? (managed ? managed.requested_backend ?? Backend.DSH : null);
+    const continuation = dsfId !== undefined || controllerEpoch !== undefined || workBuddyContinuationKey !== undefined;
+    const session = !requested && !previous && !continuation ? this.sessionBackend(identity.scope, sessionId) : null;
+    const preference = (purpose === undefined || purpose === 'general') && !continuation
+      ? own(this.state.conversation_routes, identity.scope) : undefined;
+    const selected = requested ?? previous ?? session ?? preference ?? null;
+    const originalPath = provider?.dispatch_path ?? managed?.dispatch_path;
+    const usedOriginal = selected === previous && originalPath && !Object.keys(override).length;
+    const choice = usedOriginal ? dispatchPath(originalPath) : this.taskPath(identity, override, selected);
+    const coordinator_mode = managed?.coordinator_mode ?? this.solPreference(identity.scope).coordinator_mode;
+    if (!requested && !previous && !session && choice.stopAt !== 'executor') {
+      return { backend: null, dispatch_path: choice, source: 'default', coordinator_mode, coordinator_server_name: this.solReadiness.server_name };
+    }
+    return { backend: selected, dispatch_path: choice, coordinator_mode, worker_settings: this.conversationWorkerSettings(identity.scope), coordinator_server_name: this.solReadiness.server_name,
+      source: requested ? 'explicit' : previous ? 'receipt' : session ? 'model-session' : preference ? 'conversation' : 'default' };
+  }
+
+  taskWorkspace(rawIdentity, cwd) {
+    const allowWrite = this.allowWrite && rawIdentity?.allow_write !== false;
+    if (!this.workspacePolicy) return { root: this.workspaceRoot, cwd, allowWrite };
+    const host = rawIdentity?.hostContext;
+    const grant = this.workspacePolicy.authorize(host, cwd);
+    return { ...grant, allowWrite: allowWrite && host.workspaceWrite === true };
   }
 
   snapshot() {
@@ -150,18 +508,50 @@ export class DshRuntime extends EventEmitter {
       }
     }
     const usage = list => combineUsage(list.flatMap(task => task.usage ?? []), { incomplete: list.some(task => task.legacy_receipt) });
-    return { revision, capacity: CAPACITY, active_count: active.length, queued_count: all.filter(task => PENDING.has(task.status)).length,
-      dsfs: values(dsfs).map(dsf => {
-        const tasks = byDsf.get(dsf.id) ?? [];
-        const current = tasks.find(task => LIVE.has(task.status)) ?? tasks.find(task => PENDING.has(task.status));
-        return { id: dsf.id, name: dsf.name, state: current?.status ?? dsf.idle_state ?? 'idle',
-          controller: dsf.controller, binding: dsf.binding, pending_binding: dsf.pending_binding,
-          schedule_mode: current?.schedule_mode ?? this.effectiveMode(dsf.controller?.scope ?? dsf.scope),
-          backend: dsf.backend ?? current?.backend ?? null, active_task_id: current?.id ?? null,
-          last_activity_at: dsf.last_activity_at ?? null, usage: usage(tasks.filter(task => task.started_at)),
-          tasks: tasks.slice(-8).reverse().map(task => ({ id: task.id, status: task.status, backend: task.backend,
-            binding: task.account, usage: usage(task.started_at ? [task] : []), schedule_mode: task.schedule_mode })) };
-      }),
+    const provider = this.providerSnapshot();
+    const scopes = new Set([...Object.keys(schedules).filter(scope => scope !== 'runtime'), ...Object.keys(this.state.conversation_routes),
+      ...Object.keys(this.state.coordinator_scopes)]);
+    const conversations = new Map([...scopes].map(scope => [scope, []]));
+    for (const dsf of values(dsfs)) {
+      const scope = scheduleScope(dsf);
+      if (!scope) continue;
+      if (!conversations.has(scope)) conversations.set(scope, []);
+      conversations.get(scope).push(dsfName(dsf, byDsf.get(dsf.id)).name);
+    }
+    for (const session of provider.sessions) {
+      if (!conversations.has(session.schedule_scope)) conversations.set(session.schedule_scope, []);
+      conversations.get(session.schedule_scope).push(session.name);
+    }
+    const combined = [...all, ...provider.tasks];
+    const byBackend = new Map(CONVERSATION_BACKENDS.map(backend => [backend, []]));
+    for (const task of combined) {
+      const backend = task.backend ?? Backend.DSH;
+      if (!byBackend.has(backend)) byBackend.set(backend, []);
+      byBackend.get(backend).push(task);
+    }
+    const dsfRows = values(dsfs).map(dsf => {
+      const tasks = byDsf.get(dsf.id) ?? [];
+      const current = tasks.find(task => LIVE.has(task.status)) ?? tasks.find(task => PENDING.has(task.status));
+      const key = dsfRetentionKey(dsf.id);
+      const archive = sessionArchive(this.state, key, current ? null : terminalActivity(tasks, TERMINAL, dsf.last_activity_at));
+      return { id: dsf.id, ...dsfName(dsf, tasks), state: archive ? 'archived' : current?.status ?? dsf.idle_state ?? 'idle',
+        ...(archive ? { archive: { at: archive.archived_at, last_activity_at: archive.last_activity_at, key } } : {}),
+        project_directory: dsf.workspace_root ?? this.originalWorkspace, working_directory: dsf.cwd ?? null,
+        controller: dsf.controller, binding: dsf.binding, pending_binding: dsf.pending_binding,
+        schedule_scope: scheduleScope(dsf),
+        schedule_mode: current?.schedule_mode ?? this.effectiveMode(dsf.controller?.scope ?? dsf.scope),
+        backend: dsf.backend ?? current?.backend ?? null, active_task_id: current?.id ?? null,
+        last_activity_at: dsf.last_activity_at ?? null, usage: usage(tasks.filter(task => task.started_at)),
+        tasks: tasks.slice(-8).reverse().map(task => ({ id: task.id, title: savedTaskTitle(task), status: task.status, backend: task.backend,
+          binding: task.account, usage: usage(task.started_at ? [task] : []), schedule_mode: task.schedule_mode })) };
+    });
+    return { revision, preview: this.preview, capacity: null, ...countTasks(combined), dsf_active_count: active.length,
+      provider_sessions: provider.sessions.filter(session => !session.archive), provider_receipt_errors: provider.unreadable_receipts, sol_coordinator: this.solReadiness,
+      archived_sessions: [...dsfRows, ...provider.sessions].filter(session => session.archive),
+      session_retention: { ...sessionRetentionSummary(this.state), last_check: this.retentionCheck },
+      conversation_routes: [...conversations.keys()].map(scope => this.routeSummary(scope)), route_choices: this.routeChoices(),
+      backend_activity: [...byBackend].map(([backend, tasks]) => ({ backend, ...countTasks(tasks) })),
+      dsfs: dsfRows.filter(session => !session.archive),
       accounts: values(accounts).map(account => {
         const sample = this.quota.get(account, account.credential_version);
         return { id: account.id, name: account.name, provider: account.provider, pool_id: account.pool_id,
@@ -169,8 +559,26 @@ export class DshRuntime extends EventEmitter {
           usage: sample.usage, quota_status: Object.hasOwn(this.state.blocked_pools ?? {}, account.pool_id) ? 'balance-blocked' : sample.status,
           quota_checked_at: sample.checked_at, tokens: usage(byAccount.get(account.id) ?? []) };
       }),
-      schedules: Object.keys(schedules).map(scope => this.schedule(scope)),
-      capabilities: { account_management: this.managementReady, providers: this.managementReady ? [PROVIDER] : [] }
+      schedules: [this.schedule(), ...[...conversations].map(([scope, names]) => ({ ...this.schedule(scope),
+        ...(names.length ? { label: names[0], session_count: names.length } : {}) }))],
+      antigravity_quotas: antigravityQuotaView(this.state.antigravity_quotas, this.clock()),
+      local_providers: this.providers?.configuredProviders?.() ?? [],
+      capabilities: { account_management: this.managementReady, providers: this.managementReady ? [PROVIDER] : [],
+        antigravity_quota_refresh: Boolean(this.readAntigravityQuota) }
+    };
+  }
+
+  status(identity) {
+    const snapshot = this.snapshot();
+    const scope = identity?.scope ?? 'runtime';
+    const result = { ...snapshot, schedule: this.schedule(scope) };
+    if (!this.workspacePolicy) return result;
+    return { ...result,
+      dsfs: snapshot.dsfs.filter(item => item.schedule_scope === scope),
+      provider_sessions: snapshot.provider_sessions.filter(item => item.schedule_scope === scope),
+      archived_sessions: snapshot.archived_sessions.filter(item => item.schedule_scope === scope),
+      conversation_routes: snapshot.conversation_routes.filter(item => item.scope === scope),
+      schedules: snapshot.schedules.filter(item => item.scope === 'runtime' || item.scope === scope)
     };
   }
 
@@ -182,6 +590,9 @@ export class DshRuntime extends EventEmitter {
       throw new RuntimeError('TASK_NOT_FOUND', 'No runtime task matches the original handle.', 404);
     }
     const dsf = own(this.state.dsfs, task.dsf_id);
+    if (this.workspacePolicy && task.scope !== identity.scope && dsf.controller?.scope !== identity.scope) {
+      throw new RuntimeError('TASK_NOT_FOUND', 'No runtime task matches the original handle.', 404);
+    }
     if (task.scope !== identity.scope && dsf.scope !== identity.scope && dsf.controller?.scope !== identity.scope && dsfId !== dsf.id) {
       throw new RuntimeError('TASK_NOT_FOUND', 'Provide the original DSF and task handle to observe another scope.', 404);
     }
@@ -193,36 +604,47 @@ export class DshRuntime extends EventEmitter {
     const receipt = task.receipt ?? {};
     const { cwd, pid, runtime, instance_metadata_path, ...publicReceipt } = receipt;
     const status = task.status === 'unknown-live' ? 'unknown_after_disconnect' : task.status;
-    return { status, backend: task.backend, admission_state: task.status === 'not_accepted' ? 'not_accepted' : 'accepted',
-      task_id: task.id, dsf_id: dsf.id, controller_epoch: task.controller_epoch ?? dsf.controller?.epoch ?? null, binding: task.account,
-      error_code: task.error_code ?? null, receipt: { ...publicReceipt, status, backend: task.backend, task_id: task.id,
+    const upstream = task.error_code === 'OPENCODE_GO_UPSTREAM_HTTP' && task.upstream_http_status
+      ? { upstream_http_status: task.upstream_http_status } : {};
+    return { status, backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
+      admission_state: task.status === 'not_accepted' ? 'not_accepted' : 'accepted',
+      task_id: task.id, dsf_id: dsf.id, controller_epoch: dsf.controller?.epoch ?? null,
+      admitted_controller_epoch: task.controller_epoch ?? null, binding: task.account,
+      ...(task.executor_settings && task.backend === 'dsh' ? { executor_settings: task.executor_settings, settings_ref: dsf.id } : {}),
+      ...(task.dispatch_caller ? { dispatch_caller: task.dispatch_caller } : {}),
+      ...upstream, error_code: task.error_code ?? null,
+      receipt: { ...publicReceipt, ...upstream, status, backend: task.backend, task_id: task.id,
         session_id: dsf.id, usage: combineUsage(task.usage ?? []), ...(task.error_code ? { error_code: task.error_code } : {}) } };
   }
 
-  submit(rawIdentity, args, frozenSchedule, frozenPath) {
+  submit(rawIdentity, args, frozenSchedule, frozenPath, coordinatedCaller, acceptedSettings) {
     if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
     const identity = cleanIdentity(rawIdentity);
-    const { dsfId, controllerEpoch, sessionId, requestedBackend, ...input } = args;
+    const { dsfId, controllerEpoch, sessionId, requestedBackend, coordinatorMode, title: suppliedTitle,
+      model, reasoningEffort, settingsRef, ...input } = args;
+    const selection = { model, reasoningEffort, settingsRef };
+    const explicit = Object.values(selection).some(value => value !== undefined);
     const choice = frozenPath ?? (this.paths ? this.paths.resolve(identity.scope, input, identity.session_id) : dispatchPath(input));
     for (const key of Object.keys(PATH_PROPERTIES)) delete input[key];
     if (requestedBackend !== undefined && requestedBackend !== 'workbuddy-dsf') throw new RuntimeError('BACKEND_INVALID', 'This managed executor route is unavailable.');
     if (input.workBuddyContinuationKey !== undefined) throw conflict('CONTINUATION_UNAVAILABLE', 'Use the stable managed WorkBuddy DSF identifier and controller epoch.');
     const id = dsfId ?? sessionId;
-    const prepared = preparePoolTask({ workspaceRoot: this.workspaceRoot,
-      allowWrite: this.allowWrite && rawIdentity.allow_write !== false }, input, identity.scope);
+    const grant = this.taskWorkspace(rawIdentity, input.cwd);
+    const prepared = preparePoolTask({ workspaceRoot: grant.root, allowWrite: grant.allowWrite },
+      { ...input, cwd: grant.cwd }, identity.scope);
     if (redact(prepared.task.prompt) !== prepared.task.prompt || redact(prepared.task.idempotencyKey) !== prepared.task.idempotencyKey) {
       throw new RuntimeError('TASK_SECRET', 'Remove a probable credential from the task before submitting.');
     }
     const prior = values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === prepared.key);
-    const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash]);
+    const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash, ...(explicit ? [selection] : [])]);
     if (prior) {
       if (prior.request_hash !== requestHash) throw conflict('TASK_KEY_CONFLICT', 'This task key belongs to a different request.');
       return { ...this._receipt(prior), replayed: true };
     }
+    this.assertNativeSource(identity, prepared.key, choice, coordinatorMode, Boolean(id));
     assertAgentAllowed(choice, requestedBackend ?? 'dsh');
-    if (!frozenPath && choice.entryStructure === 'astra' && choice.dispatchVia === 'entry' && identity.scope !== identity.session_id) {
-      throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'A direct Astra executor requires the verified root caller.');
-    }
+    const title = taskTitle(suppliedTitle, prepared.task.prompt);
+    const caller = coordinatedCaller ?? (rawIdentity.hostContext ? authorizeDispatchCaller(choice, rawIdentity.hostContext) : null);
     this.assertAvailableKey(identity.scope, prepared.key, 'dsh');
     let dsf;
     if (id) {
@@ -231,22 +653,42 @@ export class DshRuntime extends EventEmitter {
       requireController(dsf, identity, controllerEpoch);
       if (dsf.permission_mode === 'read-only' && prepared.task.permissionMode !== 'read-only') throw conflict('PERMISSION_CHANGED', 'This DSF was approved read-only.');
       if (dsf.cwd !== prepared.task.cwd) throw conflict('WORKSPACE_CHANGED', 'Continue this DSF from its original project directory.');
+      if (this.workspacePolicy && (dsf.workspace_root ?? this.originalWorkspace) !== grant.root) {
+        throw conflict('WORKSPACE_CHANGED', 'Continue this DSF in its original trusted project.');
+      }
       if (dsf.backend === 'hy4') throw conflict('CONTINUATION_UNAVAILABLE', 'This HY4 route has no managed continuation contract.');
       const active = values(this.state.tasks).find(task => task.dsf_id === dsf.id && (LIVE.has(task.status) || PENDING.has(task.status)));
       if (active) throw conflict('DSF_BUSY', 'This DSF has active or queued work. Observe or cancel that task first.');
+      if (needsSessionRebind(this.state, dsf)) {
+        throw conflict('ARCHIVE_BINDING_CHANGED', 'The saved account binding changed. Restore the session and select an approved account before continuing.');
+      }
     } else {
       dsf = { id: randomUUID(), scope: identity.scope, cwd: prepared.task.cwd, permission_mode: prepared.task.permissionMode, binding: null, pending_binding: null,
-        controller: { ...identity, epoch: 1 }, run_epoch: 0, binding_epoch: 0, checkpoint: null };
-      dsf.name = `DSF ${dsf.id.slice(0, 8)}`;
+        controller: { ...identity, epoch: 1 }, run_epoch: 0, binding_epoch: 0, checkpoint: null,
+        ...(this.workspacePolicy ? { workspace_root: grant.root } : {}) };
+      dsf.name = title ?? defaultDsfName(dsf.id);
+      dsf.name_source = title ? 'task' : 'default';
     }
     const mode = frozenSchedule ?? this.effectiveMode(identity.scope);
     const task = { id: randomUUID(), dsf_id: dsf.id, scope: identity.scope, request_hash: requestHash,
-      idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued',
+      idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued', coordinator_mode: identity.source,
+      ...(title ? { title } : {}),
       backend: dsf.backend ?? null, requested_backend: requestedBackend ?? null, controller_epoch: dsf.controller.epoch,
       cwd: dsf.cwd, permission_mode: prepared.task.permissionMode, account: null,
+      ...(this.workspacePolicy ? { workspace_root: grant.root } : {}),
+      ...(caller ? { dispatch_caller: caller } : {}),
       schedule_mode: mode, dispatch_path: choice, accepted_at: dates(this.clock()), started_at: null, usage: [] };
     task.backend = this.backendFor(task, dsf);
-    this.commit(next => { next.dsfs[dsf.id] = dsf; next.tasks[task.id] = task; });
+    if (task.backend === 'dsh') {
+      const frozen = id ? dsf.executor_settings ?? DEFAULT_SETTINGS.dsh : undefined;
+      task.executor_settings = this.workerSettings(identity.scope, 'dsh', selection, frozen, acceptedSettings);
+      dsf = { ...dsf, executor_settings: task.executor_settings };
+    } else if (explicit) throw settingsError('SETTINGS_BACKEND_INVALID', 'This scheduled backend cannot accept DSH model settings.');
+    this.commit(next => {
+      next.dsfs[dsf.id] = { ...dsf };
+      restoreExecutionSession(next, dsfRetentionKey(dsf.id), this.clock(), 'continuation');
+      next.tasks[task.id] = task;
+    });
     this.pump();
     return this._receipt(this.state.tasks[task.id]);
   }
@@ -264,7 +706,7 @@ export class DshRuntime extends EventEmitter {
   provider(rawIdentity, { action, input }, signal) {
     const identity = cleanIdentity(rawIdentity);
     if (!this.providers) throw new RuntimeError('PROVIDER_TASK_NOT_FOUND', 'No local provider task is registered in this root.', 404);
-    const { dsfId, controllerEpoch, ...request } = input;
+    const { dsfId, controllerEpoch, coordinatorMode, ...request } = input;
     if (action === 'get') return this.providers.get(identity.scope, request);
     if (action === 'wait') return this.providers.wait(identity.scope, request, signal);
     if (action === 'cancel') return this.providers.cancel(identity.scope, request);
@@ -275,14 +717,35 @@ export class DshRuntime extends EventEmitter {
     if (rawIdentity.allow_write === false && request.permissionMode === 'workspace-write') {
       throw conflict('PERMISSION_CHANGED', 'This verified host is read-only.');
     }
-    const choice = this.paths ? this.paths.resolve(identity.scope, request, identity.session_id) : dispatchPath(request);
+    const route = this.taskRoute(identity, { backend: request.backend, idempotencyKey: request.idempotencyKey, ...pathFields(request) });
+    const choice = route.dispatch_path;
+    if (!this.recordedProvider(identity.scope, request.idempotencyKey)) this.assertNativeSource(identity, request.idempotencyKey, choice, coordinatorMode);
     assertAgentAllowed(choice, request.backend);
-    if (choice.entryStructure === 'astra' && choice.dispatchVia === 'entry' && identity.scope !== identity.session_id) {
-      throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'A direct Astra executor requires the verified root caller.');
+    const caller = authorizeDispatchCaller(choice, rawIdentity.hostContext);
+    for (const key of Object.keys(PATH_PROPERTIES)) delete request[key];
+    return this.startProvider(rawIdentity, { ...request, dispatchPath: choice }, caller);
+  }
+
+  usesGeminiSettings() {
+    const config = this.providers?.configuredProviders?.().find(row => row.backend === 'gemini');
+    return Boolean(config && (!config.configured_model || GEMINI_CATALOG.includes(config.configured_model)));
+  }
+
+  startProvider(rawIdentity, request, caller, acceptedSettings) {
+    const identity = cleanIdentity(rawIdentity);
+    const grant = this.taskWorkspace(rawIdentity, request.cwd);
+    if (request.permissionMode === 'workspace-write' && !grant.allowWrite) {
+      throw conflict('PERMISSION_CHANGED', 'This verified host is read-only.');
     }
     this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
-    for (const key of Object.keys(PATH_PROPERTIES)) delete request[key];
-    return this.providers.start(identity.scope, { ...request, dispatchPath: choice });
+    const options = this.workspacePolicy ? { workspaceRoot: grant.root, textWorkspace: this.workspaceRoot, allowWrite: grant.allowWrite } : {};
+    if (request.backend === 'gemini' && this.usesGeminiSettings()) {
+      options.resolveWorkerSettings = (selection, previousModel) => {
+        const frozen = previousModel ? resolveSettings('gemini', { model: previousModel }) : undefined;
+        return this.workerSettings(identity.scope, 'gemini', selection, frozen, acceptedSettings);
+      };
+    }
+    return this.providers.start(identity.scope, { ...request, cwd: grant.cwd }, caller, options);
   }
 
   assertContinuation(rawIdentity, dsfId, controllerEpoch, cwd, permissionMode) {
@@ -290,6 +753,9 @@ export class DshRuntime extends EventEmitter {
     const dsf = own(this.state.dsfs, checkId(dsfId));
     if (!dsf) throw new RuntimeError('DSF_NOT_FOUND', 'DSF is unavailable.', 404);
     requireController(dsf, identity, controllerEpoch);
+    if (needsSessionRebind(this.state, dsf)) {
+      throw conflict('ARCHIVE_BINDING_CHANGED', 'The saved account binding changed. Restore the session and select an approved account before continuing.');
+    }
     if (values(this.state.tasks).some(task => task.dsf_id === dsfId && (LIVE.has(task.status) || PENDING.has(task.status)))) {
       throw conflict('DSF_BUSY', 'This DSF has work in progress. Observe or cancel that task before continuing.');
     }
@@ -370,6 +836,9 @@ export class DshRuntime extends EventEmitter {
     }
     if (dsf.controller) requireController(dsf, actor, controllerEpoch);
     else if ((dsf.scope_known !== false && actor.scope !== dsf.scope) || controllerEpoch !== 0) throw conflict('CONTROLLER_CHANGED', 'Claim the import through its original scope.');
+    if (this.workspacePolicy && this.taskWorkspace(target, dsf.cwd).root !== (dsf.workspace_root ?? this.originalWorkspace)) {
+      throw conflict('WORKSPACE_CHANGED', 'Transfer is limited to another verified conversation in the original project.');
+    }
     const active = values(this.state.tasks).find(task => task.dsf_id === dsf.id && (LIVE.has(task.status) || PENDING.has(task.status)));
     const result = { dsf_id: dsf.id, controller: { ...replacement, epoch: (dsf.controller?.epoch ?? 0) + 1 },
       checkpoint: { previous: dsf.checkpoint, active_task_id: active?.id ?? null, run_epoch: dsf.run_epoch,
@@ -409,7 +878,9 @@ export class DshRuntime extends EventEmitter {
       const remaining = this.quota.readyPool(accounts, account, version, this.state.blocked_pools);
       const accountLoad = live.filter(item => item.account?.account_id === account.id).length;
       const poolLoad = live.filter(item => item.account?.pool_id === account.pool_id).length;
-      if (accountLoad < account.max_parallel && remaining !== null) choices.push({ account, version, remaining, accountLoad, poolLoad });
+      if ((account.max_parallel == null || accountLoad < account.max_parallel) && remaining !== null) {
+        choices.push({ account, version, remaining, accountLoad, poolLoad });
+      }
     }
     choices.sort((a, b) => (b.remaining - b.poolLoad) - (a.remaining - a.poolLoad)
       || a.accountLoad - b.accountLoad || a.account.id.localeCompare(b.account.id));
@@ -421,11 +892,10 @@ export class DshRuntime extends EventEmitter {
     if (this.closing) return;
     const live = values(this.state.tasks).filter(task => LIVE.has(task.status));
     for (const task of values(this.state.tasks)) {
-      if (live.length >= CAPACITY) break;
       if (!PENDING.has(task.status)) continue;
       const dsf = this.state.dsfs[task.dsf_id];
       if (live.some(other => other.dsf_id === dsf.id || (other.status === 'unknown-live' && overlaps(task.cwd, other.cwd)))) continue;
-      if (dsf.pending_binding) continue;
+      if (dsf.pending_binding || dsf.retention_rebind_required) continue;
       if (dsf.import_blocked) continue;
       try {
         if (this.backendFor(task, dsf) !== task.backend) throw conflict('ROUTE_CHANGED', 'The original route is no longer available in its admitted calendar window.');
@@ -482,7 +952,8 @@ export class DshRuntime extends EventEmitter {
     this.commit(next => {
       const record = next.tasks[taskId], dsf = next.dsfs[task.dsf_id];
       record.status = confirmed ? result.status : 'unknown-live';
-      record.error_code = result?.error_code ?? (control?.rebindStop ? 'REBIND_CHECKPOINT' : control?.quotaStop ? 'QUOTA_STOPPED' : null);
+      record.error_code = result?.error_code ?? (control?.rebindStop ? 'REBIND_CHECKPOINT' : control?.quotaStop ? 'QUOTA_STOPPED'
+        : record.status === 'failed' ? record.inference_error_code ?? null : null);
       if (!confirmed) return;
       record.finished_at = dates(this.clock());
       if (result.status === 'not_accepted' && record.initial_binding && dsf.binding?.epoch === record.account?.epoch) {
@@ -522,18 +993,28 @@ export class DshRuntime extends EventEmitter {
     try {
       const remaining = () => account && this.quota.readyPool(values(this.state.accounts), account, task.account.version, this.state.blocked_pools);
       if (account && remaining() === null) await this.quota.refresh(account, task.account.version);
-      if (!eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
+      if (signal?.aborted || !eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
       if (remaining() == null) { control.quotaStop = true; return { status: 429 }; }
       if (this.state.tasks[task.id].status === 'tools') this.commit(next => { next.tasks[task.id].status = 'running'; });
       try { response = await this.broker.infer({ credential_ref: account.credential_ref, version: task.account.version,
         session_id: dsf.id, protocol, body }, signal); }
-      catch { response = { status: 502 }; }
+      catch {
+        response = signal?.reason?.name === 'TimeoutError'
+          ? { ok: false, status: 504, code: 'OPENCODE_GO_LOCAL_TIMEOUT' }
+          : { ok: false, status: 502, code: 'OPENCODE_GO_UPSTREAM_UNKNOWN' };
+      }
     } finally { control.requests--; }
     const usage = response.ok ? usageFromResponse(response.body, protocol, response.content_type) : null;
     if (response.status === 429) this.quota.throttle(account.pool_id);
     if (response.status === 429 || usage?.billing_source === 'balance') control.quotaStop = true;
     if (this.controls.get(task.id) === control) this.commit(next => {
       next.tasks[task.id].usage.push(usage);
+      const stableCode = /^(?:BROKER_POLICY_DENIED|BROKER_PROTOCOL|BROKER_INPUT_LIMIT|OPENCODE_GO_[A-Z_]{1,42})$/;
+      next.tasks[task.id].inference_error_code = !response.ok && typeof response.code === 'string' && stableCode.test(response.code)
+        ? response.code : null;
+      if (response.code === 'OPENCODE_GO_UPSTREAM_HTTP' && Number.isInteger(response.status) && response.status >= 300 && response.status <= 599)
+        next.tasks[task.id].upstream_http_status = response.status;
+      else delete next.tasks[task.id].upstream_http_status;
       if (usage?.billing_source === 'balance') (next.blocked_pools ??= {})[account.pool_id] = true;
     });
     return response;
@@ -559,16 +1040,45 @@ export class DshRuntime extends EventEmitter {
       return work;
     }
     const result = this.commit(next => {
-      if (raw.type === 'set-schedule') {
-        const mode = [1, 2, 3].includes(raw.mode) ? raw.mode : null;
-        if (!mode || (raw.scope !== 'runtime' && !own(next.schedules, checkId(raw.scope))
-          && !values(next.dsfs).some(dsf => dsf.scope === raw.scope || dsf.controller?.scope === raw.scope))) throw new RuntimeError('SCOPE_INVALID', 'Select an available scope and mode.');
-        if (!this.schedule(raw.scope).modes.find(option => option.mode === mode)?.ready) throw conflict('SCHEDULE_UNAVAILABLE', 'The selected schedule route is unavailable.');
-        next.schedules[raw.scope] = mode;
+      if (raw.type === 'restore-session') {
+        const key = raw.session_key;
+        if (typeof key !== 'string' || key.length > 640
+          || !restoreExecutionSession(next, key, this.clock(), 'console')) {
+          throw new RuntimeError('ARCHIVED_SESSION_NOT_FOUND', 'The archived session is unavailable.', 404);
+        }
+      } else if (raw.type === 'set-schedule') {
+        const scoped = raw.scope !== 'runtime';
+        if ((scoped && !this.knownScope(checkId(raw.scope)))
+          || (!([1, 2, 3].includes(raw.mode)) && !(scoped && raw.mode === null))) {
+          throw new RuntimeError('SCOPE_INVALID', 'Select an available scope and mode.');
+        }
+        if (raw.mode === null) delete next.schedules[raw.scope];
+        else {
+          this.assertScheduleSelectable(raw.mode);
+          next.schedules[raw.scope] = raw.mode;
+        }
+      } else if (raw.type === 'set-conversation-route') {
+        if (!this.knownScope(checkId(raw.scope))) throw new RuntimeError('SCOPE_INVALID', 'Select an existing conversation.');
+        next.conversation_routes[raw.scope] = this.selectConversationBackend({ scope: raw.scope, session_id: raw.scope }, raw.backend);
+      } else if (raw.type === 'set-sol-coordinator-mode') {
+        if (!this.knownScope(checkId(raw.scope))) throw new RuntimeError('SCOPE_INVALID', 'Select an existing conversation.');
+        this.writeSolMode(raw.scope, raw.mode);
+        next.coordinator_scopes[raw.scope] = true;
+      } else if (raw.type === 'record-antigravity-quota') {
+        const quotas = next.antigravity_quotas ??= {};
+        const sample = recordAntigravityQuota(raw.group, raw.windows, this.clock(), quotas);
+        quotas[sample.group] = sample;
+      } else if (raw.type === 'rename-provider-session') {
+        const session = this.providerSnapshot().sessions.find(item => item.session_id && item.id === raw.session_key);
+        if (!session) throw new RuntimeError('PROVIDER_SESSION_NOT_FOUND', 'The model session is unavailable.', 404);
+        next.provider_session_names[session.id] = safeName(raw.name);
       } else {
         const dsf = own(next.dsfs, checkId(raw.dsf_id));
         if (!dsf) throw new RuntimeError('DSF_NOT_FOUND', 'DSF is unavailable.', 404);
-        if (raw.type === 'rename-dsf') dsf.name = safeName(raw.name);
+        if (raw.type === 'rename-dsf') {
+          dsf.name = safeName(raw.name);
+          dsf.name_source = 'manual';
+        }
         else {
           const account = own(next.accounts, checkId(raw.account_id));
           const backend = dsf.backend ?? values(next.tasks).find(task => task.dsf_id === dsf.id
@@ -578,6 +1088,8 @@ export class DshRuntime extends EventEmitter {
           }
           const version = raw.credential_version ?? account.credential_version;
           if (version !== account.credential_version) throw conflict('CREDENTIAL_CHANGED', 'Refresh the credential version before binding.');
+          restoreExecutionSession(next, dsfRetentionKey(dsf.id), this.clock(), 'rebind');
+          delete dsf.retention_rebind_required;
           const target = { account_id: account.id, version, pool_id: account.pool_id };
           if (dsf.binding?.account_id === target.account_id && dsf.binding?.version === target.version) dsf.pending_binding = null;
           else if (values(next.tasks).some(task => task.dsf_id === dsf.id && LIVE.has(task.status))) dsf.pending_binding = target;
@@ -594,9 +1106,25 @@ export class DshRuntime extends EventEmitter {
 
   async setSchedule(identity, mode) {
     const { scope } = cleanIdentity(identity);
-    if (!this.schedule(scope).modes.find(option => option.mode === mode)?.ready) throw conflict('SCHEDULE_UNAVAILABLE', 'The selected schedule route is unavailable.');
+    this.assertScheduleSelectable(mode);
     this.commit(next => { next.schedules[scope] = mode; });
     return { schedule: this.schedule(scope) };
+  }
+
+  refreshAntigravityQuotas() {
+    if (!this.readAntigravityQuota || this.closing) {
+      throw conflict('ANTIGRAVITY_QUOTA_UNAVAILABLE', '当前控制台无法读取官方额度。');
+    }
+    if (this.antigravityRefresh) return this.antigravityRefresh.promise;
+    const controller = new AbortController();
+    const promise = Promise.resolve().then(() => this.readAntigravityQuota(controller.signal)).then(samples => {
+      controller.signal.throwIfAborted();
+      const now = this.clock();
+      this.commit(next => { next.antigravity_quotas = mergeAntigravityQuotaReadings(samples, now, next.antigravity_quotas); });
+      return { refreshed: true, groups: samples.length, recorded_at: new Date(now).toISOString() };
+    }).finally(() => { this.antigravityRefresh = null; });
+    this.antigravityRefresh = { controller, promise };
+    return promise;
   }
 
   async saveAccount(envelope, apiKey, hash, existing) {
@@ -612,9 +1140,9 @@ export class DshRuntime extends EventEmitter {
     }
     const accountId = old?.id ?? existing?.pending?.id ?? randomUUID();
     const pool = pool_id ?? old?.pool_id ?? PROVIDER;
-    const parallel = max_parallel ?? old?.max_parallel ?? CAPACITY;
-    if (!POOL.test(pool) || !Number.isInteger(parallel) || parallel < 1 || parallel > CAPACITY) {
-      throw new RuntimeError('ACCOUNT_POLICY_INVALID', 'Use a valid allowance pool and a concurrency limit from 1 to 6.');
+    const parallel = max_parallel === undefined ? old?.max_parallel ?? null : max_parallel;
+    if (!POOL.test(pool) || (parallel !== null && (!Number.isSafeInteger(parallel) || parallel < 1))) {
+      throw new RuntimeError('ACCOUNT_POLICY_INVALID', 'Use a valid allowance pool and leave the concurrency limit unset or enter a positive whole number.');
     }
     if (old && old.pool_id !== pool && values(this.state.dsfs).some(dsf => dsf.binding?.account_id === accountId
       || dsf.pending_binding?.account_id === accountId)) throw conflict('ACCOUNT_BOUND', 'Move DSF bindings before changing this account’s allowance pool.');
@@ -670,7 +1198,10 @@ export class DshRuntime extends EventEmitter {
 
   async close() {
     this.closing = true;
+    this.providers?.off?.('change', this.providerChanged);
+    const quota = this.antigravityRefresh;
+    quota?.controller.abort();
     for (const control of this.controls.values()) control.abort.abort('shutdown');
-    await Promise.allSettled([...this.controls.values()].map(control => control.finished));
+    await Promise.allSettled([...Array.from(this.controls.values(), control => control.finished), ...(quota ? [quota.promise] : [])]);
   }
 }

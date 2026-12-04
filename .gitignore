@@ -1,4 +1,7 @@
 node_modules/
+/dist/DSH Console.exe
+/dist/AntigravityQuotaPty.exe
+/dist/.dsh-console-executing-*
 .env
 .env.*
 !.env.example

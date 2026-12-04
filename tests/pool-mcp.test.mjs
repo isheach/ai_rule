@@ -577,6 +577,58 @@ test('actual stdio MCP: one root runs separate workers, preserves session owners
   } finally { await stop(server); }
 });
 
+test('actual stdio MCP: a Windows spelling of the same active runtime preserves the owner and admits another worker', { skip: process.platform !== 'win32' }, async t => {
+  const f = fixture({ runningCap: 2 });
+  const context = await issueContext(f);
+  let owner, observer;
+  t.after(async () => {
+    if (observer) await stop(observer);
+    if (owner) await stop(owner);
+    fs.rmSync(f.base, { recursive: true, force: true });
+  });
+  owner = await startServer(f);
+  const request = { context, cwd: f.workspace, permissionMode: 'read-only', timeoutMs: 60000 };
+  const first = (await owner.client.call('start_pool_task', { ...request, prompt: 'hang', idempotencyKey: 'alias-original' })).parsed;
+  assert.equal(first.admission_state, 'accepted');
+  const file = path.join(f.config.pool_root, 'bindings.json');
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const original = data.roots[f.parent];
+  assert.equal(original.state, 'active');
+  const lock = path.join(original.runtime_path, 'dsh', 'active.lock');
+  const lockBytes = fs.readFileSync(lock);
+  assert.equal(JSON.parse(lockBytes).task_id, first.task_id);
+  const alternate = path.toNamespacedPath(original.runtime_path);
+  assert.notEqual(path.resolve(alternate).toLowerCase(), path.resolve(original.runtime_path).toLowerCase());
+  original.runtime_path = alternate;
+  fs.writeFileSync(file, JSON.stringify(data));
+
+  observer = await startServer(f);
+  const state = (await observer.client.call('get_pool_status', { context })).parsed;
+  assert.equal(state.running, 1);
+  assert.equal(state.root.active_task_id, first.task_id);
+  const nonOwner = (await observer.client.call('cancel_pool_task', { context, taskId: first.task_id })).parsed;
+  assert.deepEqual([nonOwner.status, nonOwner.owner, nonOwner.cancelled], ['unknown_after_disconnect', false, false]);
+  const next = (await observer.client.call('run_pool_task', { ...request, prompt: 'read an independent fixture', idempotencyKey: 'alias-independent' })).parsed;
+  assert.deepEqual([next.admission_state, next.status, next.receipt.final_reason], ['accepted', 'completed', 'completed']);
+  const retained = JSON.parse(fs.readFileSync(file, 'utf8')).roots;
+  const sibling = retained[`${f.parent}:2`];
+  const siblingReceipt = JSON.parse(fs.readFileSync(path.join(sibling.runtime_path, 'dsh', next.task_id, 'RUN_RECEIPT.json'), 'utf8'));
+  assert.equal(siblingReceipt.instance, sibling.dsh_instance);
+  assert.notEqual(siblingReceipt.instance, original.dsh_instance);
+  assert.deepEqual(retained[f.parent], original);
+  assert.deepEqual(fs.readFileSync(lock), lockBytes);
+
+  const originalCancellation = (await owner.client.call('cancel_pool_task', { context, taskId: first.task_id })).parsed;
+  assert.deepEqual([originalCancellation.status, originalCancellation.owner], ['cancelled', true]);
+  const session = originalCancellation.receipt.session_id;
+  assert.ok(session);
+  const continued = (await owner.client.call('run_pool_task', { ...request, prompt: 'continue original fixture',
+    idempotencyKey: 'alias-continue', sessionId: session })).parsed;
+  assert.deepEqual([continued.status, continued.receipt.session_id], ['completed', session]);
+  const originalReceipt = JSON.parse(fs.readFileSync(path.join(alternate, 'dsh', continued.task_id, 'RUN_RECEIPT.json'), 'utf8'));
+  assert.equal(originalReceipt.instance, original.dsh_instance);
+});
+
 test('ordinary DSH defaults to workspace-write while explicit read-only and old pooled replays remain valid', async () => {
   const f = fixture();
   delete f.config.allow_write;

@@ -45,18 +45,33 @@ namespace AiRule.Sol.Windows
             }
             if (args.Length == 2 && args[0] == "ci-probe-status")
                 return ProbeStatus(new SecurityIdentifier(args[1])).GetAwaiter().GetResult();
+            if (args.Length == 1 && args[0] == "offline-long-inference")
+            {
+                using (var handler = new DelayedGoTransport(185000))
+                using (var transport = new OpenCodeGoUpstream(handler))
+                {
+                    const string session = "39eb3f4a-17e1-4095-a71f-24986c1c6b61";
+                    byte[] key = Protocol.Utf8.GetBytes("oc_sk_offline-only-long-test");
+                    byte[] body = OpenCodeGo.ValidateChatRequest(Parse(Console.In.ReadToEnd()), key, session);
+                    byte[] reply = transport.Infer(body, key, session, CancellationToken.None).GetAwaiter().GetResult();
+                    Console.WriteLine(Protocol.Utf8.GetString(reply));
+                    return handler.Calls == 1 && true.Equals(Protocol.Parse(reply)["ok"]) ? 0 : 1;
+                }
+            }
             if (args.Length != 2 || args[0] != "unit") return 2;
             try
             {
                 TestPolicy();
                 TestTerraPolicy();
                 TestLunaPolicy(args[1]);
+                TestLegacyLunaMonitor();
                 TestQuota(args[1]);
                 TestUpstream().GetAwaiter().GetResult();
                 TestOpenCodeGo(args[1]).GetAwaiter().GetResult();
                 TestRate(args[1]);
                 TestPipes().GetAwaiter().GetResult();
-                Console.WriteLine("Windows broker offline policy, quota, OpenCode Go, transport, rate and native pipe tests passed.");
+                TestJobReceipt(args[1]);
+                Console.WriteLine("Windows broker offline policy, quota, OpenCode Go, transport, rate, native pipe and job receipt tests passed.");
                 return 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
@@ -66,6 +81,31 @@ namespace AiRule.Sol.Windows
         {
             if (!value) throw new InvalidOperationException(message);
         }
+
+        private static void TestJobReceipt(string directory)
+        {
+            string receipt = Path.Combine(directory, "job-closed-" + Guid.NewGuid().ToString("D") + ".txt");
+            IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+            Check(job != IntPtr.Zero, "Could not create an isolated test job object.");
+            try
+            {
+                ProcessJob.RecordStoppedJob(IntPtr.Zero, receipt, "3");
+                Check(!File.Exists(receipt), "An invalid job handle was accepted as stop evidence.");
+                ProcessJob.RecordStoppedJob(job, receipt, "0");
+                Check(!File.Exists(receipt), "An invalid run epoch was accepted as stop evidence.");
+                ProcessJob.RecordStoppedJob(job, receipt, "3");
+                Check(File.ReadAllText(receipt) == "AI_RULE_DSH_JOB_EMPTY_v1:3\n", "The empty native job did not yield matching stop evidence.");
+                ProcessJob.RecordStoppedJob(job, receipt, "4");
+                Check(File.ReadAllText(receipt) == "AI_RULE_DSH_JOB_EMPTY_v1:3\n", "The original job stop evidence was overwritten.");
+            }
+            finally { CloseHandle(job); File.Delete(receipt); }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
 
         private static void Reject(Action action, string message)
         {
@@ -90,11 +130,12 @@ namespace AiRule.Sol.Windows
                 allow_terra_api = true, project = "proj_example", organization = "org-example" }));
         }
 
-        private static Policy LoadPolicy(string effort, string terraField, string lunaField = null)
+        private static Policy LoadPolicy(string effort, string terraField, string lunaField = null, string monitorField = null)
         {
             string json = "{\"caller_sid\":\"" + Caller + "\",\"model\":\"gpt-6.2-sol\",\"reasoning_effort\":\"" + effort + "\"" +
                 (terraField == null ? "" : ",\"allow_terra_api\":" + terraField) +
-                (lunaField == null ? "" : ",\"allow_luna_api\":" + lunaField) + "}";
+                (lunaField == null ? "" : ",\"allow_luna_api\":" + lunaField) +
+                (monitorField == null ? "" : ",\"allow_luna_monitor\":" + monitorField) + "}";
             return Policy.Load(Protocol.Utf8.GetBytes(json));
         }
 
@@ -114,6 +155,49 @@ namespace AiRule.Sol.Windows
         private static string LunaBody()
         {
             return Body.Replace("\"model\":\"gpt-6.2-sol\"", "\"model\":\"" + Policy.LunaModel + "\"");
+        }
+
+        private static Dictionary<string, object> MonitorBody()
+        {
+            var body = Parse(LunaBody());
+            body["max_output_tokens"] = 1024;
+            body["input"] = new object[] {
+                new { role = "developer", content = Policy.MonitorInstruction },
+                new { role = "user", content = "{\"running\":1,\"completed\":2,\"failed\":0,\"total\":4,\"elapsed_seconds\":94,\"heartbeat_age_seconds\":1}" }
+            };
+            body["tools"] = new object[] { new { type = "function", name = "report_experiment_status", strict = true,
+                description = "Report the experiment state.", parameters = new { type = "object", required = new[] { "state" },
+                    additionalProperties = false, properties = new { state = new { type = "string",
+                        @enum = new[] { "idle", "running", "completed", "failed", "attention" } } } } } };
+            return Protocol.Parse(Protocol.Encode(body));
+        }
+
+        private static void TestLegacyLunaMonitor()
+        {
+            var monitor = LoadPolicy("max", "true", null, "true");
+            var status = Protocol.Parse(Protocol.Encode(monitor.Status(true)));
+            Check(status["luna_monitor_enabled"].Equals(true) && !status.ContainsKey("luna_enabled") && !status.ContainsKey("sol_tools") &&
+                status["luna_model"].Equals(Policy.LunaModel) && status["luna_reasoning_effort"].Equals("max") &&
+                Protocol.Array(status["luna_tools"]).SequenceEqual(new object[] { "report_experiment_status" }) &&
+                Protocol.Array(status["terra_tools"]).SequenceEqual(new object[] { "confirm_terra_api", "terra_action", "finish_terra" }),
+                "A legacy monitor policy must retain the installed status contract.");
+            Check(monitor.ValidateRequest(MonitorBody()).Length > 0, "Valid counters must reach the old monitor policy.");
+            Check(monitor.ValidateRequest(Parse(Body)).Length > 0 && monitor.ValidateRequest(Parse(TerraBody())).Length > 0,
+                "The existing Sol and Terra requests must remain valid with the legacy monitor enabled.");
+            Reject(() => monitor.ValidateRequest(Parse(Body.Replace("delegate_work", "delegate_peer"))), "Legacy Sol keeps its original tool policy.");
+            Reject(() => monitor.ValidateRequest(Parse(TerraBody().Replace("terra_action", "delegate_work"))), "Legacy Terra keeps its original tool policy.");
+            Reject(() => monitor.ValidateRequest(Parse(LunaBody())), "The monitor flag must not authorize the Luna coordination peer.");
+            Reject(() => LoadPolicy("max", "true", "true").ValidateRequest(MonitorBody()), "The peer flag must not authorize the monitor.");
+            Reject(() => LoadPolicy("max", "true", null, "false").ValidateRequest(MonitorBody()), "Explicit false must disable monitor requests.");
+            Reject(() => LoadPolicy("max", "true", "true", "true"), "The two Luna roles require distinct policies.");
+            Reject(() => LoadPolicy("max", "false", null, "true"), "The existing monitor requires the protected Terra project.");
+            Reject(() => LoadPolicy("max", "true", null, "\"true\""), "The monitor flag must be boolean.");
+            var tooManyTokens = MonitorBody();
+            tooManyTokens["max_output_tokens"] = 2049;
+            Reject(() => monitor.ValidateRequest(tooManyTokens), "Monitor requests retain their original token ceiling.");
+            var incompleteCounters = MonitorBody();
+            Protocol.Object(Protocol.Array(incompleteCounters["input"])[1])["content"] = "{\"running\":1}";
+            Reject(() => monitor.ValidateRequest(incompleteCounters), "Monitor requests require all six counters.");
         }
 
         private static void CheckLegacyStatus(Policy policy, string label)
@@ -457,6 +541,48 @@ namespace AiRule.Sol.Windows
                 handler.Reply = () => GoStream("data: {\"value\":\"" + keyText + "\"}\n\ndata: [DONE]\n\n");
                 var denied = await transport.Infer(payload, key, session, CancellationToken.None);
                 Check(Protocol.Parse(denied)["ok"].Equals(false) && !Protocol.Utf8.GetString(denied).Contains(keyText), "An echoed key must be withheld.");
+                handler.Reply = () => Reply(HttpStatusCode.BadGateway, "ignored upstream body", null);
+                var upstream502 = Protocol.Parse(await transport.Infer(payload, key, session, CancellationToken.None));
+                Protocol.ValidateReply(upstream502);
+                Check(upstream502["code"].Equals("OPENCODE_GO_UPSTREAM_HTTP") && upstream502["status"].Equals(502),
+                    "A real upstream HTTP 502 must retain its origin.");
+                handler.Reply = () => GoStream("data: {\"choices\":[]}\n\n");
+                var incomplete = Protocol.Parse(await transport.Infer(payload, key, session, CancellationToken.None));
+                Check(incomplete["code"].Equals("OPENCODE_GO_RESPONSE_INVALID"), "Incomplete text must not be a successful response.");
+            }
+            using (var handlerDelay = new DelayedGoTransport(400))
+            using (var transport = new OpenCodeGoUpstream(handlerDelay, 50))
+            {
+                var timed = Protocol.Parse(await RunDelayedGo(transport, CancellationToken.None));
+                Protocol.ValidateReply(timed);
+                Check(timed["code"].Equals("OPENCODE_GO_LOCAL_TIMEOUT") && timed["status"].Equals(504) && handlerDelay.Calls == 1,
+                    "A local timeout must have a distinct status and must not resubmit inference.");
+                using (var cancelled = new CancellationTokenSource())
+                {
+                    cancelled.Cancel();
+                    var result = Protocol.Parse(await RunDelayedGo(transport, cancelled.Token));
+                    Check(result["code"].Equals("OPENCODE_GO_UPSTREAM_UNAVAILABLE") && handlerDelay.Calls == 1,
+                        "A caller cancellation before send must stay distinct from a local timeout.");
+                }
+            }
+        }
+
+        private static Task<byte[]> RunDelayedGo(OpenCodeGoUpstream upstream, CancellationToken cancellation)
+        {
+            return upstream.Infer(Protocol.Utf8.GetBytes("{\"model\":\"deepseek-v4.1-flash\"}"),
+                Protocol.Utf8.GetBytes("oc_sk_offline-only-long-test"), "39eb3f4a-17e1-4095-a71f-24986c1c6b61", cancellation);
+        }
+
+        private sealed class DelayedGoTransport : HttpMessageHandler
+        {
+            private readonly int delayMs;
+            internal int Calls;
+            internal DelayedGoTransport(int delayMs) { this.delayMs = delayMs; }
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
+            {
+                Calls++;
+                await Task.Delay(delayMs, cancellation).ConfigureAwait(false);
+                return GoStream("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LONG-OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
             }
         }
 

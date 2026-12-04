@@ -20,6 +20,14 @@ description: Route Codex tasks from Astra or GPT-6.2 Sol Max with an explicit st
 - Astra 核实选择和使用交接入口所需的宿主、目标与授权信息。接手者区分执行工具与操作目标，核实目标机器、账号或令牌、绝对路径和实际可用权限。沿用仍适用的证据，实际变更或失败时复核受影响项。Linux shell 是其自身的运行证据。以已核实的端点连接状态或原任务回执判断目标是否断连。
 - 所选入口无法受理时，Astra 报告入口、模型、认证或权限的具体阻塞和证据。受理后的阻塞由接手者报告。保留原来源和入口，由原所有者继续能独立完成的源码修改和离线验证。Windows 部署从已核实的提交、绝对源码路径与实际本机身份开始。本机接续采用目标宿主实际支持的方式。
 
+### 聊天里的执行模型和思考强度
+
+用户说「这个聊天 DSF 用 high，Gemini 用 Neon medium」时，在当前可信根分别调用 `set_executor_settings`。用 `get_executor_settings` 读回。聊天可以随时改，新子代理沿用各自后端的聊天设置。未指定时，DSF 使用 `deepseek-v4.1-flash/max`，Gemini 使用 `gemini-4-hydrogen-low`。DSF 支持 low、high、max，Gemini Hydrogen 和 Neon 支持 low、medium、high、xhigh，Carbon 支持前三档。
+
+「这套叫文献复核」传 `saveAs`。「沿用文献复核」传 `settingsRef`，也可以引用原回执的 `settings_ref`。跨聊天只复制模型与档位，新任务使用本聊天自己的目录、权限和历史。原执行会话续跑沿用已记录的模型与档位。只指定本次则在新任务传 `model`、`reasoningEffort` 或 `settingsRef`。设置与选择执行后端、Sol 来源及 Google 用量授权分别处理。
+
+旧聊天尚未加载新工具时，从实际注册的中央 `dsh-framework` 找到 `bridges/pool/cli.mjs` 和配置路径，在当前聊天用 `worker-settings --config <配置路径>` 查询。指定时加 `--backend DSH --effort high` 或 `--backend Gemini --model Neon --effort medium`，可选 `--save-as 文献复核`、`--ref 文献复核`。
+
 ### 获取根会话上下文
 
 使用 `dsh-root-pool` 的订阅 Sol 或使用 `sol-coordinator` 的 Astra，在自己的 Codex 执行宿主运行已注册入口旁的辅助程序。以下是 Windows PowerShell 示例，将 `$service` 设为实际所用服务名。

@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { RootPool } from '../bridges/pool/core.mjs';
 import { resolveRootFromRollout } from '../bridges/pool/host.mjs';
+import { contextDirFor, issueContext, resolveContext } from '../bridges/pool/context.mjs';
 
 const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rule-pool-'));
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -100,6 +101,25 @@ test('delayed same-lease mutation with a different task proof is refused', () =>
   p.finish(a.handle, { operationId: second.operationId, taskId: id(102) });
 });
 
+test('a matching worker path under a different physical pool remains blocked', t => {
+  const base = temp();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const p = new RootPool({ root: path.join(base, 'approved') });
+  const binding = p.allocate(id(1));
+  const operation = reserve(p, binding, 'foreign-path-test');
+  p.admit(binding.handle, { operationId: operation.operationId, taskId: id(101), backend: 'dsh' });
+  const state = JSON.parse(fs.readFileSync(p.file, 'utf8'));
+  const outside = path.join(base, 'foreign', path.relative(p.root, binding.runtime_path));
+  fs.mkdirSync(outside, { recursive: true });
+  state.roots[id(1)].runtime_path = outside;
+  const saved = JSON.stringify(state);
+  fs.writeFileSync(p.file, saved);
+  assert.throws(() => p.list(), /invalid binding; refusing destructive recovery/);
+  assert.throws(() => p.reserveTask(id(2), { operationId: p.newOperationId(), idempotencyKey: 'must-stay-unadmitted', requestHash: H }), /invalid binding/);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), saved);
+  assert.equal(fs.existsSync(p.rootPath(id(2))), false);
+});
+
 test('host resolver follows only the exact child session_meta parent link', () => {
   const sessions = temp(), child = id(9), parent = id(8);
   const day = path.join(sessions, '2026', '11', '13'); fs.mkdirSync(day, { recursive: true });
@@ -108,6 +128,58 @@ test('host resolver follows only the exact child session_meta parent link', () =
   fs.writeFileSync(path.join(day, `rollout-2026-11-13T00-00-01-${parent}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: parent, source: 'vscode', originator: 'codex_work_desktop' } }) + '\n');
   assert.equal(resolveRootFromRollout({ sessionsRoot: sessions, childId: child }).rootChatId, parent);
   assert.throws(() => resolveRootFromRollout({ sessionsRoot: sessions, childId: id(7) }), /not found|missing/);
+});
+
+test('host cwd fields stay advisory and context re-resolution ignores self-reported paths', t => {
+  const base = temp();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const sessions = path.join(base, 'sessions'), day = path.join(sessions, '2026', '11', '13');
+  fs.mkdirSync(day, { recursive: true });
+  const workspace = path.join(base, 'workspace');
+  const rootCwd = path.join(workspace, 'root');
+  const childCwd = path.join(rootCwd, 'child');
+  fs.mkdirSync(childCwd, { recursive: true });
+  const writeSession = (threadId, payload) => fs.writeFileSync(
+    path.join(day, `rollout-2026-11-13T00-00-00-${threadId}.jsonl`),
+    JSON.stringify({ type: 'session_meta', payload: { id: threadId, ...payload } }) + '\n');
+
+  const child = id(31), parent = id(32);
+  writeSession(child, { cwd: childCwd, source: { subagent: { thread_spawn: { parent_thread_id: parent } } } });
+  writeSession(parent, { cwd: rootCwd, source: 'vscode', originator: 'codex_work_desktop' });
+  const resolved = resolveRootFromRollout({ sessionsRoot: sessions, childId: child });
+  assert.equal(resolved.rootCwd, rootCwd);
+  assert.equal(resolved.childCwd, childCwd);
+  assert.notEqual(resolved.childCwd, resolved.rootCwd);
+  assert.ok(resolved.childCwd.startsWith(resolved.rootCwd + path.sep));
+
+  const legacyChild = id(33), legacyParent = id(34);
+  writeSession(legacyChild, { source: { subagent: { thread_spawn: { parent_thread_id: legacyParent } } } });
+  writeSession(legacyParent, { source: 'vscode', originator: 'codex_work_desktop' });
+  const legacy = resolveRootFromRollout({ sessionsRoot: sessions, childId: legacyChild });
+  assert.equal(legacy.rootChatId, legacyParent);
+  assert.equal(legacy.rootCwd, null);
+  assert.equal(legacy.childCwd, null);
+
+  const relativeChild = id(35), relativeParent = id(36);
+  writeSession(relativeChild, { cwd: 'relative-child', source: { subagent: { thread_spawn: { parent_thread_id: relativeParent } } } });
+  writeSession(relativeParent, { cwd: 7, source: 'vscode', originator: 'codex_work_desktop' });
+  const relative = resolveRootFromRollout({ sessionsRoot: sessions, childId: relativeChild });
+  assert.equal(relative.rootCwd, null);
+  assert.equal(relative.childCwd, null);
+
+  const config = { pool_root: path.join(base, 'pool'), workspace_root: workspace, runtime_config: 'test-runtime.json' };
+  const clock = () => new Date('2026-11-13T00:00:00Z');
+  const issued = issueContext({ config, sessionsRoot: sessions, env: { CODEX_THREAD_ID: child }, clock });
+  const stored = JSON.parse(fs.readFileSync(path.join(contextDirFor(config), `${issued.context_ref}.json`), 'utf8'));
+  assert.equal(Object.hasOwn(stored, 'root_cwd'), false);
+  assert.equal(Object.hasOwn(stored, 'child_cwd'), false);
+  stored.root_cwd = path.join(base, 'forged-root');
+  stored.child_cwd = path.join(base, 'forged-child');
+  fs.writeFileSync(path.join(contextDirFor(config), `${issued.context_ref}.json`), JSON.stringify(stored));
+  const context = resolveContext({ config, reference: issued.context_ref, sessionsRoot: sessions, clock });
+  assert.equal(context.rootId, parent);
+  assert.equal(context.rootCwd, rootCwd);
+  assert.equal(context.childCwd, childCwd);
 });
 
 test('pooled run CLI starts real mock DSH in root runtime and releases only after terminal', async () => {

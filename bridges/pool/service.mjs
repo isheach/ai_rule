@@ -18,7 +18,6 @@ import { ProviderTasks, validateProviderConfig } from '../provider/tasks.mjs';
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
 const FAILURE = new Set(['failed', 'timed_out', 'cancelled', 'schedule_stopped', 'refused', 'unknown', 'unknown_after_disconnect', 'not_accepted']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 const CONFIG_KEYS = new Set(['pool_root', 'dsh_entry', 'schedule_config', 'workspace_root', 'allow_write', 'binding_cap', 'running_cap', 'ttl_hours', 'hy4_manifest', 'fallback_authorization_ref', 'context_dir', 'runtime_config', 'providers', 'legacy_sol_state_dir']);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const real = value => (fs.realpathSync.native || fs.realpathSync)(value);
@@ -228,19 +227,13 @@ export class PoolService {
     return new WorkBuddyDispatch({ runtime: this.runtimeFor(rootId), clock: this.clock, redact });
   }
   _workerRuntime(rootId, worker) {
-    const expected = path.join(this.pool.workerPath(rootId, worker), 'dsh');
-    const actual = real(expected);
-    if (!samePath(actual, expected) || !isInside(this.runtimeFor(rootId), actual)) {
-      throw Error('worker runtime does not match its canonical path');
-    }
-    return actual;
+    return this.pool.verifiedDirectory(path.join(this.pool.workerPath(rootId, worker), 'dsh'));
   }
   _workerNumbers(rootId) {
     const dir = path.join(this.runtimeFor(rootId), 'workers');
     let entries;
     try {
-      if (!samePath(real(dir), dir)) throw Error('workers directory does not match its canonical path');
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(this.pool.verifiedDirectory(dir), { withFileTypes: true });
     } catch (error) {
       if (error.code === 'ENOENT') return [1];
       throw error;
@@ -396,21 +389,25 @@ export class PoolService {
   }
 
   _pack(rootId, decision, receipt) {
+    const proof = decision?.task_id && decision.idempotency_key ? this._readJson(this._proofPath(rootId, decision.idempotency_key)) : null;
+    const caller = proof?.task_id === decision?.task_id ? proof?.dispatch_caller : null;
     return {
       task_id: decision?.task_id ?? null,
       backend: decision?.selected_backend ?? null,
       status: receipt?.status ?? decision?.admission_state ?? 'unknown',
       admission_state: decision?.admission_state ?? 'unknown',
+      ...(caller ? { dispatch_caller: caller } : {}),
       routing: routingView(decision),
       receipt: receipt ?? null
     };
   }
 
-  async submit(rootId, args, frozenPath) {
+  async submit(rootId, args, frozenPath, caller) {
     if (this.config.runtime_config) throw Error('Managed DSH tasks use the local runtime client.');
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
     const prepared = this._prepare(args, rootId);
     prepared.dispatchPath = frozenPath ?? this.paths.resolve(rootId);
+    prepared.dispatchCaller = caller;
     const mapKey = `${rootId}:${prepared.key}`;
     const pending = this.inflight.get(mapKey);
     if (pending) {
@@ -424,19 +421,20 @@ export class PoolService {
     try { return await work; } finally { if (this.inflight.get(mapKey) === entry) this.inflight.delete(mapKey); }
   }
 
-  startProvider(rootId, args, choice) {
+  startProvider(rootId, args, choice, caller) {
     assertAgentAllowed(choice, args.backend);
     const { idempotencyKey: key } = args;
     if (this._readDecision(rootId, key) || this.workBuddyFor(rootId).lookup(key)) {
       throw new RoutingConflictError('This task key is already owned by the DSH pool.');
     }
-    return this.providers.start(rootId, { ...args, dispatchPath: choice });
+    return this.providers.start(rootId, { ...args, dispatchPath: choice }, caller);
   }
 
-  _writeProof(rootId, key, requestHash, taskId, worker) {
+  _writeProof(rootId, key, requestHash, taskId, worker, caller) {
     const file = this._proofPath(rootId, key);
     const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify({ schema: 2, request_hash: requestHash, task_id: taskId, worker }) + '\n', { mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify({ schema: 2, request_hash: requestHash, task_id: taskId, worker,
+      ...(caller ? { dispatch_caller: caller } : {}) }) + '\n', { mode: 0o600 });
     fs.renameSync(temp, file);
   }
   _replay(rootId, { key, requestHash, legacyHash }, prior) {
@@ -548,7 +546,7 @@ export class PoolService {
     // lookup may replace it before finalization.
     const record = { rootId, taskId, backend, operationId, revision: admitted.task_revision, handle, entry, decision };
     this.owned.set(taskId, record);
-    try { this._writeProof(rootId, key, requestHash, taskId, worker); } catch { /* replay stays conflict-closed */ }
+    try { this._writeProof(rootId, key, requestHash, taskId, worker, prepared.dispatchCaller); } catch { /* replay stays conflict-closed */ }
     settleStarting('admitted');
     void this._watchSettlement(record, entry, backend).catch(() => {});
     return this._pack(rootId, decision, null);
@@ -624,8 +622,8 @@ export class PoolService {
     }
   }
 
-  async run(rootId, args, onAccepted = null, frozenPath) {
-    const started = await this.submit(rootId, args, frozenPath);
+  async run(rootId, args, onAccepted = null, frozenPath, caller) {
+    const started = await this.submit(rootId, args, frozenPath, caller);
     if (started.workbuddy_dispatch) return started;
     if (typeof onAccepted === 'function' && started.task_id) onAccepted(started);
     if (started.replayed) return started;
@@ -647,7 +645,8 @@ export class PoolService {
       if (TERMINAL.has(receipt.status)) await this._settleFrozen(owned, receipt);
       else if (['unknown', 'unknown_after_disconnect'].includes(receipt.status)) await this._pinUnknownFrozen(owned);
     }
-    return { ...this._pack(rootId, { ...started.routing, selected_backend: started.backend, task_id: taskId, admission_state: 'accepted' }, receipt), task_id: taskId, backend: started.backend };
+    return { ...this._pack(rootId, { ...started.routing, selected_backend: started.backend, task_id: taskId, admission_state: 'accepted' }, receipt),
+      ...(started.dispatch_caller ? { dispatch_caller: started.dispatch_caller } : {}), task_id: taskId, backend: started.backend };
   }
 
   _workBuddyForQuery(rootId, query) {

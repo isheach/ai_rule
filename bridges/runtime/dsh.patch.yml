@@ -7,6 +7,9 @@
         api: openai-completions
         baseURL: !!js process.env.AI_RULE_DSH_PROXY_URL
         apiKeyEnv: AI_RULE_DSH_PROXY_CAPABILITY
+        # The broker validates the entire event stream before returning model text.
+        timeoutMs: 960000
+        streamIdleTimeoutMs: 960000
         retryPolicy:
           mode: normal
           maxRetries: 0
@@ -14,6 +17,8 @@
           thinkingFormat: deepseek
         models:
           - id: deepseek-v4.1-flash
+            # Match the protected Broker's existing output limit.
+            maxTokens: 64000
 - id: agent-default-model
   config:
     provider: opencode-go
@@ -26,4 +31,6 @@
 - id: llm-deepseek-account
   disabled: true
 - id: session-log-deepseek
+  disabled: true
+- id: session-title-llm
   disabled: true

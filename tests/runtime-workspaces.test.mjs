@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createWorkspacePolicy } from '../bridges/runtime/workspaces.mjs';
+
+test('workspace admission uses the verified project, the host grant and live trust', t => {
+  const base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'shared-workspaces-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const make = (...parts) => {
+    const location = path.join(base, ...parts);
+    fs.mkdirSync(location, { recursive: true });
+    return fs.realpathSync.native(location);
+  };
+  const first = make('可信项目');
+  const work = make('可信项目', 'work');
+  const sibling = make('可信项目', 'sibling');
+  const restricted = make('可信项目', 'restricted');
+  const second = make('second');
+  const third = make('third');
+  const home = make('profile');
+  const protectedRoot = make('secret-state');
+  const junction = path.join(first, 'outside');
+  fs.symlinkSync(second, junction, process.platform === 'win32' ? 'junction' : 'dir');
+  const registry = [first, second, third, home, protectedRoot, path.parse(base).root].map(project => ({ path: project, trusted: true }));
+  registry.push({ path: restricted, trusted: false });
+  const policy = createWorkspacePolicy({ readTrust: () => registry, homeDir: home, protectedRoots: [protectedRoot] });
+  const host = (rootCwd, childCwd = rootCwd) => ({ rootCwd, childCwd });
+  const denied = { code: 'WORKSPACE_SCOPE_DENIED' };
+  assert.deepEqual(policy.authorize(host(first), work), { root: first, cwd: work });
+  assert.deepEqual(policy.authorize(host(second), second), { root: second, cwd: second });
+  assert.deepEqual(policy.authorize(host(third), third), { root: third, cwd: third });
+  assert.throws(() => policy.authorize(host(first), second), denied);
+  assert.throws(() => policy.authorize(host(first, second), first), denied);
+  assert.throws(() => policy.authorize(host(first, work), sibling), denied);
+  assert.throws(() => policy.authorize({ ...host(first), activeRootCwd: second }, first), denied);
+  assert.throws(() => policy.authorize(host(first), restricted), denied);
+  assert.throws(() => policy.authorize(host(first), junction), denied);
+  assert.throws(() => policy.authorize(host(home), home), denied);
+  assert.throws(() => policy.authorize(host(protectedRoot), protectedRoot), denied);
+  assert.throws(() => policy.authorize(host(base), base), denied);
+  assert.deepEqual(policy.recheck(first, work), { root: first, cwd: work });
+  registry[0].trusted = false;
+  assert.throws(() => policy.recheck(first, work), denied);
+});
