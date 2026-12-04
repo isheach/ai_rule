@@ -58,6 +58,17 @@ test('current indexed continuation follows live Sol/Astra/Sol turns and preserve
   f.db.close();
 });
 
+test('the index may name the same verified physical rollout through a directory alias', t => {
+  const f = fixture(t), old = f.write(f.id, false), next = f.write(f.id, true);
+  f.turn(old, 'gpt-6.2-sol');
+  f.turn(next, 'gpt-6.2-astra');
+  const alias = path.join(f.base, 'sessions-alias');
+  fs.symlinkSync(f.root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.index(path.join(alias, path.basename(next)));
+  assert.equal(f.inspect().caller.role, 'astra');
+  f.db.close();
+});
+
 test('ambiguous, missing, foreign and unproven continuations cannot grant a caller role', t => {
   const f = fixture(t), old = f.write(f.id, false), next = f.write(f.id, true);
   f.turn(old, 'gpt-6.2-sol');

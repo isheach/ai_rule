@@ -111,9 +111,14 @@ function activeTurn(anchor, files, sessionsRoot) {
     indexed = db.prepare('select rollout_path from threads where id = ?').get(anchor.id)?.rollout_path;
   } finally { db.close(); }
   if (typeof indexed !== 'string' || !path.isAbsolute(indexed)) throw Error('active rollout is missing from the host thread index');
-  const normalized = path.toNamespacedPath(path.resolve(indexed));
-  const selected = [anchor.file, ...segments].find(file =>
-    path.relative(path.toNamespacedPath(path.resolve(file)), normalized) === '');
+  let indexedFile;
+  try {
+    const stat = fs.lstatSync(indexed);
+    if (stat.isFile() && !stat.isSymbolicLink()) indexedFile = path.toNamespacedPath(fs.realpathSync.native(indexed));
+  } catch {}
+  // The host index and sessions directory can use different spellings of the same physical Windows path.
+  const selected = indexedFile && [anchor.file, ...segments].find(file =>
+    path.relative(path.toNamespacedPath(file), indexedFile) === '');
   if (!selected) throw Error('indexed rollout is outside the verified files for this thread');
   if (selected !== anchor.file) {
     const first = readMeta(anchor.file).payload;
