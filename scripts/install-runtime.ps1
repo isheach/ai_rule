@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RuntimeConfig,
+    [switch]$Initialize,
     [switch]$Start
 )
 
@@ -117,7 +118,11 @@ function Ensure-PrivateStateDirectory([string]$Location, [string]$Sid) {
     $existingParent = Get-RealLocalPath $cursor -Directory
     $security = New-PrivateDirectorySecurity $Sid
     foreach ($directory in $missing) {
-        $null = [IO.Directory]::CreateDirectory($directory, $security)
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($directory), $security)
+        } else {
+            $null = [IO.Directory]::CreateDirectory($directory, $security)
+        }
         Assert-PrivateStateDirectory $directory $Sid
     }
     Assert-PrivateStateDirectory $target $Sid
@@ -146,10 +151,11 @@ function Assert-TaskDefinition([object]$Task, [string]$Name, [string]$Node, [str
         throw 'The runtime task must run as the current interactive user without elevation.'
     }
     $hasTriggers = $null -ne $Task.Triggers -and @($Task.Triggers).Count -gt 0
+    # The battery-start switch is exposed as its inverse in the resulting CIM settings.
     if ($hasTriggers -or -not $Task.Settings.Enabled -or -not $Task.Settings.AllowDemandStart -or
         $Task.Settings.StartWhenAvailable -or $Task.Settings.RunOnlyIfIdle -or $Task.Settings.WakeToRun -or
-        -not $Task.Settings.AllowStartIfOnBatteries -or $Task.Settings.StopIfGoingOnBatteries -or
-        [string]$Task.Settings.MultipleInstances -ne 'IgnoreNew' -or [string]$Task.Settings.ExecutionTimeLimit -ne 'PT0S') {
+        $Task.Settings.DisallowStartIfOnBatteries -ne $false -or $Task.Settings.StopIfGoingOnBatteries -or
+        [string]$Task.Settings.MultipleInstances -notin @('IgnoreNew', '2') -or [string]$Task.Settings.ExecutionTimeLimit -ne 'PT0S') {
         throw 'The runtime task must be demand-only, have no time limit or triggers, and ignore duplicate starts.'
     }
 }
@@ -182,22 +188,37 @@ if ($null -eq $pool -or $pool -is [array] -or $null -eq $pool.PSObject.Propertie
 }
 $workspace = Get-RealLocalPath ([string]$pool.workspace_root) -Directory
 $protectedRoots = @($workspace, (Get-RealLocalPath ([string]$pool.pool_root) -Directory))
-if ($pool.context_dir) { $protectedRoots += (Get-RealLocalPath ([string]$pool.context_dir) -Directory) }
+if ($null -ne $pool.PSObject.Properties['context_dir'] -and $pool.context_dir) {
+    $protectedRoots += (Get-RealLocalPath ([string]$pool.context_dir) -Directory)
+}
 $stateDirectory = Get-AbsoluteLocalPath ([string]$config.state_dir)
 foreach ($protectedRoot in $protectedRoots) {
     if ((Is-SameOrBelow $protectedRoot $stateDirectory) -or (Is-SameOrBelow $stateDirectory $protectedRoot)) {
         throw 'Runtime state must be physically separate from the workspace, pool root, and context directory.'
     }
 }
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if ($null -ne $config.PSObject.Properties['recovery_dir']) {
+    $recoveryDirectory = Get-AbsoluteLocalPath ([string]$config.recovery_dir)
+    $recoveryExclusions = $protectedRoots + @($stateDirectory, (Split-Path -Parent $configFile), $repo)
+    foreach ($protectedRoot in $recoveryExclusions) {
+        if ((Is-SameOrBelow $protectedRoot $recoveryDirectory) -or (Is-SameOrBelow $recoveryDirectory $protectedRoot)) {
+            throw 'The private recovery directory must be outside runtime, program and workspace directories.'
+        }
+    }
+    Ensure-PrivateStateDirectory $recoveryDirectory $callerSid
+}
 Ensure-PrivateStateDirectory $stateDirectory $callerSid
 
 $nodeCommand = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
 $node = Get-RealLocalPath $nodeCommand.Source
-$nodeVersion = (& $node --version 2>$null | Select-Object -First 1)
-if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v([0-9]+)\.' -or [int]$Matches[1] -lt 22) {
+# Capture native output to completion before selecting its first line.
+$nodeVersionOutput = @(& $node --version 2>$null)
+$nodeVersionExitCode = $LASTEXITCODE
+$nodeVersion = $nodeVersionOutput | Select-Object -First 1
+if ($nodeVersionExitCode -ne 0 -or $nodeVersion -notmatch '^v([0-9]+)\.' -or [int]$Matches[1] -lt 22) {
     throw 'The runtime task requires Node.js 22 or later.'
 }
-$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $daemon = Get-RealLocalPath (Join-Path $repo 'bridges\runtime\daemon.mjs')
 $arguments = '"{0}" --config "{1}"' -f $daemon, $configFile
 $taskName = 'AiRuleDshRuntime-{0}' -f $port
@@ -205,19 +226,17 @@ $action = New-ScheduledTaskAction -Execute $node -Argument $arguments -WorkingDi
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $callerSid -LogonType Interactive -RunLevel Limited
 $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
-    -StartWhenAvailable:$false -RunOnlyIfIdle:$false -WakeToRun:$false
-$taskSettings.StartWhenAvailable = $false
-$taskSettings.RunOnlyIfIdle = $false
-$taskSettings.WakeToRun = $false
-$taskSettings.AllowDemandStart = $true
-$taskSettings.AllowStartIfOnBatteries = $true
-$taskSettings.StopIfGoingOnBatteries = $false
-$taskSettings.MultipleInstances = 'IgnoreNew'
+    -StartWhenAvailable:$false -RunOnlyIfIdle:$false -WakeToRun:$false -DisallowDemandStart:$false
 $definition = New-ScheduledTask -Action $action -Principal $taskPrincipal -Settings $taskSettings `
     -Description 'AI Rule DSH runtime, started on demand for the current interactive user.'
 
 $existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
 if ($null -eq $existing) {
+    if ($Initialize) {
+        $initializer = Get-RealLocalPath (Join-Path $repo 'bridges\runtime\cli.mjs')
+        & $node $initializer initialize --config $configFile
+        if ($LASTEXITCODE -ne 0) { throw 'Protected runtime initialization did not pass. No task was registered.' }
+    }
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -InputObject $definition -ErrorAction Stop | Out-Null
     $existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
     Assert-TaskDefinition $existing $taskName $node $arguments $workspace $callerSid
@@ -228,7 +247,7 @@ else {
     Write-Output "Verified existing demand-only runtime task $taskName for SID $callerSid."
 }
 
-if ($Start) {
+if ($Start -and $existing.State -ne 'Running') {
     # Starting is an explicit separate step; registration has no boot or logon trigger.
     Start-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
     Write-Output "Requested start of $taskName. Runtime readiness is confirmed by the client's authenticated local handshake."

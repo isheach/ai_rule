@@ -7,7 +7,7 @@ import { workBuddyDispatchTools, WORKBUDDY_FAILURE } from '../workbuddy/dispatch
 import { DSH_TIMEOUT_MS, WAIT_MS, preferRun, waitForExisting } from '../task-lifecycle.mjs';
 import { BACKEND_NAMES, PURPOSES, hostHandoff, resolveDispatch } from '../dispatch/policy.mjs';
 import { fileURLToPath } from 'node:url';
-import { assertAgentAllowed, dispatchPath, DispatchPathError, PATH_PROPERTIES } from '../dispatch/path.mjs';
+import { assertAgentAllowed, authorizeDispatchCaller, dispatchPath, DispatchPathError, PATH_PROPERTIES } from '../dispatch/path.mjs';
 import { DispatchPaths } from '../dispatch/path-store.mjs';
 import { loadPoolConfig } from '../pool/service.mjs';
 import { resolveContext } from '../pool/context.mjs';
@@ -37,10 +37,9 @@ try {
 const serverName = serverNameForInstance(instance);
 const scoped = `Bridge instance "${instance}" (${serverName}).`;
 const pathArguments = { ...PATH_PROPERTIES, ...(paths ? { context: { type: 'string' } } : {}) };
-const choiceFor = args => {
-  if (!paths) return dispatchPath(args);
-  const context = resolveContext({ config: poolConfig, reference: args.context });
-  return paths.resolve(context.rootId, args, context.childId);
+const contextFor = (args, inspectCaller) => paths ? resolveContext({ config: poolConfig, reference: args.context, inspectCaller }) : null;
+const choiceFor = (args, context = contextFor(args, false)) => {
+  return context ? paths.resolve(context.rootId, args, context.childId) : dispatchPath(args);
 };
 const taskSchema = {
   type: 'object', additionalProperties: false, required: ['prompt', 'cwd', 'idempotencyKey'], properties: {
@@ -106,7 +105,10 @@ async function call(name, args, requestId) {
   }
   if (name === 'get_workbuddy_dsf_dispatch') return manager.workBuddy.get(args.idempotencyKey);
   if (name === 'claim_workbuddy_dsf_dispatch') {
-    assertAgentAllowed(choiceFor(args), 'workbuddy-dsf');
+    const caller = contextFor(args, true);
+    const choice = choiceFor(args, caller);
+    assertAgentAllowed(choice, 'workbuddy-dsf');
+    if (caller || choice.entryStructure === 'sol') authorizeDispatchCaller(choice, caller);
     const { context, ...request } = args;
     return manager.workBuddy.claim(request, () => manager.scheduleStatus(ScheduleMode.WORKBUDDY_AT_PEAK));
   }
@@ -115,10 +117,12 @@ async function call(name, args, requestId) {
   if (name === 'wait_dsh_task') return manager.wait(args.taskId, args.waitMs ?? WAIT_MS.default);
   if (name === 'cancel_dsh_task') return manager.cancel(args.taskId);
   let task = args;
+  let dispatchCaller;
   if (name === 'start_dsh_task' || name === 'run_dsh_task') {
+    const caller = contextFor(args, true);
     const plan = resolveDispatch({
       source: 'subscription',
-      ...choiceFor(args),
+      ...choiceFor(args, caller),
       ...(args.purpose === undefined ? {} : { purpose: args.purpose }),
       ...(args.backend === undefined ? {} : { backend: args.backend })
     });
@@ -132,11 +136,13 @@ async function call(name, args, requestId) {
     // explicit WorkBuddy backend is handed to the already registered WorkBuddy
     // service. Neither is silently executed as DSH.
     if (plan.executor.backend !== 'dsh') return hostHandoff(plan);
+    dispatchCaller = caller || plan.dispatch_path.entryStructure === 'sol' ? authorizeDispatchCaller(plan.dispatch_path, caller)
+      : { role: 'unverified', route: 'legacy_standalone', evidence: 'standalone_registration' };
     if (task.workBuddyContinuationKey || manager.scheduleStatus(selectScheduleMode(task.scheduleMode, task.scheduleEnabled)).new_task_backend === 'workbuddy-dsf') {
       assertAgentAllowed(plan.dispatch_path, 'workbuddy-dsf');
     }
   }
-  const record = await manager.start(task);
+  const record = await manager.start(task, { dispatchCaller });
   if (name === 'start_dsh_task' || record.workbuddy_dispatch) return record;
   if (!record.replayed) inFlight.set(requestId, record.task_id);
   try {

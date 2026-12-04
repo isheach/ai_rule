@@ -18,6 +18,7 @@ namespace AiRule.Sol.Windows
         private const uint StartfUseShowWindow = 0x00000001;
         private const short SwHide = 0;
         private const uint JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectBasicAccountingInformationClass = 1;
         private const uint JobObjectLimitKillOnJobClose = 0x00002000;
         private const uint ProcessQueryLimitedInformation = 0x1000;
         private const uint Synchronize = 0x00100000;
@@ -32,6 +33,8 @@ namespace AiRule.Sol.Windows
         private const int JobSetupExit = 70;
         private const int OwnerExitedExit = 73;
         private const string ContainmentProof = "AI_RULE_JOB_CONTAINED_v1";
+        private const string StopReceiptVariable = "AI_RULE_DSH_JOB_STOP_RECEIPT";
+        private const string RunEpochVariable = "AI_RULE_DSH_JOB_RUN_EPOCH";
         private const string NodeExeName = "node.exe";
         private const string SecretEnvironmentPattern = "^(OPENAI_API_KEY|OPENCODE_API_KEY|DEEPSEEK_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY)$";
 
@@ -150,7 +153,12 @@ namespace AiRule.Sol.Windows
             }
             finally
             {
-                if (job != IntPtr.Zero) CloseHandle(job); // KILL_ON_JOB_CLOSE stops any surviving descendants.
+                if (job != IntPtr.Zero)
+                {
+                    if (childResumed) RecordStoppedJob(job, Environment.GetEnvironmentVariable(StopReceiptVariable),
+                        Environment.GetEnvironmentVariable(RunEpochVariable));
+                    CloseHandle(job); // KILL_ON_JOB_CLOSE stops any surviving descendants.
+                }
                 if (process != IntPtr.Zero) CloseHandle(process);
                 if (thread != IntPtr.Zero) CloseHandle(thread);
                 if (parent != IntPtr.Zero) CloseHandle(parent);
@@ -163,6 +171,44 @@ namespace AiRule.Sol.Windows
                 if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment);
                 foreach (IntPtr handle in duplicates) if (handle != IntPtr.Zero) CloseHandle(handle);
             }
+        }
+
+        internal static void RecordStoppedJob(IntPtr job, string receipt, string epoch)
+        {
+            long runEpoch;
+            if (String.IsNullOrEmpty(receipt) || !Int64.TryParse(epoch, out runEpoch) || runEpoch < 1) return;
+            string temporary = null;
+            try
+            {
+                if (!Path.IsPathRooted(receipt)) return;
+                receipt = Path.GetFullPath(receipt);
+                string file = Path.GetFileNameWithoutExtension(receipt);
+                Guid taskId;
+                if (!String.Equals(Path.GetExtension(receipt), ".txt", StringComparison.Ordinal) ||
+                    !file.StartsWith("job-closed-", StringComparison.Ordinal) || !Guid.TryParseExact(file.Substring(11), "D", out taskId)) return;
+                TerminateJobObject(job, (uint)OwnerExitedExit);
+                uint size = (uint)Marshal.SizeOf(typeof(JobObjectBasicAccountingInformation));
+                for (int attempt = 0; attempt < 100; attempt++)
+                {
+                    JobObjectBasicAccountingInformation info;
+                    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformationClass, out info, size, IntPtr.Zero)) return;
+                    if (info.ActiveProcesses == 0)
+                    {
+                        temporary = receipt + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        byte[] proof = Encoding.ASCII.GetBytes("AI_RULE_DSH_JOB_EMPTY_v1:" + runEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n");
+                        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            stream.Write(proof, 0, proof.Length);
+                            stream.Flush(true);
+                        }
+                        File.Move(temporary, receipt);
+                        return;
+                    }
+                    System.Threading.Thread.Sleep(25);
+                }
+            }
+            catch { /* Recovery remains blocked without durable proof. */ }
+            finally { if (temporary != null) try { File.Delete(temporary); } catch {} }
         }
 
         private static bool IsAllowedCaller()
@@ -291,7 +337,8 @@ namespace AiRule.Sol.Windows
             {
                 string name = entry.Key as string;
                 string value = entry.Value as string;
-                if (name == null || value == null || System.Text.RegularExpressions.Regex.IsMatch(name, SecretEnvironmentPattern,
+                if (name == null || value == null || String.Equals(name, StopReceiptVariable, StringComparison.OrdinalIgnoreCase)
+                    || String.Equals(name, RunEpochVariable, StringComparison.OrdinalIgnoreCase) || System.Text.RegularExpressions.Regex.IsMatch(name, SecretEnvironmentPattern,
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)) continue;
                 values[name] = value;
             }
@@ -364,6 +411,13 @@ namespace AiRule.Sol.Windows
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectBasicAccountingInformation
+        {
+            internal long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+            internal uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct IoCounters { internal ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -389,6 +443,8 @@ namespace AiRule.Sol.Windows
         private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetInformationJobObject(IntPtr job, uint infoClass, ref JobObjectExtendedLimitInformation info, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(IntPtr job, uint infoClass, out JobObjectBasicAccountingInformation info, uint length, IntPtr returnedLength);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
         [DllImport("kernel32.dll", SetLastError = true)]

@@ -6,16 +6,14 @@
   <meta name="color-scheme" content="light dark">
   <title>DSH 运行控制台</title>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/connection.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <main class="stage">
     <section class="console" id="console" aria-label="DSH 运行控制台">
       <header class="titlebar" id="titlebar">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">D</span>
-          <div><h1>DSH 运行控制台</h1><p>本地会话与账号管理 <span class="drag-hint">· 拖动标题栏移动</span></p></div>
-        </div>
+        <h1>DSH 运行控制台</h1>
         <div class="window-actions">
           <button class="icon-button" id="popup" type="button" title="在独立窗口中打开" aria-label="在独立窗口中打开">↗</button>
           <button class="icon-button" id="collapse" type="button" title="收起面板" aria-label="收起面板" aria-expanded="true" aria-controls="console-body">−</button>
@@ -26,34 +24,93 @@
         <div class="summary">
           <div class="connection"><span class="status-dot" id="connection-dot"></span><div><span id="connection-label">正在连接本地服务</span><small id="connection-detail">等待状态快照</small></div></div>
           <div class="summary-stats">
-            <div><span>活动槽位</span><strong id="active-count">—</strong></div>
+            <div><span>活动任务</span><strong id="active-count">—</strong></div>
+            <div><span>等待任务</span><strong id="queued-count">—</strong></div>
+            <div><span>待确认任务</span><strong id="unknown-count">—</strong></div>
             <div><span>闲置会话</span><strong id="idle-count">—</strong></div>
             <div><span>账号</span><strong id="account-count">—</strong></div>
           </div>
         </div>
+        <div id="backend-activity" class="backend-activity" aria-label="各渠道任务"></div>
+        <p id="preview-banner" class="preview-banner" hidden><strong>隔离预览 <span id="preview-address"></span></strong> · 示例会话和修改只保存在这个窗口的进程中。</p>
 
-        <div class="dashboard">
-          <section class="sessions" aria-labelledby="sessions-heading">
-            <div class="section-head"><div><span class="eyebrow">SESSIONS</span><h2 id="sessions-heading">DSF 会话</h2><p>查看协调者、绑定及实际用量</p></div><span class="section-caption">实时状态</span></div>
-            <div class="list-heading"><h3>活动与待确认 <span id="active-list-count" class="count">—</span></h3><span>独立滚动</span></div>
-            <div id="active-list" class="session-list" role="region" aria-label="活动与待确认会话列表" tabindex="0"><p class="empty">正在读取会话…</p></div>
-            <div class="list-heading idle-heading"><h3>闲置 <span id="idle-list-count" class="count">—</span></h3><span>独立滚动</span></div>
-            <div id="idle-list" class="session-list idle-list" role="region" aria-label="闲置会话列表" tabindex="0"><p class="empty">正在读取会话…</p></div>
+        <nav class="view-switch" aria-label="控制台视图">
+          <button type="button" data-view="sessions" aria-controls="sessions-pane" aria-pressed="true">会话</button>
+          <button type="button" data-view="settings" aria-controls="settings-pane" aria-pressed="false">设置与额度</button>
+        </nav>
+        <div class="dashboard" id="dashboard" data-view="sessions">
+          <section class="sessions" id="sessions-pane" aria-labelledby="sessions-heading">
+            <div class="section-head sessions-head"><h2 id="sessions-heading">执行会话</h2></div>
+            <div class="session-filters">
+              <div class="state-filters" role="group" aria-label="按子代理状态筛选">
+                <button type="button" data-session-state="all" aria-pressed="true">全部 <span>—</span></button>
+                <button type="button" data-session-state="running" aria-pressed="false">正在运行 <span>—</span></button>
+                <button type="button" data-session-state="waiting" aria-pressed="false">等待中 <span>—</span></button>
+                <button type="button" data-session-state="attention" aria-pressed="false">待确认 <span>—</span></button>
+                <button type="button" data-session-state="idle" aria-pressed="false">闲置 <span>—</span></button>
+                <button type="button" data-session-state="archived" aria-pressed="false" hidden>已归档 <span>—</span></button>
+                <button type="button" data-session-state="other" aria-pressed="false" hidden>其他 <span>—</span></button>
+              </div>
+              <div class="session-search">
+                <input id="session-search" type="search" maxlength="160" aria-label="搜索子代理" placeholder="搜索名称、任务或模型" autocomplete="off">
+                <select id="executor-filter" aria-label="按执行者筛选"><option value="">全部执行者</option></select>
+              </div>
+            </div>
+            <div class="sessions-scroll" id="sessions-scroll" role="region" aria-label="执行会话列表" tabindex="0">
+              <p id="retention-status" class="field-note" hidden></p>
+              <section aria-labelledby="active-heading">
+                <h3 class="list-heading" id="active-heading">活动与待确认 <span id="active-list-count" class="count">—</span></h3>
+                <div id="active-list"><p class="empty">正在读取会话…</p></div>
+              </section>
+              <section aria-labelledby="idle-heading">
+                <h3 class="list-heading" id="idle-heading">闲置 <span id="idle-list-count" class="count">—</span></h3>
+                <div id="idle-list"><p class="empty">正在读取会话…</p></div>
+              </section>
+              <section aria-labelledby="conversation-heading" hidden>
+                <h3 class="list-heading" id="conversation-heading">仅有设置的对话 <span id="conversation-list-count" class="count"></span></h3>
+                <div id="conversation-list"></div>
+              </section>
+              <section aria-labelledby="archive-heading" hidden>
+                <h3 class="list-heading" id="archive-heading">已归档会话 <span id="archive-list-count" class="count"></span></h3>
+                <div id="archive-list"></div>
+              </section>
+              <p id="session-empty" class="empty" role="status" hidden><span></span> <button type="button" class="link-button" id="clear-session-filters">清除筛选</button></p>
+            </div>
           </section>
 
-          <aside class="sidebar">
+          <aside class="sidebar" id="settings-pane" aria-label="全局设置与额度" tabindex="0">
+            <section class="side-section schedule-section" aria-labelledby="schedule-heading">
+              <div class="section-head"><div><h2 id="schedule-heading">全局默认峰谷</h2><p>适用于继承全局设置的对话。</p></div></div>
+              <div id="default-schedule"><p class="empty">正在读取模式…</p></div>
+              <details id="other-schedule" class="other-schedule" hidden>
+                <summary>查找其他已保存的对话设置</summary>
+                <form id="other-schedule-search">
+                  <label class="field" for="other-schedule-id">Codex 根对话 ID</label>
+                  <div class="search-actions"><input type="search" id="other-schedule-id" maxlength="36" required><button class="button" type="submit">查找</button></div>
+                </form>
+                <p class="field-note" id="other-schedule-status" role="status" hidden></p>
+                <div id="other-schedule-result"></div>
+              </details>
+            </section>
+            <section class="side-section" aria-labelledby="antigravity-heading">
+              <div class="section-head"><div><h2 id="antigravity-heading">Google Antigravity</h2><p>按官方分组查看剩余额度。</p></div><button class="button small" type="button" data-action="refresh-antigravity" disabled>刷新额度</button></div>
+              <div id="antigravity-quotas" class="quota-list"></div>
+              <p id="quota-refresh-status" class="footnote" role="status" hidden></p>
+              <div class="quota-actions">
+                <button class="button small" type="button" data-action="record-quota" disabled>手工记录</button>
+                <button class="button small" type="button" data-action="open-antigravity" disabled>打开官方 CLI</button>
+                <button class="button small" type="button" data-action="copy-quota">复制 /usage</button>
+              </div>
+              <p class="footnote">在 Antigravity CLI 输入 <code>/usage</code>（或 <code>/quota</code>）。<a href="https://antigravity.google/docs/cli/commands/usage/" target="_blank" rel="noopener noreferrer">额度说明</a> · <a href="https://antigravity.google/docs/models/" target="_blank" rel="noopener noreferrer">模型目录</a> · <a href="https://antigravity.google/docs/plans/" target="_blank" rel="noopener noreferrer">账户方案</a></p>
+            </section>
             <section class="side-section" aria-labelledby="accounts-heading">
-              <div class="section-head compact"><div><span class="eyebrow">ACCOUNTS</span><h2 id="accounts-heading">OpenCode Go 账号</h2><p>百分比为已用额度 · 由本地服务提供</p></div><button class="button small" id="add-account" type="button" disabled>＋ 添加</button></div>
+              <div class="section-head"><div><h2 id="accounts-heading">OpenCode Go 账号</h2><p>百分比为已用额度 · 由本地服务提供</p></div><button class="button small" id="add-account" type="button" disabled>＋ 添加</button></div>
               <div id="account-list" class="account-list"><p class="empty">正在读取账号…</p></div>
               <p class="footnote" id="account-footnote">密钥仅在提交时发送，不会在面板中回显。</p>
             </section>
-            <section class="side-section schedule-section" aria-labelledby="schedule-heading">
-              <div class="section-head compact"><div><span class="eyebrow">SCHEDULE</span><h2 id="schedule-heading">峰谷模式</h2><p>按作用范围查看与设置</p></div></div>
-              <div id="schedule-list"><p class="empty">正在读取模式…</p></div>
-            </section>
           </aside>
         </div>
-        <footer><span><span class="footer-dot"></span>本地控制台</span><span id="revision">等待快照</span></footer>
+        <footer id="revision">等待快照</footer>
       </div>
       <div id="message" class="message" role="status" aria-live="polite" hidden></div>
     </section>
@@ -61,7 +118,7 @@
 
   <dialog id="rename-dialog" aria-labelledby="rename-title">
     <form id="rename-form">
-      <div class="dialog-heading"><div><span class="eyebrow">SESSION NAME</span><h2 id="rename-title">修改会话名称</h2></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><h2 id="rename-title">修改会话名称</h2><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
       <p class="dialog-description">名称由本地服务保存。</p>
       <label class="field">名称<input id="rename-name" name="name" maxlength="80" required autocomplete="off"></label>
       <p class="dialog-message" role="alert" hidden></p>
@@ -71,16 +128,29 @@
 
   <dialog id="account-dialog" aria-labelledby="account-title">
     <form id="account-form">
-      <div class="dialog-heading"><div><span class="eyebrow">OPENCODE GO</span><h2 id="account-title">添加账号</h2></div><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><h2 id="account-title">添加账号</h2><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
       <p class="dialog-description" id="account-description">添加本机 OpenCode Go 账号。</p>
       <label class="field">显示名称<input id="account-name" name="name" maxlength="80" required autocomplete="off"></label>
-      <div class="field-row"><label class="field">账号池 ID <span>可选</span><input id="account-pool" name="pool_id" placeholder="opencode-go" maxlength="48" pattern="[a-z0-9][a-z0-9_.\-]{0,47}" title="使用小写字母、数字、点、下划线或连字符" autocomplete="off"></label><label class="field">最大并行数 <span>1–6，可选</span><input id="account-parallel" name="max_parallel" type="number" min="1" max="6" step="1" inputmode="numeric"></label></div>
+      <div class="field-row"><label class="field">账号池 ID <span>可选</span><input id="account-pool" name="pool_id" placeholder="opencode-go" maxlength="48" pattern="[a-z0-9][a-z0-9_.\-]{0,47}" title="使用小写字母、数字、点、下划线或连字符" autocomplete="off"></label><label class="field">最大并行数 <span>留空则不设本机上限</span><input id="account-parallel" name="max_parallel" type="number" min="1" step="1" inputmode="numeric"></label></div>
       <p class="key-note">同一订阅请使用同一个账号池；独立订阅可填写不同的池 ID。留空使用默认池。</p>
       <label class="field">API 密钥 <span id="key-optional"></span><input id="account-key" name="api_key" type="password" minlength="12" maxlength="512" autocomplete="new-password" spellcheck="false"></label>
       <p class="key-note">密钥不会回显；提交后立即清除输入框。已有密钥不可查看。</p>
       <div id="extra-usage-confirmation"><label class="checkbox-field"><input id="extra-usage-disabled" type="checkbox"> <span>我已在 OpenCode 控制台确认关闭 Extra Usage。</span></label><p class="key-note">本控制台不会开启 Extra Usage；服务收到余额或额度耗尽反馈时会停止派单。</p></div>
       <p class="dialog-message" role="alert" hidden></p>
       <div class="dialog-actions"><button class="button close-dialog" type="button">取消</button><button class="button primary" type="submit">保存账号</button></div>
+    </form>
+  </dialog>
+  <dialog id="quota-dialog" aria-labelledby="quota-title">
+    <form id="quota-form">
+      <div class="dialog-heading"><h2 id="quota-title">记录官方 Antigravity 额度</h2><button class="icon-button close-dialog" type="button" aria-label="关闭">×</button></div>
+      <p class="dialog-description">按官方面板分组填写。Gemini Flash 和 Pro 若在面板里分开显示，就分别记录。只填写要更新的窗口。</p>
+      <label class="field">官方分组<select id="quota-group" name="group">
+        <option value="gemini">Gemini 共享组</option><option value="gemini-flash">Gemini Flash（面板单列）</option><option value="gemini-pro">Gemini Pro（面板单列）</option><option value="claude-gpt">Claude / GPT 共享组</option>
+      </select></label>
+      <div class="field-row"><label class="field">5 小时剩余 %<input name="five_hour_percent" type="number" min="0" max="100" step="any"></label><label class="field">5 小时重置 <span>本地时间，可选</span><input name="five_hour_reset" type="datetime-local"></label></div>
+      <div class="field-row"><label class="field">每周剩余 %<input name="weekly_percent" type="number" min="0" max="100" step="any"></label><label class="field">每周重置 <span>本地时间，可选</span><input name="weekly_reset" type="datetime-local"></label></div>
+      <p class="dialog-message" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="button close-dialog" type="button">取消</button><button class="button primary" type="submit">保存本次快照</button></div>
     </form>
   </dialog>
 </body>

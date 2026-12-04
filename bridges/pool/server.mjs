@@ -10,10 +10,11 @@ import { DSH_SCOPE_DESCRIPTION, PreAdmissionRejection, RoutingConflictError } fr
 import { redact } from '../dsh/core.mjs';
 import { workBuddyDispatchTools, WORKBUDDY_FAILURE } from '../workbuddy/dispatch.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, preferRun, waitForExisting } from '../task-lifecycle.mjs';
-import { BACKEND_NAMES, LOCAL_PROVIDERS, PURPOSES, hostHandoff, resolveDispatch } from '../dispatch/policy.mjs';
-import { assertAgentAllowed, DispatchPathError, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
+import { BACKEND_NAMES, LOCAL_PROVIDERS, PURPOSES, coordinatorEntry, hostHandoff, resolveDispatch } from '../dispatch/policy.mjs';
+import { assertAgentAllowed, authorizeDispatchCaller, DispatchPathError, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
 import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
+import { executorSettingTools, taskSettingFields, withExecutorSettings } from '../model-settings.mjs';
 import { LIVE, PENDING } from '../runtime/runtime.mjs';
 
 const FAILURE = new Set([...WORKBUDDY_FAILURE, 'schedule_stopped', 'unknown', 'unknown_after_disconnect', 'not_accepted', 'blocked']);
@@ -45,6 +46,7 @@ const locatorProperties = {
 const taskProperties = {
   context: contextProperty,
   prompt: { type: 'string', minLength: 1, maxLength: 60000 },
+  title: { type: 'string', maxLength: 144, description: 'A short local task label. Summarize the work in a few words without paths, secrets or quoted prompts.' },
   cwd: { type: 'string' },
   idempotencyKey: { type: 'string' },
   timeoutMs: DSH_TIMEOUT_MS,
@@ -74,15 +76,42 @@ const taskProperties = {
   },
   commands: { type: 'array', maxItems: 32, uniqueItems: true, items: { type: 'string' } },
   purpose: { type: 'string', enum: PURPOSES, description: 'Explicit task purpose. Omitted means general; prompt keywords never select a purpose.' },
-  backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit supported backend. Omit for the purpose default (DSH or Terra).' },
-  model: { type: 'string', description: 'An explicit model supported by the selected local Gemini or Claude CLI.' },
+  backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit backend for this task. General managed work otherwise follows the saved conversation route, then DSH.' },
+  coordinatorMode: { type: 'string', enum: ['subscription'], description: 'Use native subscription for this task only when the user explicitly selected it. The saved preference is unchanged.' },
+  model: { type: 'string', description: 'Downstream model ID or supported Gemini family.' }, ...taskSettingFields,
+  acceptAntigravityUsage: { type: 'boolean', description: 'True only when the user explicitly authorized this task’s content and Google Antigravity usage.' },
   ...PATH_PROPERTIES
 };
 const tools = [
+  ...executorSettingTools(contextProperty),
   ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => ({
     name, description: name.replaceAll('_', ' '), inputSchema: { type: 'object', additionalProperties: false, required: ['context', ...required],
       properties: { context: contextProperty, ...properties } }, annotations: { readOnlyHint: name === 'get_dispatch_path' }
   })),
+  {
+    name: 'get_pool_route',
+    description: 'Read this verified conversation’s managed execution route and its provider sessions. Use a previous matching sessionId to continue, with a fresh task key.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context'], properties: { context: contextProperty } },
+    annotations: { readOnlyHint: true }
+  },
+  {
+    name: 'set_pool_route',
+    description: 'Save an explicitly user-selected backend for new work in this conversation. Only the verified root or its assigned Sol may set it. Google usage still requires consent on each task.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'backend'],
+      properties: { context: contextProperty, backend: { type: 'string', enum: ['DSH', 'Gemini', 'Antigravity Claude'] } } }
+  },
+  {
+    name: 'get_sol_coordinator_mode',
+    description: 'Read the conversation’s Sol source and protected API readiness. Does not generate a model response.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context'], properties: { context: contextProperty } },
+    annotations: { readOnlyHint: true }
+  },
+  {
+    name: 'set_sol_coordinator_mode',
+    description: 'Save an explicitly selected Sol source for this conversation’s new coordinating tasks. Selecting API does not authorize charges.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'mode'],
+      properties: { context: contextProperty, mode: { type: 'string', enum: ['subscription', 'api'] } } }
+  },
   {
     name: 'get_pool_status',
     description: 'Local pooled-DSH status for this root. Read-only: never creates a binding, spawns a model or refreshes idle TTL. Omit context for server-level counts.',
@@ -104,7 +133,8 @@ const tools = [
     description: 'Resolve the layered route for this verified root without launching a model. General work -> gpt-6.2-sol max; specialist work -> gpt-6.1-terra max.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['context'],
-      properties: { context: contextProperty, purpose: { type: 'string', enum: PURPOSES }, backend: { type: 'string', enum: BACKEND_NAMES }, ...PATH_PROPERTIES }
+      properties: { context: contextProperty, purpose: { type: 'string', enum: PURPOSES }, backend: { type: 'string', enum: BACKEND_NAMES },
+        coordinatorMode: taskProperties.coordinatorMode, ...PATH_PROPERTIES }
     },
     annotations: { readOnlyHint: true }
   },
@@ -162,6 +192,7 @@ function validateArgs(tool, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('Tool arguments must be an object.');
   for (const key of Object.keys(args)) if (!(key in tool.inputSchema.properties)) throw Error(`Unknown argument: ${key}`);
   for (const key of tool.inputSchema.required || []) if (!(key in args)) throw Error(`Missing argument: ${key}`);
+  if (args.coordinatorMode !== undefined && args.coordinatorMode !== 'subscription') throw Error('Use the protected Sol MCP for API coordination.');
   if ((tool.name === 'get_pool_task' || tool.name === 'wait_pool_task' || tool.name === 'cancel_pool_task')
     && !args.idempotencyKey && !args.taskId) throw Error('idempotencyKey or taskId is required.');
 }
@@ -174,33 +205,54 @@ export async function startPoolServer({
   const config = loadPoolConfig(configPath);
   const selectedSchedule = schedule ?? loadSchedule(config.schedule_config);
   const service = new PoolService({ config, schedule: selectedSchedule, allowWriteCli: allowWrite, clock, sessionsRoot });
-  const runtime = config.runtime_config ? new RuntimeClient(config.runtime_config) : null;
-  if (runtime?.config.sol) service.paths.legacyStateDir = runtime.config.sol.stateDir;
+  const runtimeConnection = config.runtime_config ? new AbortController() : null;
+  const runtime = runtimeConnection ? new RuntimeClient(config.runtime_config, { signal: runtimeConnection.signal }) : null;
+  if (runtime?.config.sol && !runtime.config.sol.managedSourceSelection) service.paths.legacyStateDir = runtime.config.sol.stateDir;
   let initialized = false, shuttingDown = false, input = '';
   const inFlight = new Map();
   const send = value => { if (!stdout.destroyed) stdout.write(JSON.stringify(value) + '\n'); };
   const sendError = (id, code, message) => send({ jsonrpc: '2.0', id: id ?? null, error: { code, message: safeText(message) } });
 
-  const contextFor = reference => resolveContext({ config, reference, sessionsRoot, clock });
+  const nativeSessions = sessionsRoot ?? runtime?.config.central?.sessionsRoot;
+  const contextFor = (reference, inspectCaller = false) => resolveContext({ config, reference, sessionsRoot: nativeSessions, clock, inspectCaller });
 
   async function call(name, args, requestId) {
     if (shuttingDown) throw Error('pool server is shutting down; no new work is admitted');
     const tool = tools.find(item => item.name === name);
     if (!tool) throw Error(`Unknown tool: ${name}`);
     validateArgs(tool, args);
-    const context = args.context !== undefined ? contextFor(args.context) : null;
+    const admission = ['start_pool_task', 'run_pool_task', 'claim_workbuddy_dsf_dispatch', 'set_pool_route', 'set_sol_coordinator_mode', 'set_executor_settings'].includes(name);
+    const context = args.context !== undefined ? contextFor(args.context, admission) : null;
     const rootId = context?.rootId;
     const identity = context && identityFor(context, 'subscription', allowWrite && config.allow_write);
     if (name === 'get_pool_status') return runtime ? runtime.call('status', identity) : service.status(rootId);
     if (!rootId) throw Error('A verified root context is required.');
     if (Object.hasOwn(PATH_TOOL_FIELDS, name)) return callPathTool(service.paths, name, context, args);
+    if (name === 'get_executor_settings' || name === 'set_executor_settings') {
+      if (!runtime) throw Error('A managed runtime is required for worker settings.');
+      const { context: reference, ...selection } = args;
+      return runtime.call(name === 'get_executor_settings' ? 'getExecutorSettings' : 'setExecutorSettings', identity, selection);
+    }
+    if (name === 'get_pool_route' || name === 'set_pool_route') {
+      if (!runtime) throw Error('Managed runtime setup is required for conversation routes.');
+      return name === 'get_pool_route' ? runtime.call('getRoute', identity) : runtime.call('setRoute', identity, { backend: args.backend });
+    }
+    if (name === 'get_sol_coordinator_mode' || name === 'set_sol_coordinator_mode') {
+      if (!runtime) throw Error('Managed runtime setup is required for the conversation’s Sol source.');
+      return name === 'get_sol_coordinator_mode' ? runtime.call('getSolMode', identity) : runtime.call('setSolMode', identity, { mode: args.mode });
+    }
     if (name === 'resolve_layer_dispatch') {
-      return resolveDispatch({
-        source: 'subscription',
-        ...service.paths.resolve(rootId, args, context.childId),
+      const route = runtime ? await runtime.call('taskRoute', identity,
+        { purpose: args.purpose, backend: args.backend, ...pathFields(args) }) : null;
+      const backend = route?.backend ?? args.backend;
+      const plan = coordinatorEntry(resolveDispatch({
+        source: args.coordinatorMode ?? route?.coordinator_mode ?? 'subscription',
+        ...(route?.dispatch_path ?? service.paths.resolve(rootId, args, context.childId)),
         ...(args.purpose === undefined ? {} : { purpose: args.purpose }),
-        ...(args.backend === undefined ? {} : { backend: args.backend })
-      });
+        ...(backend === undefined ? {} : { backend })
+      }), route?.coordinator_server_name);
+      const resolved = withExecutorSettings(plan, route?.worker_settings);
+      return route?.source === 'conversation' ? { ...resolved, backend_source: 'conversation' } : resolved;
     }
     if (name === 'set_pool_schedule') {
       if (args.scheduleMode === undefined && args.enabled === undefined) throw Error('scheduleMode or enabled is required.');
@@ -212,7 +264,7 @@ export async function startPoolServer({
       if (!['api', 'subscription'].includes(args.targetSource)) throw Error('Invalid coordination source.');
       const targetConfig = args.targetSource === 'api' ? runtime.config.sol?.contextConfig : config;
       if (!targetConfig) throw Error('The selected target source has no local context configuration.');
-      const target = resolveContext({ config: targetConfig, reference: args.targetContext, sessionsRoot, clock,
+      const target = resolveContext({ config: targetConfig, reference: args.targetContext, sessionsRoot: nativeSessions, clock,
         purpose: args.targetSource === 'api' ? 'sol-coordinator' : 'dsh-root-pool' });
       return runtime.call('transfer', identity, { dsfId: args.dsfId, controllerEpoch: args.controllerEpoch,
         target: identityFor(target, args.targetSource), commandId: args.commandId });
@@ -223,7 +275,7 @@ export async function startPoolServer({
       try { return await runtime.call(runtimeAction, identity, query); }
       catch (error) { if (error.code !== 'TASK_NOT_FOUND') throw error; }
       try { return await runtime.call('provider', identity, { action: runtimeAction, input: query }); }
-      catch (error) { if (error.code !== 'PROVIDER_TASK_NOT_FOUND' || runtimeAction === 'cancel') throw error; }
+      catch (error) { if (error.code !== 'PROVIDER_TASK_NOT_FOUND' || runtimeAction === 'cancel' || runtime.config.central) throw error; }
     }
     if (!runtime && runtimeAction) {
       const { context: reference, dsfId, controllerEpoch, ...query } = args;
@@ -233,7 +285,9 @@ export async function startPoolServer({
     if (name === 'get_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).get(args.idempotencyKey);
     if (name === 'claim_workbuddy_dsf_dispatch') {
       if (runtime) throw Error('The managed runtime accepts new WorkBuddy tasks directly. Finish the original legacy handoff before cutover.');
-      assertAgentAllowed(service.paths.resolve(rootId, {}, context.childId), 'workbuddy-dsf');
+      const choice = service.paths.resolve(rootId, {}, context.childId);
+      assertAgentAllowed(choice, 'workbuddy-dsf');
+      authorizeDispatchCaller(choice, context);
       return service.workBuddyFor(rootId).claim(args, () => service.scheduleStatus(rootId));
     }
     if (name === 'finish_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).finish(args);
@@ -243,11 +297,16 @@ export async function startPoolServer({
     const task = { ...args };
     delete task.context;
     const purpose = task.purpose;
-    const backend = task.backend;
     delete task.purpose;
-    delete task.backend;
-    const choice = service.paths.resolve(rootId, task, context.childId);
+    if (!runtime) delete task.coordinatorMode;
     const override = pathFields(task);
+    const route = runtime ? await runtime.call('taskRoute', identity, { backend: task.backend, purpose, ...override,
+      idempotencyKey: task.idempotencyKey, dsfId: task.dsfId, controllerEpoch: task.controllerEpoch, sessionId: task.sessionId,
+      workBuddyContinuationKey: task.workBuddyContinuationKey }) : null;
+    const backend = route?.backend ?? task.backend;
+    delete task.backend;
+    const choice = route?.dispatch_path ?? service.paths.resolve(rootId, task, context.childId);
+    let caller;
     for (const key of Object.keys(PATH_PROPERTIES)) delete task[key];
     if (name === 'start_pool_task' || name === 'run_pool_task') {
       if (!runtime && loadPoolConfig(configPath).runtime_config) throw Error('This pool has cut over to the managed runtime. Reconnect the MCP client before submitting another task.');
@@ -258,14 +317,14 @@ export async function startPoolServer({
         ...(backend === undefined ? {} : { backend })
       });
       if (!plan.executor) throw new DispatchPathError('DISPATCH_PATH_AGENT_DENIED', `This call path terminates at ${choice.stopAt}. The root pool does not launch a child.`);
-      if (plan.layer === 'direct-executor' && context.childId !== rootId) throw new DispatchPathError('DISPATCH_PATH_CALLER_DENIED', 'A direct Astra executor requires the verified root caller.');
       if (LOCAL_PROVIDERS.includes(plan.executor.backend)) {
+        caller = authorizeDispatchCaller(choice, context);
         if (task.dsfId !== undefined || task.controllerEpoch !== undefined || task.workBuddyContinuationKey !== undefined) {
-          throw new DispatchPathError('DISPATCH_PROVIDER_SESSION', 'Gemini and Claude resume only with their own sessionId.');
+          throw new DispatchPathError('DISPATCH_PROVIDER_SESSION', 'Local CLI workers resume only with their own sessionId.');
         }
         const selected = { ...task, backend: plan.executor.backend };
         const route = async (action, input) => runtime ? runtime.call('provider', identity, { action, input })
-          : action === 'start' ? service.startProvider(rootId, input, choice) : service.providers[action](rootId, input);
+          : action === 'start' ? service.startProvider(rootId, input, choice, caller) : service.providers[action](rootId, input);
         let result = await route('start', runtime ? { ...selected, ...override } : selected);
         if (name === 'start_pool_task' || result.replayed || result.deduplicated) return result;
         const query = { taskId: result.task_id, idempotencyKey: task.idempotencyKey };
@@ -279,9 +338,15 @@ export async function startPoolServer({
       // This subscription entry executes the default DSH layer only. Native
       // Terra and an explicitly selected WorkBuddy backend are handed to the
       // host's real entries; they are never silently run as DSH.
-      if (plan.layer === 'specialist' || (plan.executor.backend !== 'dsh' && !(runtime && plan.executor.backend === 'workbuddy-dsf'))) return hostHandoff(plan);
+      if (plan.layer === 'specialist' || (plan.executor.backend !== 'dsh' && !(runtime && plan.executor.backend === 'workbuddy-dsf'))) {
+        const selected = task.coordinatorMode === undefined && route?.coordinator_mode === 'api'
+          ? coordinatorEntry(resolveDispatch({ source: 'api', ...choice, purpose, backend }), route.coordinator_server_name) : plan;
+        return hostHandoff(selected);
+      }
+      caller = authorizeDispatchCaller(choice, context);
       if (runtime && plan.executor.backend === 'workbuddy-dsf') task.requestedBackend = 'workbuddy-dsf';
     }
+    if (task.acceptAntigravityUsage !== undefined) throw Error('acceptAntigravityUsage applies only to an Antigravity task.');
     if (runtime) {
       let result = await runtime.call('submit', identity, { ...task, ...override });
       if (name === 'start_pool_task' || result.replayed) return result;
@@ -291,14 +356,15 @@ export async function startPoolServer({
       }
       return result;
     }
+    delete task.title;
     if (name === 'start_pool_task') {
-      const result = await service.submit(rootId, task, choice);
+      const result = await service.submit(rootId, task, choice, caller);
       if (result.task_id && !result.replayed && !result.deduplicated) inFlight.set(requestId, { rootId, taskId: result.task_id, cancellable: true });
       return result;
     }
     const result = await service.run(rootId, task, accepted => {
       if (accepted.task_id && !accepted.replayed && !accepted.deduplicated) inFlight.set(requestId, { rootId, taskId: accepted.task_id, cancellable: true });
-    }, choice);
+    }, choice, caller);
     return result;
   }
 
@@ -328,13 +394,15 @@ export async function startPoolServer({
         result: {
           protocolVersion: supported.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18',
           capabilities: { tools: {} },
-          serverInfo: { name: 'dsh-root-pool', version: '0.4.0', transport: 'stdio', default_backend: 'dsh' }
+          serverInfo: { name: runtime?.config.central ? 'dsh-framework' : 'dsh-root-pool', version: '0.5.0', transport: 'stdio', default_backend: 'dsh' }
         }
       });
     }
     if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
     if (!initialized) return sendError(id, -32002, 'Initialize the MCP connection first.');
-    if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools } });
+    if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: {
+      tools: runtime ? tools : tools.filter(tool => !tool.name.endsWith('_sol_coordinator_mode'))
+    } });
     if (method !== 'tools/call') return sendError(id, -32601, 'Method not supported.');
     try {
       const result = await call(params.name, params.arguments ?? {}, id);
@@ -366,13 +434,16 @@ export async function startPoolServer({
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    stdin.pause();
+    runtimeConnection?.abort();
     const force = setTimeout(() => process.exit(1), 15000);
     try { await service.close(); } catch {}
-    clearTimeout(force);
     // Never report a clean exit while a child owned by this live server can
     // still be running. Unknown/pinned pool state is preserved in that case.
     if (service.hasLiveChildren()) process.exit(1);
-    process.exit(0);
+    // Let the Windows event loop drain before tearing down native HTTP handles.
+    force.unref();
+    process.exitCode = 0;
   }
 
   stdin.setEncoding('utf8');

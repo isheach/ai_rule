@@ -16,11 +16,14 @@ namespace AiRule.Sol.Windows
         private static readonly Uri UsageEndpoint = new Uri("https://opencode.ai/inference/go/v1/usage");
         private static readonly Uri ChatEndpoint = new Uri("https://opencode.ai/inference/go/openai/v1/chat/completions");
         private const int UsageTimeoutMs = 15000;
-        private const int InferenceTimeoutMs = 180000;
+        private readonly int inferenceTimeoutMs;
         private readonly HttpClient http;
 
-        internal OpenCodeGoUpstream(HttpMessageHandler handler)
+        internal OpenCodeGoUpstream(HttpMessageHandler handler, int inferenceTimeoutMs = Protocol.GoInferenceTimeoutMs)
         {
+            if (inferenceTimeoutMs <= 0 || inferenceTimeoutMs > Protocol.GoInferenceTimeoutMs)
+                throw new ArgumentOutOfRangeException("inferenceTimeoutMs");
+            this.inferenceTimeoutMs = inferenceTimeoutMs;
             http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         }
 
@@ -103,7 +106,7 @@ namespace AiRule.Sol.Windows
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             using (var message = new HttpRequestMessage(HttpMethod.Post, ChatEndpoint))
             {
-                timeout.CancelAfter(InferenceTimeoutMs);
+                timeout.CancelAfter(inferenceTimeoutMs);
                 try
                 {
                     timeout.Token.ThrowIfCancellationRequested();
@@ -125,10 +128,10 @@ namespace AiRule.Sol.Windows
                         if (status == 429) return Protocol.Error("OPENCODE_GO_UPSTREAM_RATE_LIMITED");
                         if (status >= 300 && status <= 599) return Protocol.Error(status, "OPENCODE_GO_UPSTREAM_HTTP");
                         if (status != 200 || response.Content == null || response.Content.Headers.ContentLength > Protocol.MaxGoResponseBytes)
-                            return Protocol.Error("OPENCODE_GO_UPSTREAM_UNKNOWN");
+                            return Protocol.Error("OPENCODE_GO_RESPONSE_INVALID");
                         string contentType = response.Content.Headers.ContentType == null ? null : response.Content.Headers.ContentType.MediaType;
                         if (!OpenCodeGo.ContentType.Equals(contentType, StringComparison.OrdinalIgnoreCase))
-                            return Protocol.Error("OPENCODE_GO_UPSTREAM_UNKNOWN");
+                            return Protocol.Error("OPENCODE_GO_RESPONSE_INVALID");
                         byte[] data;
                         using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
                             data = await Protocol.ReadBounded(stream, Protocol.MaxGoResponseBytes, timeout.Token).ConfigureAwait(false);
@@ -140,19 +143,23 @@ namespace AiRule.Sol.Windows
                             if (OpenCodeGo.ContainsSecret(reply, key))
                             {
                                 Array.Clear(reply, 0, reply.Length);
-                                return Protocol.Error("OPENCODE_GO_UPSTREAM_UNKNOWN");
+                                return Protocol.Error("OPENCODE_GO_RESPONSE_INVALID");
                             }
                             return reply;
                         }
                         catch (Exception)
                         {
                             Array.Clear(data, 0, data.Length);
-                            return Protocol.Error("OPENCODE_GO_UPSTREAM_UNKNOWN");
+                            return Protocol.Error("OPENCODE_GO_RESPONSE_INVALID");
                         }
                     }
                 }
+                catch (BodyTooLargeException) { return Protocol.Error("OPENCODE_GO_RESPONSE_INVALID"); }
                 catch (Exception)
                 {
+                    // Disposing a pending response can surface as either an I/O error or cancellation.
+                    if (timeout.IsCancellationRequested && !cancellation.IsCancellationRequested)
+                        return Protocol.Error("OPENCODE_GO_LOCAL_TIMEOUT");
                     return Protocol.Error(started ? "OPENCODE_GO_UPSTREAM_UNKNOWN" : "OPENCODE_GO_UPSTREAM_UNAVAILABLE");
                 }
             }

@@ -6,6 +6,14 @@
 
 先核实实际 shell 或 MCP 所在的执行宿主，以及要安装的 Windows 机器、Codex 用户身份及仓库路径。已有可达、获准的 Windows 入口时，可据此执行本机步骤。Linux shell 的结果只说明其自身的运行位置。只有云端源码入口时，可先完成 Git 修改和离线检查，Windows 注册、服务和实际宿主验收仍待目标机执行。判断目标是否断连以已核实的端点连接状态或原任务回执为据。现有入口和身份继续使用已核实的证据，变更或调用失败时复核受影响项。
 
+## 同一项目的会话来源
+
+已接入常驻 DSH 运行时的项目可在独立 Sol JSON 中设置 `managed_source_selection:true`，指定 `mcp_server_name` 为项目注册的实际名称。运行时的 `sol_config` 指向这份 JSON，两个入口使用同一池配置。Sol 状态目录单独存放，模型固定为 GPT-6.2 Sol Max，凭据由原 Windows broker 持有。
+
+对话内用项目工具 `get_sol_coordinator_mode` 读出当前来源、实际 `server_name` 和代理就绪状态，用 `set_sol_coordinator_mode` 记录用户选择。首次未指定时为订阅。「用 DSH」只选择执行者。项目的 `resolve_layer_dispatch` 会同时报告来源和指定的实际项目入口。选订阅时用原生 Sol 和项目根池，选 API 时用返回的项目 Sol MCP。API 任务须单独取得用户明确计费授权，并在 `start_sol_coordination` 或 `run_sol_coordination` 中传 `acceptSolCharges:true`。保存偏好和检查状态均不会生成模型回复。Antigravity 另需授权本次 Google 用量及发送的文本，并传 `acceptAntigravityUsage:true`。
+
+切换来源仅影响后续协调选择。用户明确只覆盖本次时，可在对应来源的真实入口传 `coordinatorMode`，对话偏好保持。已受理的 API 协调按原 `task_id` 和幂等键取回；已受理的订阅任务保留项目根池回执。旧聊天如果仍使用上次加载的工具，请在相关工作空闲时重新加载项目所在宿主的 MCP，再回到同一个对话。
+
 ## 固定源码修订
 
 在运行 Codex 和 DSH 的普通 Windows 账户中操作。需要 Git、Node 22 或更新版本、64 位 Windows PowerShell Desktop 5.1（`powershell.exe`）及 .NET Framework 4.8。示例从现有仓库获取已审核的主分支版本。将 `$localRepo` 设为本地仓库绝对路径，`$sourceRef` 设为提供该版本的完整 Git ref。先从审核过的版本记录取得含 `scripts/setup-sol.ps1` 的完整提交 SHA。

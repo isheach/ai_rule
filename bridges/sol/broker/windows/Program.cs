@@ -90,7 +90,9 @@ namespace AiRule.Sol.Windows
                     sentResponse = !status && !"opencode_go.status".Equals(operation);
                     using (var send = new CancellationTokenSource(Protocol.IoTimeoutMs))
                         await WindowsPipe.WriteFrame(pipe, input, send.Token).ConfigureAwait(false);
-                    int replyDeadline = Protocol.IoTimeoutMs + (status || "opencode_go.status".Equals(operation) ? 0 : Protocol.ApiTimeoutMs);
+                    int replyDeadline = "opencode_go.infer".Equals(operation)
+                        ? Protocol.GoInferenceTimeoutMs + 2 * Protocol.IoTimeoutMs
+                        : Protocol.IoTimeoutMs + (status || "opencode_go.status".Equals(operation) ? 0 : Protocol.ApiTimeoutMs);
                     using (var receive = new CancellationTokenSource(replyDeadline))
                         reply = await WindowsPipe.ReadFrame(pipe, replyLimit, receive.Token).ConfigureAwait(false);
                     Protocol.ValidateReply(Protocol.Parse(reply, replyLimit));

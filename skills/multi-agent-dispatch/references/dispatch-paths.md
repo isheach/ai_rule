@@ -19,6 +19,8 @@
 
 截止约束优先于默认执行路由、专家路由和 Terra/Luna 协作。DSH 的峰谷、WorkBuddy DSF 交接和既有 HY4 预准入只在 DSH 路由及允许列表内生效。已显式选择的 Gemini/Claude 使用各自入口。路径拒绝或所选入口不可用时报告具体代码与入口，保留本次选择。
 
+新的托管订阅派发由根池和常驻运行时核对同一宿主上下文。`dispatch_caller` 记录实际证据。Codex 回合元数据确认 `gpt-6.2-sol` 和 `max` 时，可信的 Sol 根或 Astra 的直属 Sol 可以按所选路径派发。旧宿主只有直属父链证据时仍可沿原兼容路径派发，回执记录 `role: "unverified"`。明确的 Sol 根入口需要实际型号和档位证据。显式 Astra 直派使用已验证的根权限；已核实属于其他角色的调用者须使用各自授权路径。
+
 ## 会话设置与仅本次覆盖
 
 - 使用同一根池的 `dsh-root-pool` 与 `sol-coordinator` 共用经验证的根会话路径。调用 `get_dispatch_path({context})` 核对 `dispatch_path`、`path_source` 与 `hold_id`。`context` 为各服务实际宿主签发的引用，取得方法见 [Skill](../SKILL.md#获取根会话上下文)。

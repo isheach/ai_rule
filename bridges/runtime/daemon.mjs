@@ -1,77 +1,77 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { loadRuntimeConfig } from './config.mjs';
 import { createRuntimeHttp } from './http.mjs';
+import { createAntigravityQuotaReader, openAntigravityWindow } from './antigravity-window.mjs';
 import { installedBroker, openCodeBroker } from './broker.mjs';
-import { RuntimeStore } from './store.mjs';
+import { RuntimeError } from './store.mjs';
+import { openRuntimeStorage } from './storage.mjs';
 import { DshRuntime } from './runtime.mjs';
 import { RuntimeWorker } from './worker.mjs';
 import { ResponsesClient } from '../sol/responses.mjs';
 import { SolService } from '../sol/service.mjs';
 import { ProviderTasks } from '../provider/tasks.mjs';
 import { DispatchPaths } from '../dispatch/path-store.mjs';
+import { resolveContext } from '../pool/context.mjs';
+import { createWorkspacePolicy } from './workspaces.mjs';
+import { SESSION_RETENTION_INTERVAL_MS } from './session-retention.mjs';
 
-const primitives = /^[A-Za-z0-9_-]{43}$/;
-export const accessFile = config => path.join(config.stateDir, 'local-client.json');
+export { accessFile, readRuntimeToken } from './storage.mjs';
 
-function readAccess(config) {
-  const value = JSON.parse(fs.readFileSync(accessFile(config), 'utf8'));
-  if (value.schema !== 1 || !primitives.test(value.token) || value.port !== config.port || value.workspace_root !== config.workspaceRoot || value.pool_config !== config.poolFile) {
-    throw Error('Runtime state belongs to a different port or approved workspace.');
-  }
-  return value.token;
-}
-
-function localToken(config) {
-  fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32' && (fs.statSync(config.stateDir).mode & 0o077)) throw Error('The runtime state directory must be private to its owner.');
-  try { return readAccess(config); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const token = randomBytes(32).toString('base64url');
-  const temporary = path.join(config.stateDir, `.access-${randomBytes(12).toString('hex')}`);
+export async function startDaemon(config, { broker, worker, clock, installMigration, solBroker, providerTasks, sessionsRoot, readAntigravityQuota,
+  retentionIntervalMs = SESSION_RETENTION_INTERVAL_MS } = {}) {
+  const policy = config.central ? createWorkspacePolicy(config.central) : null;
+  const verifyAdmission = (identity, source) => {
+    const denied = () => new RuntimeError('DISPATCH_PATH_CALLER_DENIED', 'Use a current verified host context for this dispatch entry.', 403);
+    const registry = source === 'api' ? config.sol?.contextConfig : { ...config.pool, runtime_config: config.file };
+    if (!['api', 'subscription'].includes(source) || !registry || identity?.source !== source) throw denied();
+    let context;
+    try {
+      context = resolveContext({ config: registry, reference: identity.context_ref, sessionsRoot: sessionsRoot ?? config.central?.sessionsRoot, inspectCaller: true,
+        purpose: source === 'api' ? 'sol-coordinator' : 'dsh-root-pool', ...(clock ? { clock } : {}) });
+    } catch { throw denied(); }
+    if (context.rootId !== identity.scope || context.childId !== identity.session_id) throw denied();
+    return { scope: context.rootId, session_id: context.childId, source, allow_write: identity.allow_write !== false,
+      hostContext: context, role: context.caller.role };
+  };
+  const agyProxy = config.pool.providers?.gemini?.proxy ?? config.pool.providers?.['antigravity-claude']?.proxy;
+  const http = createRuntimeHttp({ port: config.port, clock, verifyAdmission, scoped: Boolean(policy),
+    launchAntigravity: () => openAntigravityWindow({ proxy: agyProxy }) });
   try {
-    fs.writeFileSync(temporary, JSON.stringify({ schema: 1, token, port: config.port,
-      workspace_root: config.workspaceRoot, pool_config: config.poolFile }) + '\n', { flag: 'wx', mode: 0o600 });
-    fs.linkSync(temporary, accessFile(config));
-    return token;
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    return readAccess(config);
-  } finally { fs.rmSync(temporary, { force: true }); }
-}
-
-export function readRuntimeToken(config) { return readAccess(config); }
-
-export async function startDaemon(config, { broker, worker, clock, installMigration, solBroker, providerTasks } = {}) {
-  const token = localToken(config);
-  const http = createRuntimeHttp({ port: config.port, rpcToken: token, clock });
-  await new Promise((resolve, reject) => {
-    http.server.once('error', reject);
-    http.server.listen({ host: '127.0.0.1', port: config.port, exclusive: true }, () => {
-      http.server.off('error', reject);
-      resolve();
+    await new Promise((resolve, reject) => {
+      http.server.once('error', reject);
+      http.server.listen({ host: '127.0.0.1', port: config.port, exclusive: true }, () => {
+        http.server.off('error', reject);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    await http.close();
+    throw error;
+  }
   let runtime;
   let sol;
   let providers;
   try {
+    const { token, store } = openRuntimeStorage(config);
     const executable = installedBroker();
-    const store = new RuntimeStore(config.stateDir);
     providers = providerTasks ?? new ProviderTasks({ stateDir: path.join(config.pool.pool_root, 'provider-tasks'), config: config.pool.providers,
       workspaceRoot: config.workspaceRoot, allowWrite: config.pool.allow_write });
+    const legacySolState = config.sol?.managedSourceSelection ? config.pool.legacy_sol_state_dir : config.sol?.stateDir;
     runtime = new DshRuntime({ store, workspaceRoot: config.workspaceRoot, allowWrite: config.pool.allow_write,
-      providers, paths: new DispatchPaths(config.pool, config.sol?.stateDir ?? config.pool.legacy_sol_state_dir),
+      providers, paths: new DispatchPaths(config.pool, legacySolState ?? config.pool.legacy_sol_state_dir),
+      readAntigravityQuota: readAntigravityQuota ?? createAntigravityQuotaReader({ proxy: agyProxy }),
       calendar: config.calendar, broker: broker ?? openCodeBroker(executable),
-      worker: worker ?? new RuntimeWorker(config, http.proxy, executable), ...(clock ? { clock } : {}) });
+      worker: worker ?? new RuntimeWorker(config, http.proxy, executable, { workspacePolicy: policy }), workspacePolicy: policy,
+      originalWorkspace: config.central?.legacyClient?.workspace_root,
+      ...(clock ? { clock } : {}) });
     if (installMigration) installMigration(runtime);
     if (config.sol) {
       const responses = new ResponsesClient({ config: config.sol, ...(solBroker ? { callBroker: solBroker } : {}) });
       sol = new SolService({ config: config.sol, responses, runtime });
+      if (config.sol.managedSourceSelection) runtime.attachSol(sol);
     }
-    http.attach(runtime, sol);
+    http.attach(runtime, sol, token);
   } catch (error) {
     await http.close();
     throw error;
@@ -80,11 +80,13 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
   const tick = () => { runtime.pollQuota(); runtime.emit('change'); };
   const poll = setInterval(tick, 5000);
   const readiness = setInterval(() => { void runtime.readiness().catch(() => {}); }, 60000);
+  runtime.checkSessionRetention();
+  const retention = setInterval(() => runtime.checkSessionRetention(), retentionIntervalMs);
   void runtime.readiness().catch(() => {});
   let closing;
   return { runtime, origin: http.origin, close() {
     closing ??= (async () => {
-      clearInterval(poll); clearInterval(readiness);
+      clearInterval(poll); clearInterval(readiness); clearInterval(retention);
       await sol?.close();
       await providers.close();
       await runtime.close();
@@ -103,7 +105,8 @@ if (invoked) {
     const daemon = await startDaemon(config, { installMigration: runtime => attachLegacyImporter(runtime, config) });
     for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => { void daemon.close().then(() => process.exit(0)); });
   } catch (error) {
-    if (error.code !== 'EADDRINUSE') process.stderr.write('Local runtime startup failed. Check the local configuration and service ownership.\n');
+    if (error instanceof RuntimeError) process.stderr.write(`${error.code}: ${error.message}\n`);
+    else if (error.code !== 'EADDRINUSE') process.stderr.write('Local runtime startup failed. Check the local configuration and service ownership.\n');
     process.exitCode = error.code === 'EADDRINUSE' ? 0 : 1;
   }
 }

@@ -31,6 +31,7 @@ namespace AiRule.Sol.Windows
         internal const int MaxGoReplyBytes = MaxGoResponseBytes * 2 + 4096;
         internal const int MaxOutputTokens = 64000;
         internal const int ApiTimeoutMs = 180000;
+        internal const int GoInferenceTimeoutMs = 15 * 60 * 1000;
         internal const int IoTimeoutMs = 5000;
         internal const int ConnectTimeoutMs = 2500;
         internal const int CallsPerHour = 24;
@@ -52,6 +53,7 @@ namespace AiRule.Sol.Windows
             { "OPENCODE_GO_VERSION_CONFLICT", 409 }, { "OPENCODE_GO_CREDENTIAL_MISSING", 404 },
             { "OPENCODE_GO_CREDENTIAL_INVALID", 401 }, { "OPENCODE_GO_UPSTREAM_UNAVAILABLE", 502 },
             { "OPENCODE_GO_UPSTREAM_UNKNOWN", 502 }, { "OPENCODE_GO_UPSTREAM_REDIRECT", 502 },
+            { "OPENCODE_GO_LOCAL_TIMEOUT", 504 }, { "OPENCODE_GO_RESPONSE_INVALID", 502 },
             { "OPENCODE_GO_UPSTREAM_RATE_LIMITED", 429 }, { "OPENCODE_GO_UPSTREAM_REJECTED", 400 }
         };
 
@@ -280,6 +282,12 @@ namespace AiRule.Sol.Windows
         private static readonly string[] SolTools = { "confirm_sol_api", "delegate_work", "delegate_peer", "finish_coordination" };
         private static readonly string[] TerraTools = { "confirm_terra_api", "terra_action", "finish_terra", "delegate_work", "finish_coordination" };
         private static readonly string[] LunaTools = { "confirm_luna_api", "delegate_work", "finish_coordination" };
+        // Policies written by the Luna experiment monitor keep their original role and tool boundaries.
+        private static readonly string[] LegacySolTools = { "confirm_sol_api", "delegate_work", "finish_coordination" };
+        private static readonly string[] LegacyTerraTools = { "confirm_terra_api", "terra_action", "finish_terra" };
+        private static readonly string[] MonitorTools = { "report_experiment_status" };
+        private static readonly object[] MonitorStates = { "idle", "running", "completed", "failed", "attention" };
+        internal const string MonitorInstruction = "Read the experiment counters. Report failed if failures exist, attention if a running heartbeat is older than 300 seconds, running if active, completed if all planned jobs completed, otherwise idle. Never request any action.";
         internal const string TerraModel = "gpt-6.1-terra";
         internal const string TerraEffort = "max";
         internal const string LunaModel = "gpt-6-luna";
@@ -291,6 +299,8 @@ namespace AiRule.Sol.Windows
         internal string Organization { get; private set; }
         internal bool TerraEnabled { get; private set; }
         internal bool LunaEnabled { get; private set; }
+        internal bool MonitorEnabled { get; private set; }
+        private bool LegacyMonitorPolicy { get; set; }
         internal int RequestsPerHour { get; private set; }
 
         internal static Policy Load(byte[] json)
@@ -298,7 +308,7 @@ namespace AiRule.Sol.Windows
             if (json.Length > 4096) throw new InvalidDataException();
             var value = Protocol.Parse(json);
             Protocol.Fields(value, new[] { "caller_sid", "model", "reasoning_effort" },
-                "project", "organization", "allow_terra_api", "allow_luna_api", "requests_per_hour");
+                "project", "organization", "allow_terra_api", "allow_luna_api", "allow_luna_monitor", "requests_per_hour");
             var sid = new SecurityIdentifier((string)value["caller_sid"]);
             string model = value["model"] as string;
             string effort = value["reasoning_effort"] as string;
@@ -306,9 +316,11 @@ namespace AiRule.Sol.Windows
                 model == null || !ModelPattern.IsMatch(model) || !Efforts.Contains(effort)) throw new InvalidDataException();
             bool terraEnabled = Enabled(value, "allow_terra_api");
             bool lunaEnabled = Enabled(value, "allow_luna_api");
+            bool monitorEnabled = Enabled(value, "allow_luna_monitor");
             // A model may select only one role's tool policy.
             if ((terraEnabled && TerraModel.Equals(model, StringComparison.Ordinal)) ||
-                (lunaEnabled && LunaModel.Equals(model, StringComparison.Ordinal))) throw new InvalidDataException();
+                ((lunaEnabled || monitorEnabled) && LunaModel.Equals(model, StringComparison.Ordinal)) ||
+                (monitorEnabled && (!terraEnabled || lunaEnabled))) throw new InvalidDataException();
             int requestsPerHour = Protocol.CallsPerHour;
             if (value.ContainsKey("requests_per_hour"))
             {
@@ -318,6 +330,7 @@ namespace AiRule.Sol.Windows
                 requestsPerHour = (int)quota;
             }
             return new Policy { Caller = sid, Model = model, Effort = effort, TerraEnabled = terraEnabled, LunaEnabled = lunaEnabled,
+                MonitorEnabled = monitorEnabled, LegacyMonitorPolicy = value.ContainsKey("allow_luna_monitor") && !lunaEnabled,
                 RequestsPerHour = requestsPerHour, Project = Header(value, "project"), Organization = Header(value, "organization") };
         }
 
@@ -351,20 +364,20 @@ namespace AiRule.Sol.Windows
                 { "api_timeout_ms", Protocol.ApiTimeoutMs }
             };
             // Policy capability only. The top-level ready flag remains the runtime credential check.
-            status.Add("sol_tools", SolTools.ToArray());
+            if (!LegacyMonitorPolicy) status.Add("sol_tools", SolTools.ToArray());
             if (TerraEnabled)
             {
                 status.Add("terra_enabled", true);
                 status.Add("terra_model", TerraModel);
                 status.Add("terra_reasoning_effort", TerraEffort);
-                status.Add("terra_tools", TerraTools.ToArray());
+                status.Add("terra_tools", (LegacyMonitorPolicy ? LegacyTerraTools : TerraTools).ToArray());
             }
-            if (LunaEnabled)
+            if (LunaEnabled || MonitorEnabled)
             {
-                status.Add("luna_enabled", true);
+                status.Add(MonitorEnabled ? "luna_monitor_enabled" : "luna_enabled", true);
                 status.Add("luna_model", LunaModel);
                 status.Add("luna_reasoning_effort", LunaEffort);
-                status.Add("luna_tools", LunaTools.ToArray());
+                status.Add("luna_tools", (MonitorEnabled ? MonitorTools : LunaTools).ToArray());
             }
             return status;
         }
@@ -381,8 +394,10 @@ namespace AiRule.Sol.Windows
             bool sol = Model.Equals(model);
             bool terra = TerraEnabled && TerraModel.Equals(model, StringComparison.Ordinal);
             bool luna = LunaEnabled && LunaModel.Equals(model, StringComparison.Ordinal);
-            string[] allowedTools = sol ? SolTools : terra ? TerraTools : luna ? LunaTools : null;
-            string effort = sol ? Effort : terra ? TerraEffort : luna ? LunaEffort : null;
+            bool monitor = MonitorEnabled && LunaModel.Equals(model, StringComparison.Ordinal);
+            string[] allowedTools = sol ? (LegacyMonitorPolicy ? LegacySolTools : SolTools) :
+                terra ? (LegacyMonitorPolicy ? LegacyTerraTools : TerraTools) : luna ? LunaTools : monitor ? MonitorTools : null;
+            string effort = sol ? Effort : terra ? TerraEffort : luna || monitor ? LunaEffort : null;
             if (allowedTools == null || !effort.Equals(reasoning["effort"]) || !false.Equals(body["store"]) ||
                 !false.Equals(body["parallel_tool_calls"]) || !"required".Equals(body["tool_choice"]) ||
                 include.Length != 1 || !"reasoning.encrypted_content".Equals(include[0]) || !(body["max_output_tokens"] is int))
@@ -394,16 +409,48 @@ namespace AiRule.Sol.Windows
             var names = new HashSet<string>(StringComparer.Ordinal);
             if (tools.Length == 0 || tools.Length > allowedTools.Length) throw new InvalidDataException();
             foreach (object tool in tools)
-                if (!names.Add(ValidateTool(Protocol.Object(tool), allowedTools))) throw new InvalidDataException();
+            {
+                var definition = Protocol.Object(tool);
+                if (!names.Add(ValidateTool(definition, allowedTools))) throw new InvalidDataException();
+                if (monitor) ValidateMonitorTool(definition);
+            }
 
             // The bridge uses text messages and replays Responses output while carrying forward encrypted reasoning.
             // These types have no built-in tools, file handles or URL-backed inputs.
             object[] input = Protocol.Array(body["input"]);
             if (input.Length == 0 || input.Length > 256) throw new InvalidDataException();
+            if (monitor) ValidateMonitorInput(input, tokens);
             foreach (object item in input) ValidateInput(Protocol.Object(item), allowedTools);
             byte[] normalized = Protocol.Encode(body);
             if (normalized.Length > Protocol.MaxInputBytes) throw new BodyTooLargeException();
             return normalized;
+        }
+
+        private static void ValidateMonitorTool(Dictionary<string, object> tool)
+        {
+            var properties = Protocol.Object(Protocol.Object(tool["parameters"])["properties"]);
+            if (properties.Count != 1 || !properties.ContainsKey("state")) throw new InvalidDataException();
+            var field = Protocol.Object(properties["state"]);
+            if (!field.ContainsKey("enum") || !Protocol.Array(field["enum"]).SequenceEqual(MonitorStates))
+                throw new InvalidDataException();
+        }
+
+        private static void ValidateMonitorInput(object[] input, int tokens)
+        {
+            if (tokens > 2048 || input.Length != 2) throw new InvalidDataException();
+            var instruction = Protocol.Object(input[0]);
+            var snapshot = Protocol.Object(input[1]);
+            Protocol.Fields(instruction, new[] { "role", "content" });
+            Protocol.Fields(snapshot, new[] { "role", "content" });
+            string source = snapshot["content"] as string;
+            if (!"developer".Equals(instruction["role"]) || !MonitorInstruction.Equals(instruction["content"]) ||
+                !"user".Equals(snapshot["role"]) || source == null || source.Length > 512) throw new InvalidDataException();
+            var counters = Protocol.Parse(Protocol.Utf8.GetBytes(source));
+            Protocol.Fields(counters, new[] { "running", "completed", "failed", "total", "elapsed_seconds", "heartbeat_age_seconds" });
+            foreach (object number in counters.Values)
+                if (!(number is int) || (int)number < 0 || (int)number > 31536000) throw new InvalidDataException();
+            if ((int)counters["running"] + (int)counters["completed"] + (int)counters["failed"] > (int)counters["total"])
+                throw new InvalidDataException();
         }
 
         private static string ValidateTool(Dictionary<string, object> tool, string[] allowedTools)

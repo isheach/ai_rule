@@ -7,6 +7,8 @@ import path from 'node:path';
 import { loadPoolConfig, PoolService } from './service.mjs';
 import { loadSchedule, selectScheduleMode } from '../dsh/schedule.mjs';
 import { resolveRootChain } from './host.mjs';
+import { issueContext, resolveContext } from './context.mjs';
+import { authorizeDispatchCaller } from '../dispatch/path.mjs';
 import { discoverDsh, redact } from '../dsh/core.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS } from '../task-lifecycle.mjs';
 import { RuntimeClient } from '../runtime/client.mjs';
@@ -52,8 +54,13 @@ try {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.workBuddyContinuationKey !== undefined ? { workBuddyContinuationKey: input.workBuddyContinuationKey } : {})
     };
-    if (!runtime) result = await service.run(resolved.rootChatId, task);
-    else {
+    const reference = issueContext({ config }).context_ref;
+    if (!runtime) {
+      const context = resolveContext({ config, reference, inspectCaller: true });
+      const choice = service.paths.resolve(context.rootId, {}, context.childId);
+      result = await service.run(resolved.rootChatId, task, null, choice, authorizeDispatchCaller(choice, context));
+    } else {
+      actor.context_ref = reference;
       result = await runtime.call('submit', actor, task);
       const deadline = Date.now() + task.timeoutMs + 5000;
       while ((LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline) {
@@ -74,7 +81,9 @@ try {
   const receipt = result.receipt ?? null;
   process.stdout.write(JSON.stringify({
     task_id: result.task_id, status: result.status, backend: result.backend,
-    ...(result.dsf_id ? { dsf_id: result.dsf_id, controller_epoch: result.controller_epoch } : {}),
+    ...(result.dsf_id ? { dsf_id: result.dsf_id, controller_epoch: result.controller_epoch,
+      admitted_controller_epoch: result.admitted_controller_epoch } : {}),
+    ...(result.dispatch_caller ? { dispatch_caller: result.dispatch_caller } : {}),
     receipt_path: receipt?.receipt_path ?? null, answer: receipt?.answer ?? result.workbuddy_dispatch?.answer ?? null,
     ...(result.workbuddy_dispatch ? { admission_state: result.admission_state, workbuddy_dispatch: result.workbuddy_dispatch } : {}),
     ...(input.action === 'set-schedule' ? { schedule: result.schedule } : {})

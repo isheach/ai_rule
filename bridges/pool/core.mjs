@@ -16,10 +16,37 @@ const positiveInt = (value, name) => {
   if (!Number.isSafeInteger(value) || value < 1) throw Error(`${name} must be a positive integer`);
   return value;
 };
-const isInside = (base, value) => {
-  const rel = path.relative(base, value);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-};
+const samePath = (left, right) => path.relative(left, right) === '';
+
+function directoryInfo(directory) {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('pooled runtime must be a real directory in its owning root');
+  return stat;
+}
+
+function sameDirectory(left, right) {
+  if (samePath(left, right)) return true;
+  if (process.platform !== 'win32') return false;
+  const first = directoryInfo(left), second = directoryInfo(right);
+  return first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
+}
+
+function managedChild(parent, name) {
+  const expected = path.join(parent, name);
+  directoryInfo(expected);
+  const actual = real(expected);
+  const actualParent = path.dirname(actual);
+  // Windows can report different names for the same parent directory. Check
+  // physical identity while keeping the exact owned child name and rejecting links.
+  if (!samePath(actual, path.join(actualParent, name)) || !sameDirectory(parent, actualParent)) {
+    throw Error('pooled runtime must be a real directory in its owning root');
+  }
+  return actual;
+}
+
+function managedDirectory(root, parts) {
+  return parts.reduce(managedChild, root);
+}
 const safeNow = clock => {
   const value = clock();
   const date = value instanceof Date ? value : new Date(value);
@@ -89,16 +116,23 @@ export class RootPool {
         || !Number.isInteger(binding.ordinal) || binding.ordinal < 1 || !Number.isInteger(binding.generation)
         || typeof binding.lease_id !== 'string' || binding.lease_id.length < 20
         || typeof binding.runtime_path !== 'string' || !path.isAbsolute(binding.runtime_path)
-        || path.resolve(binding.runtime_path).toLowerCase() !== path.resolve(expectedRuntime).toLowerCase()
-        || !fs.existsSync(binding.runtime_path)
         || (binding.dsh_instance !== undefined && binding.dsh_instance !== poolInstanceName(rootId, worker))
         || !Number.isInteger(binding.task_revision ?? 0) || (binding.task_revision ?? 0) < 0) {
         throw Error('pool state contains an invalid binding; refusing destructive recovery');
       }
-      const realRuntime = real(binding.runtime_path);
-      if (fs.lstatSync(binding.runtime_path).isSymbolicLink() || !isInside(this.root, realRuntime)
-        || !isInside(this.rootPath(rootId), realRuntime)) {
-        throw Error('pool state runtime escaped the pool root; refusing destructive recovery');
+      try {
+        const owned = this.verifiedDirectory(expectedRuntime);
+        const recorded = path.resolve(binding.runtime_path);
+        if (!samePath(recorded, expectedRuntime)) {
+          const parts = path.relative(this.root, expectedRuntime).split(path.sep);
+          const recordedRoot = parts.reduce(parent => path.dirname(parent), recorded);
+          if (process.platform !== 'win32' || !samePath(recorded, path.join(recordedRoot, ...parts))
+            || !sameDirectory(this.root, recordedRoot) || !sameDirectory(owned, managedDirectory(recordedRoot, parts))) {
+            throw Error('recorded runtime belongs to a different pool directory');
+          }
+        }
+      } catch {
+        throw Error('pool state contains an invalid binding; refusing destructive recovery');
       }
     }
     // Policy is persisted with the bindings. A second process with a different
@@ -148,12 +182,16 @@ export class RootPool {
     const base = this.rootPath(rootId);
     return worker === 1 ? base : path.join(base, 'workers', String(worker));
   }
-  _ensureDirectory(dir, parent) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (fs.lstatSync(dir).isSymbolicLink() || !fs.statSync(dir).isDirectory()
-      || !isInside(real(parent), real(dir))) {
+  verifiedDirectory(directory) {
+    const relative = path.relative(this.root, directory);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       throw Error('pooled runtime must be a real directory in its owning root');
     }
+    return managedDirectory(this.root, relative.split(path.sep));
+  }
+  _ensureDirectory(dir, parent) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    managedChild(parent, path.basename(dir));
   }
   // Every root directory contains three disjoint backends. No directory is a
   // link; an existing link/alias fails closed instead of escaping the pool.

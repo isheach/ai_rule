@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { redact } from '../dsh/core.mjs';
-import { PROVIDER_SESSION_ID, sameProviderPath } from './config.mjs';
+import { PROVIDER_SESSION_ID, sameProviderPath, usesAntigravity } from './config.mjs';
 
 const maxLineBytes = 2 * 1024 * 1024;
 const geminiUsage = ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'];
@@ -8,6 +9,14 @@ const approval = /(?:permission (?:denied|required|refused|requested|not granted
 const authorization = /(?:authentication required|not logged in|login required|please (?:sign|log) in|run (?:`|"|')?\/login|invalid api key|unauthorized.*(?:credential|provider|auth))/i;
 const badModel = /(?:invalid model selection|unknown model|model .*not recognized|model .*not available|model.*does not exist)/i;
 const displayedModel = /^[A-Za-z0-9][A-Za-z0-9 ._:/()-]{0,119}$/;
+
+function verifiedInitTools(tools, launch) {
+  if (!Array.isArray(tools) || tools.some(name => typeof name !== 'string')) return false;
+  if (tools.every(name => launch.tools.includes(name))) return true;
+  if (!launch.registeredToolsHash || tools.length > 100) return false;
+  const fingerprint = createHash('sha256').update(JSON.stringify([...tools].sort())).digest('hex');
+  return fingerprint === launch.registeredToolsHash;
+}
 
 export function sanitizeProviderText(text) {
   return redact(text)
@@ -111,9 +120,9 @@ export class ProviderStream {
   }
 
   init(value, sessionId, expectedMode) {
-    if (this.initialized || !value || !sameProviderPath(value.cwd, this.task.cwd) || !Array.isArray(value.tools)
-      || value.tools.some(tool => !this.launch.tools.includes(tool))) return this.forbid();
-    if (this.task.backend === 'gemini' && (value.agent !== this.launch.agent || value.permission_mode !== expectedMode
+    if (this.initialized || !value || !sameProviderPath(value.cwd, this.task.cwd)
+      || !verifiedInitTools(value.tools, this.launch)) return this.forbid();
+    if (usesAntigravity(this.task.backend) && (value.agent !== this.launch.agent || value.permission_mode !== expectedMode
       || !this.launch.tools.every(tool => value.tools.includes(tool)) || value.model !== this.launch.model)) return this.forbid();
     if (this.task.backend === 'claude' && ((value.permissionMode != null && value.permissionMode !== expectedMode)
       || (Array.isArray(value.mcp_servers) && value.mcp_servers.length > 0))) return this.forbid();
@@ -134,17 +143,20 @@ export class ProviderStream {
     let event;
     try { event = JSON.parse(line); } catch { this.malformed = true; return; }
     if (!event || typeof event !== 'object' || Array.isArray(event)) { this.malformed = true; return; }
-    if (this.task.backend === 'gemini') this.gemini(event);
+    if (usesAntigravity(this.task.backend)) this.gemini(event);
     else this.claude(event);
   }
 
   gemini(event) {
-    if (event.event === 'init') this.init(event.init, event.conversation_id, 'request-review');
+    if (event.event === 'init') this.init(event.init, event.conversation_id, this.launch.permissionMode ?? 'request-review');
     if (event.event === 'step_update') {
       const step = event.step_update;
       if (step?.subagent_info) return this.forbid();
+      const name = step?.tool_name ?? step?.tool_info?.name;
+      if (this.launch.permissionMode === 'strict' && step?.step_type === 'tool' && typeof name === 'string'
+        && !this.launch.tools.includes(name)) return this.forbid();
       if (step?.step_type === 'tool' && step.state === 'DONE') {
-        this.tool(step.tool_name ?? step.tool_info?.name);
+        this.tool(name);
         const error = step.tool_info?.error;
         if (error) {
           this.toolErrors += 1;
