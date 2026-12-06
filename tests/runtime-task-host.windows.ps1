@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+param([switch]$NoInteractiveTaskLaunch)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $base = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -13,19 +14,28 @@ $installer = Join-Path $repo 'scripts\install-runtime.ps1'
 $stopper = Join-Path $repo 'scripts\stop-runtime-task.ps1'
 $desktopInstaller = Join-Path $repo 'scripts\install-desktop-launcher.ps1'
 $textWorkerInstaller = Join-Path $repo 'scripts\install-antigravity-text-worker.ps1'
+$directHosts = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
 
-function Wait-For([scriptblock]$Condition) {
+function Wait-For([scriptblock]$Condition, [string]$Label = 'transition') {
     foreach ($i in 1..60) {
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 150
     }
-    throw 'Timed out waiting for the isolated DSH task to transition.'
+    $states = ($directHosts | ForEach-Object { if ($_.HasExited) { $_.ExitCode } else { 'running' } }) -join ','
+    throw "Timed out waiting for isolated DSH $Label. Direct hosts: $states"
 }
 
 function Read-Child {
     try { $pings = & $node $probe $client $runtime 'ping' 2>$null } catch { return }
     if ($LASTEXITCODE -ne 0) { return }
     return ($pings | ConvertFrom-Json).pid
+}
+
+function Start-DirectHost {
+    $arguments = '"{0}" "{1}" "{2}"' -f $node,$daemon,$runtime
+    $hostProcess = Start-Process -FilePath $hostExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    $directHosts.Add($hostProcess)
+    return $hostProcess
 }
 
 function Assert-Background([int]$ChildId) {
@@ -91,12 +101,18 @@ console.log(JSON.stringify(await (process.argv[4] === 'start' ? client.start() :
         throw 'The installed fixture task is not demand-only under the native host.'
     }
     if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Ready') { throw 'Fresh install started the test before invoking the desktop entry.' }
-    $launch = Start-Process -FilePath $shortcut.TargetPath -ArgumentList ($shortcut.Arguments + ' --probe') -WindowStyle Hidden -Wait -PassThru
-    if ($launch.ExitCode -ne 0) { throw 'The configured desktop launcher could not cold-start and authenticate.' }
+    # A disposable CI account may have no interactive Windows session for Task Scheduler.
+    if ($NoInteractiveTaskLaunch) { $firstDirect = Start-DirectHost; Wait-For { Read-Child } 'initial authenticated direct startup' }
+    $trace = Join-Path $scratch 'desktop.stderr'
+    $launch = Start-Process -FilePath $shortcut.TargetPath -ArgumentList ($shortcut.Arguments + ' --probe') -WindowStyle Hidden -Wait -PassThru -RedirectStandardError $trace
+    if ($launch.ExitCode -ne 0) { throw ('The configured desktop launcher could not cold-start and authenticate: ' + (Get-Content -LiteralPath $trace -Raw)) }
     Wait-For { Read-Child }
     $first = Read-Child
     $firstHost = Assert-Background $first
-    Start-ScheduledTask -TaskName $taskName
+    if ($NoInteractiveTaskLaunch) {
+        $duplicate = Start-DirectHost
+        if (!$duplicate.WaitForExit(8000) -or $duplicate.ExitCode -ne 0) { throw 'Duplicate isolated host did not yield the port.' }
+    } else { Start-ScheduledTask -TaskName $taskName }
     if ((Read-Child) -ne $first -or (Assert-Background $first) -ne $firstHost) { throw 'Duplicate demand start changed the runtime.' }
     $dry = & $stopper -RuntimeConfig $runtime -ExpectedPid $first -VerifyOnly
     if (!$dry.verified -or $dry.stopRequested -or (Read-Child) -ne $first) { throw 'Dry checking the stop channel affected the live child.' }
@@ -104,7 +120,8 @@ console.log(JSON.stringify(await (process.argv[4] === 'start' ? client.start() :
     if (!$stop.stopRequested -or $stop.supervisorPid -ne $firstHost) { throw 'The authorized graceful stop event was not accepted.' }
     Wait-For { !(Get-Process -Id $first -ErrorAction SilentlyContinue) -and !(Get-Process -Id $firstHost -ErrorAction SilentlyContinue) -and
         (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready' }
-    if ((Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult -ne 0) { throw 'The graceful runtime exit did not propagate success.' }
+    $exit = if ($NoInteractiveTaskLaunch) { $firstDirect.ExitCode } else { (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult }
+    if ($exit -ne 0) { throw 'The graceful runtime exit did not propagate success.' }
     # Reproduce the previous public task action while stopped; never launch a visible legacy console.
     $old = New-ScheduledTaskAction -Execute $node -Argument ('"{0}" --config "{1}"' -f $daemon,$runtime) -WorkingDirectory $workspace
     Set-ScheduledTask -TaskName $taskName -Action $old | Out-Null
@@ -114,19 +131,28 @@ console.log(JSON.stringify(await (process.argv[4] === 'start' ? client.start() :
         (Get-FileHash -LiteralPath $backup).Hash -cne $checkpointHash) { throw 'Legacy upgrade changed protected data or missed the new host.' }
     [IO.File]::Move($tokenFile, (Join-Path $scratch 'local-client.before'))
     [IO.File]::Move($stateFile, (Join-Path $scratch 'state.before'))
-    $second = (& $node $probe $client $runtime 'start' | ConvertFrom-Json).pid
-    if ($LASTEXITCODE -ne 0 -or $second -eq $first -or (Get-FileHash -LiteralPath $tokenFile).Hash -cne $identity -or
+    if ($NoInteractiveTaskLaunch) {
+        $null = Start-DirectHost
+        Wait-For { Read-Child }
+        $second = Read-Child
+    } else { $second = (& $node $probe $client $runtime 'start' | ConvertFrom-Json).pid }
+    if (!$second -or $second -eq $first -or (Get-FileHash -LiteralPath $tokenFile).Hash -cne $identity -or
         (Get-FileHash -LiteralPath $stateFile).Hash -cne (Get-FileHash -LiteralPath (Join-Path $scratch 'state.before')).Hash) {
         throw 'Demand startup did not recover the original isolated pair.'
     }
     $secondHost = Assert-Background $second
-    Stop-ScheduledTask -TaskName $taskName
+    if ($NoInteractiveTaskLaunch) { Stop-Process -Id $secondHost } else { Stop-ScheduledTask -TaskName $taskName }
     Wait-For { !(Get-Process -Id $second -ErrorAction SilentlyContinue) -and !(Get-Process -Id $secondHost -ErrorAction SilentlyContinue) -and
         @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -eq 0 }
     [ordered]@{nativeNoWindows=$true;authenticated=$true;duplicateStartIgnored=$true;gracefulExit=$true;readOnlyStopChannelCheck=$true;
-        cleanProtectedInstall=$true;desktopColdStart=$true;idempotentWorkerProfileAndShortcut=$true;legacyActionUpgrade=$true;
-        pairedRecoveryWithSameIdentity=$true;taskStopLeavesNoChild=$true} | ConvertTo-Json
+        cleanProtectedInstall=$true;registeredInteractiveTask=$true;desktopColdStart=!$NoInteractiveTaskLaunch;desktopAuthenticated=$true;
+        idempotentWorkerProfileAndShortcut=$true;legacyActionUpgrade=$true;pairedRecoveryWithSameIdentity=$true;hostStopLeavesNoChild=$true;
+        usedInteractiveTaskLaunch=!$NoInteractiveTaskLaunch} | ConvertTo-Json
 } finally {
+    foreach ($fixtureHost in $directHosts) {
+        if (!$fixtureHost.HasExited) { $fixtureHost.Kill(); $null = $fixtureHost.WaitForExit(3000) }
+        $fixtureHost.Dispose()
+    }
     if ($installed) {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
