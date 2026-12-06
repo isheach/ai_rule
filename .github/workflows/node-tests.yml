@@ -36,7 +36,8 @@ jobs:
       - name: Verify the native D tray and same-window reconnection
         if: matrix.os == 'windows-latest' && matrix.node == 22
         timeout-minutes: 4
-        run: node tests/desktop-tray.windows.mjs
+        # GitHub-hosted Windows can disable the browser inspector. Keep the native and authenticated WebView lifecycle checks.
+        run: node tests/desktop-tray.windows.mjs --without-inspector
       - name: Verify Windows broker service and cross-account access offline
         if: matrix.os == 'windows-latest' && matrix.node == 22
         shell: powershell

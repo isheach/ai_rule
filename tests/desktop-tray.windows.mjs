@@ -19,7 +19,9 @@ const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'dsh-
 const workspace = path.join(root, 'project'), state = path.join(root, 'state');
 fs.mkdirSync(workspace); fs.mkdirSync(state);
 const runtimePath = path.join(root, 'runtime.json'), pool = path.join(root, 'pool.json');
-const exe = process.argv[2] ? path.resolve(process.argv[2]) : file('../dist/DSH Console.exe'), probe = path.join(root, 'probe.exe');
+const inspectBrowser = !process.argv.includes('--without-inspector');
+const [binary] = process.argv.slice(2).filter(arg => arg !== '--without-inspector');
+const exe = binary ? path.resolve(binary) : file('../dist/DSH Console.exe'), probe = path.join(root, 'probe.exe');
 const key = randomBytes(32).toString('base64url');
 const runtime = new EventEmitter();
 let ticks = 0, geminiState = 'running', archived = true;
@@ -84,11 +86,20 @@ let inspectorPort;
 function launch(args) {
   return spawn(exe,args,{ cwd:root, stdio:'ignore', windowsHide:args.includes('--tray'),
     env:{ ...process.env, WEBVIEW2_USER_DATA_FOLDER:path.join(root,'webview'),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+inspectorPort+' --remote-debugging-address=127.0.0.1' } });
+      ...(inspectBrowser ? { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+inspectorPort+' --remote-debugging-address=127.0.0.1' } : {}) } });
 }
 async function checkFilters(port) {
-  const targets = await (await fetch('http://127.0.0.1:'+inspectorPort+'/json/list')).json();
-  const target = targets.find(item => item.type === 'page' && item.url.startsWith('http://127.0.0.1:'+port+'/?desktop=1'));
+  const deadline = Date.now() + 8000;
+  let target;
+  while (!target && Date.now() < deadline) {
+    try {
+      const reply = await fetch('http://127.0.0.1:'+inspectorPort+'/json/list', { signal: AbortSignal.timeout(1000) });
+      if (reply.ok) target = (await reply.json()).find(item => item.type === 'page' && item.url.startsWith('http://127.0.0.1:'+port+'/?desktop=1'));
+    } catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED' && error.name !== 'TimeoutError') throw error;
+    }
+    if (!target) await delay(150);
+  }
   assert.ok(target, 'the isolated test panel must be the inspected page');
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await once(socket,'open');
@@ -149,9 +160,11 @@ async function again() {
 try {
   const compiler = path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
   execFileSync(compiler,['/nologo','/codepage:65001','/out:'+probe,file('desktop-window-probe.cs')],{windowsHide:true});
-  const probePort = net.createServer();
-  probePort.listen(0,'127.0.0.1'); await once(probePort,'listening'); inspectorPort=probePort.address().port;
-  await new Promise(resolve=>probePort.close(resolve));
+  if (inspectBrowser) {
+    const probePort = net.createServer();
+    probePort.listen(0,'127.0.0.1'); await once(probePort,'listening'); inspectorPort=probePort.address().port;
+    await new Promise(resolve=>probePort.close(resolve));
+  }
   const port = await listen(0);
   fs.writeFileSync(pool,JSON.stringify({pool_root:path.join(root,'pool'),workspace_root:workspace,dsh_entry:file('mock-dsh.mjs'),schedule_config:file('../config/offpeak.schedule.json'),runtime_config:runtimePath}));
   fs.writeFileSync(runtimePath,JSON.stringify({state_dir:state,pool_config:pool,port}));
@@ -171,7 +184,7 @@ try {
   await again();
   await until('recover a reachable title bar on the same window',visibleOnMonitor);
   assert.deepEqual(windows('geometry')[0].slice(4),originalBounds);
-  await checkFilters(port);
+  if (inspectBrowser) await checkFilters(port);
   windows('close');await until('close to tray',()=>windows().length===1 && windows()[0][1]===0);
   await again();await until('reopen on a monitor',visibleOnMonitor);
   windows('minimize');await until('minimize to tray',()=>windows()[0]?.[1]===0);
@@ -187,7 +200,7 @@ try {
   await listen(port);
   await until('same-window reconnection after outage',()=>log.exchanges>oldTickets && log.streams>oldStreams);
   assert.ok(ticks>before && windows().length===1 && windows()[0][0]===firstHandle);
-  assert.equal(log.mutations,1);
+  assert.equal(log.mutations, inspectBrowser ? 1 : 0);
   const activeApi = api;
   const beforeQuit = ticks;
   windows('quit-hidden');
@@ -199,7 +212,7 @@ try {
   assert.ok(ticks>beforeQuit, 'the same background runtime kept publishing after tray exit');
   console.log(JSON.stringify({realWebView:true,singleInstance:true,closeToTray:true,minimizeToTray:true,
     recoveredOffscreenBounds:true,restoredMinimizedBounds:true,expiredSessionRenewed:true,recoveredAfterOutage:true,sameWindow:true,simulationKeptRunning:true,
-    explicitExitKeptRuntime:true,filtersSearchAndLiveCounts:true,archivedViewAndRestore:true,...log}));
+    explicitExitKeptRuntime:true,filtersSearchAndLiveCounts:inspectBrowser,archivedViewAndRestore:inspectBrowser,...log}));
 } finally {
   clearInterval(pulse);
   if(primary?.exitCode===null){
