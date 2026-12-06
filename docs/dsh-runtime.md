@@ -2,7 +2,7 @@
 
 在另一台电脑部署当前 Windows 用户共用的入口时，从 [给 AI 的 Windows 安装指南](windows-framework-install.md) 开始。
 
-订阅 Sol 的 `dsh-root-pool` 与受保护 API Sol 的 `sol-coordinator` 可以共用一个本机调度域。逻辑 DSF、名称、账号和任务回执保存在同一个运行时。已接入的 MCP 可通过 Windows 计划任务按需启动普通用户的 Node 进程。桌面托盘连接已经运行的服务。关闭窗口会收进托盘，选择「退出面板」会结束面板，后台服务和原任务继续运行。
+订阅 Sol 的 `dsh-root-pool` 与受保护 API Sol 的 `sol-coordinator` 可以共用一个本机调度域。逻辑 DSF、名称、账号和任务回执保存在同一个运行时。已接入的 MCP 可通过 Windows 计划任务按需启动普通用户的后台服务。计划任务使用隐藏控制台的专用宿主。正式桌面快捷方式可按需启动同一服务，桌面托盘在断线后自动接回。关闭窗口会收进托盘，选择「退出面板」会结束面板，后台服务和原任务继续运行。
 
 ## Windows 桌面控制台
 
@@ -32,6 +32,8 @@ node $runtime console --config $config
 ```
 
 用本机浏览器打开命令给出的两分钟一次性链接。控制台可独立弹出，活动与闲置会话共用一个列表滚动区。窄窗口可在「会话」和「设置与额度」间切换。控制台使用本机管理会话。添加凭据时，先在 OpenCode Console 关闭该订阅的 Extra Usage，再在 OpenCode Go 表单输入密钥。额度探测使用只读 Usage API。 [OpenCode Go 额度和 Extra Usage](https://opencode.ai/docs/console/go/)
+
+维护时先用本地认证状态确认任务已结束及当前运行时 PID。用 `scripts\stop-runtime-task.ps1 -RuntimeConfig $config -ExpectedPid <PID>` 请求优雅退出。加 `-VerifyOnly` 可验证停机通道。计划任务回到「就绪」后可安装升级，再通过相同入口启动。
 
 ## 迁移与切换
 

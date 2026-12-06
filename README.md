@@ -18,7 +18,7 @@
 
 ## 常驻运行时和控制台
 
-[给 AI 的 Windows 安装指南](docs/windows-framework-install.md) 提供当前 Windows 用户的跨项目共用安装、升级和只读验收步骤。控制台支持断线重连，后台每分钟检查已确认结束的执行会话，闲置满七天后归档并保留历史。[运行时说明和旧版迁移](docs/dsh-runtime.md)
+[给 AI 的 Windows 安装指南](docs/windows-framework-install.md) 提供从 GitHub 固定提交安装共用 DSH 的命令。可在目标电脑构建 D 托盘、反重力额度读取器和无窗口的后台宿主，创建桌面启动入口，并验证旧版本升级与数据恢复。控制台会断线重连，已确认结束且闲置满七天的执行会话会归档并保留历史。[运行时说明和旧版迁移](docs/dsh-runtime.md)
 
 ## Windows 安装
 

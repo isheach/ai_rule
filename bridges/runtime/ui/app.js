@@ -186,7 +186,9 @@
     const windows = Object.entries(windowNames).map(([key, label]) => quotaWindow(label, usage[key])).join('');
     const meta = [present(account.pool_id) ? `池 ${account.pool_id}` : '', present(account.credential_version) ? `凭据 ${versionLabel(account.credential_version)}` : '', number(account.active_count) ? `活动 ${formatNumber(account.active_count)}${number(account.max_parallel) ? ` / ${formatNumber(account.max_parallel)}` : ''}` : ''].filter(Boolean).join(' · ');
     const detailKey = `account:${account.id}`;
-    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || account.id)}</strong><span class="badge ${badge}">${escape(status)}</span></div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}<div class="windows">${windows}</div><details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号累计令牌与请求</summary>${usageBlock('账号累计', account.tokens)}</details></article>`;
+    const quotaReading = account.quota_usage_at ? `<p class="field-note">${account.quota_usage_cached ? '上次成功记录' : '官方读取'} · ${escape(formatDate(account.quota_usage_at))}</p>`
+      : '<p class="field-note">等待官方额度。服务会自动检查。</p>';
+    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || account.id)}</strong><span class="badge ${badge}">${escape(status)}</span></div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}${quotaReading}<div class="windows">${windows}</div><details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号累计令牌与请求</summary>${usageBlock('账号累计', account.tokens)}</details></article>`;
   }
   function scheduleValue(schedule) {
     if (schedule?.inherited) return 'inherit';
@@ -220,7 +222,7 @@
     const desired = draft?.scope === scope && [...select.options].some(option => option.value === draft.value) ? draft.value : current;
     if (select.value !== desired) select.value = desired;
   }
-  function antigravityMarkup(samples) {
+  function antigravityMarkup(samples, reading) {
     const records = new Map(samples.map(sample => [sample.group, sample]));
     const separateGemini = records.has('gemini-flash') || records.has('gemini-pro');
     return Object.entries(quotaGroups).filter(([group]) => records.has(group) || group === 'claude-gpt' || (group === 'gemini' && !separateGemini)).map(([group, label]) => {
@@ -228,15 +230,26 @@
       const windows = Object.entries(quotaPeriods).map(([key, name]) => {
         const value = sample?.windows?.[key];
         const percent = value ? `${formatNumber(value.remaining_percent)}%` : '尚未记录';
-        const origin = value?.source === 'official-antigravity-cli' ? '官方读取' : '手工记录';
+        const official = value?.source === 'official-antigravity-cli';
+        const previous = value?.expired || (official && reading && (reading.status !== 'ready' || value.recorded_at !== reading.checked_at));
+        const origin = official ? (previous ? '上次官方记录' : '官方读取') : '手工记录';
         const detail = value ? [`${origin} ${formatDate(value.recorded_at ?? sample.recorded_at)}`,
           value.resets_at ? `${value.expired ? '已到重置时间' : value.reset_estimated ? '约重置' : '重置'} ${formatDate(value.resets_at)}` : '重置时间未记录'].join(' · ') : '';
-        return `<div class="quota-reading"><span>${name}</span><strong${value?.expired ? ' class="expired-quota"' : ''}>${escape(value?.expired ? `旧记录 ${percent}` : percent)}</strong>${detail ? `<small>${escape(detail)}</small>` : ''}</div>`;
+        return `<div class="quota-reading"><span>${name}</span><strong${previous ? ' class="expired-quota"' : ''}>${escape(previous ? `旧记录 ${percent}` : percent)}</strong>${detail ? `<small>${escape(detail)}</small>` : ''}</div>`;
       }).join('');
       const source = sample?.source === 'official-antigravity-cli' ? '官方读取' : sample?.source === 'mixed' ? '按窗口显示来源'
         : sample ? '手工记录' : '尚未记录';
       return `<article class="quota-row"><div class="quota-top"><strong>${escape(label)}</strong><span>${source}</span></div><div class="quota-windows">${windows}</div></article>`;
     }).join('');
+  }
+  function renderAntigravityStatus(reading) {
+    if (quotaRefreshing || !reading) return;
+    const text = reading.status === 'refreshing' ? '正在读取官方额度…'
+      : reading.status === 'ready' ? `官方额度已刷新 · ${formatDate(reading.checked_at)}`
+      : reading.message ? [reading.message, reading.next_attempt_at ? `自动重试 ${formatDate(reading.next_attempt_at)}` : ''].filter(Boolean).join(' · ')
+      : reading.status === 'unavailable' ? '官方额度读取组件当前不可用。' : '等待官方额度。';
+    refs.quotaRefreshStatus.hidden = false;
+    refs.quotaRefreshStatus.textContent = text;
   }
   function updateMarkup(element, html) {
     if (lastMarkup.get(element) === html) return;
@@ -390,7 +403,8 @@
   function updateControls() {
     const ok = permitted();
     refs.addAccount.disabled = !ok || snapshot?.capabilities?.account_management !== true;
-    refs.refreshAntigravity.disabled = !ok || quotaRefreshing || snapshot?.capabilities?.antigravity_quota_refresh !== true;
+    refs.refreshAntigravity.disabled = !ok || quotaRefreshing || snapshot?.antigravity_quota_status?.status === 'refreshing'
+      || snapshot?.capabilities?.antigravity_quota_refresh !== true;
     refs.refreshAntigravity.title = snapshot?.capabilities?.antigravity_quota_refresh === true ? '' : '此控制台未连接官方额度读取器。';
     refs.console.querySelectorAll('[data-action="rename"], [data-action="restore-session"], [data-action="edit-account"], [data-action="set-schedule"], [data-action="set-route"], [data-action="set-sol-source"], [data-action="rebind"], [data-action="record-quota"], [data-action="open-antigravity"]').forEach(button => {
       const action = button.dataset.action;
@@ -462,8 +476,11 @@
     }
     renderSchedule(refs.defaultSchedule, schedules.get('runtime'), 'global', '全局默认');
     renderOtherSchedule();
-    updateMarkup(refs.accounts, accounts.length ? accounts.map(accountMarkup).join('') : '<p class="empty">暂无账号</p>');
-    updateMarkup(refs.quotas, antigravityMarkup(Array.isArray(snapshot.antigravity_quotas) ? snapshot.antigravity_quotas : []));
+    const accountHint = snapshot?.capabilities?.account_management === true ? '尚未登记 OpenCode Go 账号。在本机添加一次后，服务重启会自动读取额度。'
+      : '尚无已登记的 OpenCode Go 账号，暂时无法读取额度。';
+    updateMarkup(refs.accounts, accounts.length ? accounts.map(accountMarkup).join('') : `<p class="empty">${accountHint}</p>`);
+    updateMarkup(refs.quotas, antigravityMarkup(Array.isArray(snapshot.antigravity_quotas) ? snapshot.antigravity_quotas : [], snapshot.antigravity_quota_status));
+    renderAntigravityStatus(snapshot.antigravity_quota_status);
     refs.accountFootnote.textContent = snapshot?.capabilities?.account_management === true ? '密钥仅在提交时发送，不会在面板中回显。' : '此服务当前未开放账号管理；额度与绑定仍可查看。';
     refs.revision.textContent = present(snapshot.revision) ? `状态版本 ${snapshot.revision}` : '版本未提供';
     updateControls();

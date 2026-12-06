@@ -7,8 +7,11 @@ import { RuntimeError } from './store.mjs';
 import { antigravityEnvironment } from '../provider/antigravity-network.mjs';
 import { verifyAntigravityCustomizations } from '../provider/config.mjs';
 
-const officialCli = () => process.platform === 'win32' && process.env.LOCALAPPDATA
-  ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : null;
+const officialCli = configured => {
+  if (process.platform !== 'win32') return null;
+  if (configured && path.isAbsolute(configured) && path.basename(configured).toLowerCase() === 'agy.exe') return configured;
+  return process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : null;
+};
 const quotaHelper = fileURLToPath(new URL('../../dist/AntigravityQuotaPty.exe', import.meta.url));
 const regularFile = filename => {
   try { return filename && fs.lstatSync(filename).isFile(); } catch { return false; }
@@ -19,21 +22,24 @@ const cliEnvironment = proxy => antigravityEnvironment(Object.fromEntries(Object
 const quotaErrors = {
   ANTIGRAVITY_QUOTA_LOGIN_REQUIRED: ['请先登录官方 Antigravity CLI。已保留上次记录。', 409],
   ANTIGRAVITY_QUOTA_TIMEOUT: ['读取官方额度超时，已保留上次记录。', 504],
+  ANTIGRAVITY_QUOTA_CLI_MISSING: ['找不到本机的官方 Antigravity CLI，已保留上次记录。', 409],
+  ANTIGRAVITY_QUOTA_HELPER_MISSING: ['本机官方额度读取组件缺失，已保留上次记录。', 409],
   ANTIGRAVITY_QUOTA_UNAVAILABLE: ['当前无法启动官方额度读取器，已保留上次记录。', 409],
   ANTIGRAVITY_QUOTA_LAUNCH_FAILED: ['当前无法启动官方额度读取器，已保留上次记录。', 409],
   ANTIGRAVITY_QUOTA_PROFILE_UNVERIFIED: ['无法确认官方 CLI 的 hooks 和 MCP 设置适合独立读取，已保留上次记录。', 409],
   ANTIGRAVITY_QUOTA_UNREADABLE: ['未能识别官方额度面板，已保留上次记录。', 502]
 };
 
-export function createAntigravityQuotaReader({ proxy } = {}) {
-  const executable = officialCli();
-  if (!regularFile(executable) || !regularFile(quotaHelper)) return undefined;
+export function createAntigravityQuotaReader({ proxy, executable: configured } = {}) {
+  if (!officialCli(configured)) return undefined;
   const quotaError = code => {
     const key = Object.hasOwn(quotaErrors, code) ? code : 'ANTIGRAVITY_QUOTA_UNREADABLE';
     return new RuntimeError(key, ...quotaErrors[key]);
   };
   return async signal => {
-    if (!regularFile(executable) || !regularFile(quotaHelper)) throw quotaError('ANTIGRAVITY_QUOTA_UNAVAILABLE');
+    const executable = officialCli(configured);
+    if (!regularFile(executable)) throw quotaError('ANTIGRAVITY_QUOTA_CLI_MISSING');
+    if (!regularFile(quotaHelper)) throw quotaError('ANTIGRAVITY_QUOTA_HELPER_MISSING');
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-official-antigravity-quota-'));
     try {
       try { verifyAntigravityCustomizations(cwd); }
@@ -54,9 +60,9 @@ export function createAntigravityQuotaReader({ proxy } = {}) {
   };
 }
 
-export function openAntigravityWindow({ proxy } = {}) {
+export function openAntigravityWindow({ proxy, executable: configured } = {}) {
   const unavailable = () => new RuntimeError('ANTIGRAVITY_CLI_UNAVAILABLE', '未找到可打开的 Windows Antigravity CLI。请在已打开的 Antigravity 中输入 /usage。', 409);
-  const executable = officialCli();
+  const executable = officialCli(configured);
   if (!regularFile(executable)) throw unavailable();
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-antigravity-quota-'));
   const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');

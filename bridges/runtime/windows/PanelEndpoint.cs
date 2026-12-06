@@ -16,7 +16,7 @@ namespace AiRule.DshDesktop
         public RuntimeRecoveryRequired() : base("正等待找回原服务的连接文件和状态。") {}
     }
 
-    // A live panel only invokes the existing, attach-only desktop ticket helper.
+    // Ticket renewal is attach-only. An explicit shortcut invocation may request a demand start.
     // The one process the panel owns long term is its isolated preview fixture.
     internal sealed class PanelEndpoint : IDisposable
     {
@@ -69,9 +69,9 @@ namespace AiRule.DshDesktop
             if (path.IndexOf('"') >= 0) throw new InvalidDataException("文件路径无效。");
             return "\"" + path + "\"";
         }
-        private Process Start()
+        private Process StartHelper(string script, string arguments)
         {
-            var info = new ProcessStartInfo(node, Quote(entry) + (config == null ? "" : " --config " + Quote(config))) {
+            var info = new ProcessStartInfo(node, Quote(script) + arguments) {
                 WorkingDirectory = Path.GetDirectoryName(entry), UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -82,6 +82,16 @@ namespace AiRule.DshDesktop
             return child;
         }
 
+        public void RequestStart()
+        {
+            var child = StartHelper(Path.Combine(Path.GetDirectoryName(entry), "cli.mjs"), " start --config " + Quote(config));
+            try {
+                child.OutputDataReceived += (sender, data) => { };
+                child.BeginOutputReadLine();
+                child.WaitForExit(9500);
+            } finally { Release(child); }
+        }
+
         // Called off the UI thread; requests for the same window are serialized by the host.
         public string ReadTicket()
         {
@@ -90,7 +100,7 @@ namespace AiRule.DshDesktop
             lock (gate) {
                 if (disposed) throw new ObjectDisposedException("PanelEndpoint");
                 reuse = config == null && preview != null && !preview.HasExited;
-                child = reuse ? preview : Start();
+                child = reuse ? preview : StartHelper(entry, config == null ? "" : " --config " + Quote(config));
                 if (config == null) preview = child;
             }
             try {

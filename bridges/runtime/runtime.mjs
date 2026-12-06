@@ -26,6 +26,7 @@ export const PENDING = new Set(['queued', 'wait_quota']);
 export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const POOL = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
+const ANTIGRAVITY_REFRESH_MS = 10 * 60 * 1000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const dates = value => new Date(value).toISOString();
 const own = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
@@ -93,7 +94,7 @@ const commandFields = {
 
 export class DshRuntime extends EventEmitter {
   constructor({ store, broker, worker, workspaceRoot, workspacePolicy, originalWorkspace, allowWrite = true, calendar, clock = Date.now,
-    freshnessMs, paths, providers, preview = false, readAntigravityQuota } = {}) {
+    freshnessMs, paths, providers, preview = false, readAntigravityQuota, autoRefreshAntigravity = false } = {}) {
     super();
     this.store = store;
     this.broker = broker;
@@ -110,14 +111,20 @@ export class DshRuntime extends EventEmitter {
     this.providers?.on?.('change', this.providerChanged);
     this.preview = preview;
     this.readAntigravityQuota = preview ? null : readAntigravityQuota;
+    this.autoRefreshAntigravity = Boolean(this.readAntigravityQuota && autoRefreshAntigravity);
     this.antigravityRefresh = null;
+    this.antigravityQuotaStatus = { status: this.readAntigravityQuota ? 'idle' : 'unavailable', checked_at: null };
+    this.antigravityNextAttempt = 0;
+    this.antigravityFailures = 0;
     this.calendar = calendar;
     this.clock = clock;
     this.managementReady = false;
     this.controls = new Map();
     this.runningCommands = new Map();
     this.routes = { workbuddy: false, hy4: false };
-    this.quota = new QuotaCollector({ broker, clock, freshnessMs, changed: () => { this.emit('change'); this.pump(); } });
+    this.quota = new QuotaCollector({ broker, clock, freshnessMs,
+      verified: (account, version, sample) => this.rememberOpenCodeQuota(account, version, sample),
+      changed: () => { this.emit('change'); this.pump(); } });
     this.closing = false;
     this.retentionCheck = null;
     if (values(store.state.tasks).some(task => LIVE.has(task.status) && task.status !== 'unknown-live')) {
@@ -554,14 +561,20 @@ export class DshRuntime extends EventEmitter {
       dsfs: dsfRows.filter(session => !session.archive),
       accounts: values(accounts).map(account => {
         const sample = this.quota.get(account, account.credential_version);
+        const saved = own(this.state.opencode_go_quotas ?? {}, account.id);
+        const history = saved?.credential_version === account.credential_version ? saved : null;
+        const quotaStatus = Object.hasOwn(this.state.blocked_pools ?? {}, account.pool_id) ? 'balance-blocked' : sample.status;
+        const quotaUsageAt = sample.verified_at ?? history?.checked_at ?? null;
         return { id: account.id, name: account.name, provider: account.provider, pool_id: account.pool_id,
           credential_version: account.credential_version, max_parallel: account.max_parallel, active_count: loads.get(account.id) ?? 0,
-          usage: sample.usage, quota_status: Object.hasOwn(this.state.blocked_pools ?? {}, account.pool_id) ? 'balance-blocked' : sample.status,
+          usage: sample.usage ?? history?.usage ?? null, quota_status: quotaStatus, quota_usage_at: quotaUsageAt,
+          quota_usage_cached: Boolean(quotaUsageAt) && (quotaUsageAt !== sample.checked_at || !['ready', 'rate-limited'].includes(quotaStatus)),
           quota_checked_at: sample.checked_at, tokens: usage(byAccount.get(account.id) ?? []) };
       }),
       schedules: [this.schedule(), ...[...conversations].map(([scope, names]) => ({ ...this.schedule(scope),
         ...(names.length ? { label: names[0], session_count: names.length } : {}) }))],
       antigravity_quotas: antigravityQuotaView(this.state.antigravity_quotas, this.clock()),
+      antigravity_quota_status: this.antigravityQuotaStatus,
       local_providers: this.providers?.configuredProviders?.() ?? [],
       capabilities: { account_management: this.managementReady, providers: this.managementReady ? [PROVIDER] : [],
         antigravity_quota_refresh: Boolean(this.readAntigravityQuota) }
@@ -858,6 +871,9 @@ export class DshRuntime extends EventEmitter {
 
   pollQuota() {
     if (this.closing) return;
+    if (this.autoRefreshAntigravity && !this.antigravityRefresh && this.clock() >= this.antigravityNextAttempt) {
+      void this.refreshAntigravityQuotas().catch(() => {});
+    }
     const seen = new Set();
     const pull = (account, version) => {
       if (!account || !version || seen.has(credentialKey(account, version))) return;
@@ -867,6 +883,19 @@ export class DshRuntime extends EventEmitter {
     for (const account of values(this.state.accounts)) pull(account, account.credential_version);
     for (const dsf of values(this.state.dsfs)) if (dsf.binding) pull(this.state.accounts[dsf.binding.account_id], dsf.binding.version);
     this.pump();
+  }
+
+  rememberOpenCodeQuota(account, version, sample) {
+    if (this.closing || own(this.state.accounts, account.id)?.credential_version !== version) return;
+    const previous = own(this.state.opencode_go_quotas ?? {}, account.id);
+    if (previous?.credential_version === version && digest(previous.usage) === digest(sample.usage)
+      && this.clock() - Date.parse(previous.checked_at) < 5 * 60000) return;
+    try {
+      this.commit(next => {
+        const saved = next.opencode_go_quotas ??= {};
+        saved[account.id] = { credential_version: version, ...sample };
+      });
+    } catch { /* Keep the verified live sample available if its private checkpoint cannot be written. */ }
   }
 
   _candidate(task, dsf, live) {
@@ -1117,13 +1146,33 @@ export class DshRuntime extends EventEmitter {
     }
     if (this.antigravityRefresh) return this.antigravityRefresh.promise;
     const controller = new AbortController();
+    this.antigravityQuotaStatus = { ...this.antigravityQuotaStatus, status: 'refreshing' };
     const promise = Promise.resolve().then(() => this.readAntigravityQuota(controller.signal)).then(samples => {
       controller.signal.throwIfAborted();
       const now = this.clock();
       this.commit(next => { next.antigravity_quotas = mergeAntigravityQuotaReadings(samples, now, next.antigravity_quotas); });
-      return { refreshed: true, groups: samples.length, recorded_at: new Date(now).toISOString() };
-    }).finally(() => { this.antigravityRefresh = null; });
+      this.antigravityFailures = 0;
+      this.antigravityNextAttempt = now + ANTIGRAVITY_REFRESH_MS;
+      const recorded_at = dates(now);
+      this.antigravityQuotaStatus = { status: 'ready', checked_at: recorded_at };
+      return { refreshed: true, groups: samples.length, recorded_at };
+    }).catch(error => {
+      if (controller.signal.aborted) throw error;
+      const normalized = error instanceof RuntimeError ? error
+        : new RuntimeError('ANTIGRAVITY_QUOTA_UNREADABLE', '本次读取未完成，已保留上次记录。', 502);
+      const now = this.clock();
+      const failures = ++this.antigravityFailures;
+      const wait = normalized.code === 'ANTIGRAVITY_QUOTA_LOGIN_REQUIRED' ? 5 * 60000 : 15000 * 2 ** Math.min(failures - 1, 6);
+      this.antigravityNextAttempt = now + Math.min(ANTIGRAVITY_REFRESH_MS, wait);
+      this.antigravityQuotaStatus = { status: 'unavailable', code: normalized.code, message: normalized.message,
+        checked_at: dates(now), ...(this.autoRefreshAntigravity ? { next_attempt_at: dates(this.antigravityNextAttempt) } : {}) };
+      throw normalized;
+    }).finally(() => {
+      this.antigravityRefresh = null;
+      if (!this.closing) this.emit('change');
+    });
     this.antigravityRefresh = { controller, promise };
+    this.emit('change');
     return promise;
   }
 
