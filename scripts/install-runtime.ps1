@@ -136,12 +136,12 @@ function Get-TaskUserSid([string]$UserId) {
     }
 }
 
-function Assert-TaskDefinition([object]$Task, [string]$Name, [string]$Node, [string]$Arguments, [string]$WorkingDirectory, [string]$Sid) {
+function Assert-TaskDefinition([object]$Task, [string]$Name, [string]$Executable, [string]$Arguments, [string]$WorkingDirectory, [string]$Sid) {
     if ($null -eq $Task -or $Task.TaskName -cne $Name -or $Task.TaskPath -cne '\') {
         throw 'The existing runtime task has an unexpected identity.'
     }
     $actions = @($Task.Actions)
-    if ($actions.Count -ne 1 -or [IO.Path]::GetFullPath([string]$actions[0].Execute) -ine $Node -or
+    if ($actions.Count -ne 1 -or [IO.Path]::GetFullPath([string]$actions[0].Execute) -ine $Executable -or
         [string]$actions[0].Arguments -cne $Arguments -or [IO.Path]::GetFullPath([string]$actions[0].WorkingDirectory) -ine $WorkingDirectory) {
         throw 'The existing runtime task action differs from the reviewed runtime command.'
     }
@@ -220,9 +220,25 @@ if ($nodeVersionExitCode -ne 0 -or $nodeVersion -notmatch '^v([0-9]+)\.' -or [in
     throw 'The runtime task requires Node.js 22 or later.'
 }
 $daemon = Get-RealLocalPath (Join-Path $repo 'bridges\runtime\daemon.mjs')
-$arguments = '"{0}" --config "{1}"' -f $daemon, $configFile
+$runtimeHostFile = Join-Path $repo 'dist\DshRuntimeTaskHost.exe'
+if (!(Test-Path -LiteralPath $runtimeHostFile -PathType Leaf)) {
+    & (Join-Path $PSScriptRoot 'build-runtime-task-host.ps1') -Output $runtimeHostFile
+}
+$runtimeHost = Get-RealLocalPath $runtimeHostFile
+$providers = $pool.PSObject.Properties['providers']
+if ($providers -and $providers.Value) {
+    $usesAntigravity = @('gemini','antigravity-claude') | Where-Object {
+        $setting = $providers.Value.PSObject.Properties[$_]
+        $setting -and $setting.Value -and
+            (!$setting.Value.PSObject.Properties['enabled'] -or $setting.Value.enabled -ne $false)
+    }
+    if ($usesAntigravity -and !(Test-Path -LiteralPath (Join-Path $repo 'dist\AntigravityQuotaPty.exe') -PathType Leaf)) {
+        & (Join-Path $PSScriptRoot 'build-antigravity-quota.ps1') | Out-Null
+    }
+}
+$arguments = '"{0}" "{1}" "{2}"' -f $node, $daemon, $configFile
 $taskName = 'AiRuleDshRuntime-{0}' -f $port
-$action = New-ScheduledTaskAction -Execute $node -Argument $arguments -WorkingDirectory $workspace
+$action = New-ScheduledTaskAction -Execute $runtimeHost -Argument $arguments -WorkingDirectory $workspace
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $callerSid -LogonType Interactive -RunLevel Limited
 $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
@@ -239,11 +255,18 @@ if ($null -eq $existing) {
     }
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -InputObject $definition -ErrorAction Stop | Out-Null
     $existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
-    Assert-TaskDefinition $existing $taskName $node $arguments $workspace $callerSid
+    Assert-TaskDefinition $existing $taskName $runtimeHost $arguments $workspace $callerSid
     Write-Output "Registered demand-only runtime task $taskName for SID $callerSid."
 }
 else {
-    Assert-TaskDefinition $existing $taskName $node $arguments $workspace $callerSid
+    if (@($existing.Actions).Count -eq 1 -and $existing.Actions[0].Execute -ieq $node) {
+        $legacyArguments = '"{0}" --config "{1}"' -f $daemon, $configFile
+        Assert-TaskDefinition $existing $taskName $node $legacyArguments $workspace $callerSid
+        if ([string]$existing.State -ne 'Ready') { throw 'Gracefully stop the running legacy runtime before upgrading its task.' }
+        Set-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -ErrorAction Stop | Out-Null
+        $existing = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+    }
+    Assert-TaskDefinition $existing $taskName $runtimeHost $arguments $workspace $callerSid
     Write-Output "Verified existing demand-only runtime task $taskName for SID $callerSid."
 }
 

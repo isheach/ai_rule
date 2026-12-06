@@ -4,10 +4,11 @@ const statusCode = status => ({ 401: 'invalid-key', 403: 'no-entitlement', 429: 
 export const credentialKey = (account, version) => `${account.id}:${version}`;
 
 export class QuotaCollector {
-  constructor({ broker, clock, changed, freshnessMs = 60000 }) {
+  constructor({ broker, clock, changed, verified, freshnessMs = 60000 }) {
     this.broker = broker;
     this.clock = clock;
     this.changed = changed;
+    this.verified = verified;
     this.freshnessMs = freshnessMs;
     this.samples = new Map();
     this.running = new Map();
@@ -16,10 +17,11 @@ export class QuotaCollector {
 
   get(account, version) {
     const sample = this.samples.get(credentialKey(account, version));
-    if (!sample) return { status: 'unverified', usage: null, checked_at: null };
+    if (!sample) return { status: 'unverified', usage: null, checked_at: null, verified_at: null };
     const expired = sample.expires <= this.clock();
     return { status: expired && ['ready', 'rate-limited'].includes(sample.status) ? 'stale' : sample.status,
-      usage: sample.usage, checked_at: new Date(sample.checked).toISOString() };
+      usage: sample.usage, checked_at: new Date(sample.checked).toISOString(),
+      verified_at: sample.verified === undefined ? null : new Date(sample.verified).toISOString() };
   }
 
   refresh(account, version = account.credential_version) {
@@ -33,11 +35,14 @@ export class QuotaCollector {
         if (response?.ok !== true) { this.recordFailure(key, response?.status); return; }
         const usage = normalizeQuota(response);
         const checked = this.clock();
+        const verified = quotaWindows.some(window => usage[window]?.percent != null);
         const expires = Math.min(checked + this.freshnessMs, ...quotaWindows.map(window => {
           const boundary = Date.parse(usage[window]?.resets_at);
           return boundary > checked ? boundary : Infinity;
         }));
-        this.samples.set(key, { status: quotaStatus(usage), usage, checked, expires, next: expires, failures: 0 });
+        this.samples.set(key, { status: quotaStatus(usage), usage: verified ? usage : prior?.usage ?? null,
+          checked, verified: verified ? checked : prior?.verified, expires, next: expires, failures: 0 });
+        if (verified) this.verified?.(account, version, { usage, checked_at: new Date(checked).toISOString() });
       }, () => this.recordFailure(key)).finally(() => {
         this.running.delete(key);
         this.changed();
@@ -51,7 +56,8 @@ export class QuotaCollector {
     const failures = (prior?.failures ?? 0) + 1;
     const checked = this.clock();
     const next = checked + Math.min(300000, 10000 * 2 ** Math.min(failures - 1, 5));
-    this.samples.set(key, { status: statusCode(statusCodeValue), usage: prior?.usage ?? null, checked, expires: next, next, failures });
+    this.samples.set(key, { status: statusCode(statusCodeValue), usage: prior?.usage ?? null, checked,
+      verified: prior?.verified, expires: next, next, failures });
   }
 
   throttle(poolId) { this.blockedUntil.set(poolId, this.clock() + 15000); }

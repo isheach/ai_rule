@@ -1,6 +1,7 @@
 node_modules/
 /dist/DSH Console.exe
 /dist/AntigravityQuotaPty.exe
+/dist/DshRuntimeTaskHost.exe
 /dist/.dsh-console-executing-*
 .env
 .env.*

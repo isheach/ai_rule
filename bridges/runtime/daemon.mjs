@@ -19,7 +19,7 @@ import { SESSION_RETENTION_INTERVAL_MS } from './session-retention.mjs';
 export { accessFile, readRuntimeToken } from './storage.mjs';
 
 export async function startDaemon(config, { broker, worker, clock, installMigration, solBroker, providerTasks, sessionsRoot, readAntigravityQuota,
-  retentionIntervalMs = SESSION_RETENTION_INTERVAL_MS } = {}) {
+  autoRefreshAntigravity = false, retentionIntervalMs = SESSION_RETENTION_INTERVAL_MS } = {}) {
   const policy = config.central ? createWorkspacePolicy(config.central) : null;
   const verifyAdmission = (identity, source) => {
     const denied = () => new RuntimeError('DISPATCH_PATH_CALLER_DENIED', 'Use a current verified host context for this dispatch entry.', 403);
@@ -34,9 +34,11 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     return { scope: context.rootId, session_id: context.childId, source, allow_write: identity.allow_write !== false,
       hostContext: context, role: context.caller.role };
   };
-  const agyProxy = config.pool.providers?.gemini?.proxy ?? config.pool.providers?.['antigravity-claude']?.proxy;
+  const agyProvider = [config.pool.providers?.gemini, config.pool.providers?.['antigravity-claude']].find(provider => provider?.enabled === true);
+  const agyProxy = agyProvider?.proxy ?? config.pool.providers?.gemini?.proxy ?? config.pool.providers?.['antigravity-claude']?.proxy;
+  const agyConnection = { proxy: agyProxy, executable: agyProvider?.executable };
   const http = createRuntimeHttp({ port: config.port, clock, verifyAdmission, scoped: Boolean(policy),
-    launchAntigravity: () => openAntigravityWindow({ proxy: agyProxy }) });
+    launchAntigravity: () => openAntigravityWindow(agyConnection) });
   try {
     await new Promise((resolve, reject) => {
       http.server.once('error', reject);
@@ -60,7 +62,8 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     const legacySolState = config.sol?.managedSourceSelection ? config.pool.legacy_sol_state_dir : config.sol?.stateDir;
     runtime = new DshRuntime({ store, workspaceRoot: config.workspaceRoot, allowWrite: config.pool.allow_write,
       providers, paths: new DispatchPaths(config.pool, legacySolState ?? config.pool.legacy_sol_state_dir),
-      readAntigravityQuota: readAntigravityQuota ?? createAntigravityQuotaReader({ proxy: agyProxy }),
+      readAntigravityQuota: readAntigravityQuota ?? createAntigravityQuotaReader(agyConnection),
+      autoRefreshAntigravity: autoRefreshAntigravity && Boolean(agyProvider),
       calendar: config.calendar, broker: broker ?? openCodeBroker(executable),
       worker: worker ?? new RuntimeWorker(config, http.proxy, executable, { workspacePolicy: policy }), workspacePolicy: policy,
       originalWorkspace: config.central?.legacyClient?.workspace_root,
@@ -102,8 +105,14 @@ if (invoked) {
   try {
     const config = loadRuntimeConfig(index < 0 ? undefined : process.argv[index + 1]);
     const { attachLegacyImporter } = await import('./migration.mjs');
-    const daemon = await startDaemon(config, { installMigration: runtime => attachLegacyImporter(runtime, config) });
-    for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => { void daemon.close().then(() => process.exit(0)); });
+    const daemon = await startDaemon(config, { autoRefreshAntigravity: true,
+      installMigration: runtime => attachLegacyImporter(runtime, config) });
+    const stop = () => { void daemon.close().then(() => process.exit(0), () => process.exit(1)); };
+    for (const event of ['SIGINT', 'SIGTERM']) process.once(event, stop);
+    if (process.argv.includes('--supervised')) {
+      process.stdin.once('end', stop);
+      process.stdin.resume();
+    }
   } catch (error) {
     if (error instanceof RuntimeError) process.stderr.write(`${error.code}: ${error.message}\n`);
     else if (error.code !== 'EADDRINUSE') process.stderr.write('Local runtime startup failed. Check the local configuration and service ownership.\n');

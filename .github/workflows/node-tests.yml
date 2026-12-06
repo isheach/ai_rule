@@ -24,6 +24,19 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: powershell
         run: .\tests\sol-broker-windows.ps1
+      - name: Build the three Windows framework components from source
+        if: matrix.os == 'windows-latest' && matrix.node == 22
+        shell: powershell
+        run: .\scripts\build-windows-framework.ps1
+      - name: Verify Windows installation, background startup, upgrade and recovery
+        if: matrix.os == 'windows-latest' && matrix.node == 22
+        shell: powershell
+        timeout-minutes: 4
+        run: .\tests\runtime-task-host-ci.ps1
+      - name: Verify the native D tray and same-window reconnection
+        if: matrix.os == 'windows-latest' && matrix.node == 22
+        timeout-minutes: 4
+        run: node tests/desktop-tray.windows.mjs
       - name: Verify Windows broker service and cross-account access offline
         if: matrix.os == 'windows-latest' && matrix.node == 22
         shell: powershell
