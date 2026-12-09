@@ -17,18 +17,28 @@ namespace AiRule.DshDesktop
     internal sealed class TrayWindow : Form
     {
         private const string Title = "DSH 运行控制台";
+        private const int EnvironmentTimeout = 15000;
+        private const int NavigationTimeout = 20000;
+        private const int DataGrace = 22000;
+        private const int ProbeGrace = 4000;
+        private const int MaxRecoveryProfiles = 3;
         private readonly PanelEndpoint endpoint;
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
         private readonly Label notice = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Text = "正在连接本地控制台…" };
         private readonly System.Windows.Forms.Timer browserRetry = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer recoveryCheck = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer probeCheck = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer navigationCheck = new System.Windows.Forms.Timer();
         private readonly RegisteredWaitHandle activation;
         private readonly Icon panelIcon;
         private bool exiting, initializing, ticketBusy, released, suppressFirstShow;
+        private bool pageReady, recoveryActive, probeAnswered;
         private static bool loaderConfigured;
-        private int browserDelay = 1000;
+        private int browserDelay = 1000, panelAttempt, profileGeneration, dataSerial, recoveryData, recoveryPhase;
+        private long recoveryDeadline;
         private WebView2 view;
-        private string previewTicket;
+        private string previewTicket, profileFolder;
         private FormWindowState previousSize = FormWindowState.Normal;
         private Rectangle lastNormalBounds;
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr handle);
@@ -71,6 +81,10 @@ namespace AiRule.DshDesktop
             tray = new NotifyIcon { Icon = panelIcon, Text = Title, ContextMenuStrip = menu, Visible = true };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) RestorePanel(); };
             browserRetry.Tick += (s, e) => { browserRetry.Stop(); EnsurePanel(); };
+            recoveryCheck.Tick += (s, e) => { recoveryCheck.Stop(); CheckRecovery(); };
+            probeCheck.Tick += (s, e) => { probeCheck.Stop(); ProbeExpired(); };
+            navigationCheck.Tick += (s, e) => { navigationCheck.Stop(); if (!released) RetryBrowser(true); };
+            profileFolder = Path.Combine(WebViewDependencies.DataRoot, "profiles", endpoint.Key);
             suppressFirstShow = startInTray;
             // Create the message sink before accepting activations from a second invocation.
             var handle = Handle;
@@ -85,7 +99,8 @@ namespace AiRule.DshDesktop
         }
         private void OnUi(Action action) {
             if (released || IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(new MethodInvoker(() => { if (!released && !IsDisposed) action(); })); } catch (InvalidOperationException) {}
+            try { BeginInvoke(new MethodInvoker(() => { if (!released && !IsDisposed) action(); })); }
+            catch (InvalidOperationException) {}
         }
         private void PowerChanged(object sender, PowerModeChangedEventArgs e) {
             if (e.Mode == PowerModes.Resume) OnUi(Reconnect);
@@ -151,8 +166,11 @@ namespace AiRule.DshDesktop
             Activate(); SetForegroundWindow(Handle); Reconnect();
         }
         private void Reconnect() {
+            if (released) return;
             if (view != null && view.CoreWebView2 != null) {
-                try { view.CoreWebView2.PostWebMessageAsString("reconnect"); } catch (InvalidOperationException) { RetryBrowser(); }
+                try { view.CoreWebView2.PostWebMessageAsString("reconnect"); }
+                catch (InvalidOperationException) { RetryBrowser(true); return; }
+                BeginRecovery();
             } else EnsurePanel();
         }
 
@@ -164,59 +182,177 @@ namespace AiRule.DshDesktop
         private bool IsPage(string source) {
             return IsOrigin(source) && new Uri(source).AbsolutePath == "/";
         }
+        private static long NowMs() { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
+        private bool IsCurrent(int attempt) { return !released && !IsDisposed && attempt == panelAttempt; }
+        private static async Task<T> WithTimeout<T>(Task<T> task, int milliseconds) {
+            if (await Task.WhenAny(task, Task.Delay(milliseconds)) != task) throw new TimeoutException();
+            return await task;
+        }
+        private static async Task WithTimeout(Task task, int milliseconds) {
+            if (await Task.WhenAny(task, Task.Delay(milliseconds)) != task) throw new TimeoutException();
+            await task;
+        }
+        private static void Post(CoreWebView2 core, string text) {
+            try { core.PostWebMessageAsString(text); } catch (InvalidOperationException) {}
+        }
         private async void EnsurePanel() {
             if (released || initializing || view != null) return;
             initializing = true; browserRetry.Stop();
+            int attempt = ++panelAttempt;
+            WebView2 created = null;
             try {
-                if (endpoint.Origin == null) previewTicket = await Task.Run(() => endpoint.ReadTicket());
-                if (released) return;
+                if (endpoint.Origin == null) previewTicket = await WithTimeout(Task.Run(() => endpoint.ReadTicket()), EnvironmentTimeout);
+                if (!IsCurrent(attempt)) return;
                 if (!loaderConfigured) {
                     CoreWebView2Environment.SetLoaderDllFolderPath(WebViewDependencies.LoaderDirectory());
                     loaderConfigured = true;
                 }
-                var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(WebViewDependencies.DataRoot, "profiles", endpoint.Key));
-                if (released) return;
-                view = new WebView2 { Dock = DockStyle.Fill };
-                Controls.Add(view);
-                var handle = view.Handle;
-                await view.EnsureCoreWebView2Async(env);
-                if (released) return;
-                var core = view.CoreWebView2;
+                string folder = profileFolder ?? Path.Combine(WebViewDependencies.DataRoot, "profiles", endpoint.Key);
+                var options = new CoreWebView2EnvironmentOptions();
+                // A shared user data folder shares its browser process. Recovery
+                // uses a fresh folder so a wedged browser process is not reused.
+                if (profileGeneration > 0) options.ExclusiveUserDataFolderAccess = true;
+                var env = await WithTimeout(CoreWebView2Environment.CreateAsync(null, folder, options), EnvironmentTimeout);
+                if (!IsCurrent(attempt)) return;
+                created = new WebView2 { Dock = DockStyle.Fill };
+                view = created;
+                Controls.Add(created);
+                var handle = created.Handle;
+                await WithTimeout(created.EnsureCoreWebView2Async(env), EnvironmentTimeout);
+                if (!IsCurrent(attempt) || view != created) {
+                    if (view == created) view = null;
+                    try { Controls.Remove(created); } catch (InvalidOperationException) {}
+                    created.Dispose();
+                    return;
+                }
+                var core = created.CoreWebView2;
                 core.Settings.AreDevToolsEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreHostObjectsAllowed = false;
                 core.Settings.IsPasswordAutosaveEnabled = false;
                 core.Settings.IsGeneralAutofillEnabled = false;
-                core.NavigationStarting += (s, e) => { if (!IsPage(e.Uri)) e.Cancel = true; };
+                core.NavigationStarting += (s, e) => {
+                    if (released || view == null || core != view.CoreWebView2) { e.Cancel = true; return; }
+                    if (!IsPage(e.Uri)) { e.Cancel = true; return; }
+                    pageReady = false;
+                };
                 core.FrameNavigationStarting += (s, e) => { e.Cancel = true; };
-                core.NewWindowRequested += (s, e) => { e.Handled = true; RestorePanel(); };
+                core.NewWindowRequested += (s, e) => {
+                    if (released || view == null || core != view.CoreWebView2) return;
+                    e.Handled = true; RestorePanel();
+                };
                 core.PermissionRequested += (s, e) => { e.State = CoreWebView2PermissionState.Deny; };
                 core.DownloadStarting += (s, e) => { e.Cancel = true; };
                 core.WebMessageReceived += OnMessage;
                 core.AddWebResourceRequestedFilter(endpoint.Origin.GetLeftPart(UriPartial.Authority) + "/*", CoreWebView2WebResourceContext.All);
                 core.WebResourceRequested += ServePanel;
                 core.NavigationCompleted += (s, e) => {
-                    if (released || view == null || core != view.CoreWebView2) return;
-                    if (e.IsSuccess) { browserDelay = 1000; notice.Visible = false; view.BringToFront(); }
-                    else OnUi(RetryBrowser);
+                    if (released || view == null || core != view.CoreWebView2 || attempt != panelAttempt) return;
+                    navigationCheck.Stop();
+                    if (e.IsSuccess) {
+                        pageReady = true; notice.Visible = false; view.BringToFront();
+                        if (recoveryActive) ArmRecovery(DataGrace);
+                    } else {
+                        int context = attempt;
+                        OnUi(() => {
+                            if (view != null && core == view.CoreWebView2 && context == panelAttempt) RetryBrowser(false);
+                        });
+                    }
                 };
                 core.ProcessFailed += (s, e) => {
+                    if (released || view == null || core != view.CoreWebView2) return;
                     if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited ||
-                        e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) OnUi(RetryBrowser);
+                        e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) {
+                        int context = attempt;
+                        OnUi(() => {
+                            if (view != null && core == view.CoreWebView2 && context == panelAttempt) RetryBrowser(false);
+                        });
+                    }
                 };
                 core.Navigate(new Uri(endpoint.Origin, "/?desktop=1").AbsoluteUri);
-            } catch (Exception) {
-                if (!released) RetryBrowser();
+                navigationCheck.Interval = NavigationTimeout;
+                navigationCheck.Start();
+            } catch (Exception error) {
+                if (IsCurrent(attempt)) {
+                    if (created != null) {
+                        if (view == created) view = null;
+                        try { Controls.Remove(created); } catch (InvalidOperationException) {}
+                        created.Dispose();
+                    }
+                    // A timed-out environment or initialization may have left a
+                    // wedged browser process attached to this profile. Rotate
+                    // within the bounded recovery slots once one is in use.
+                    RetryBrowser(error is TimeoutException || profileGeneration > 0);
+                }
             } finally { initializing = false; }
         }
-        private void RetryBrowser() {
+        private void RetryBrowser(bool freshProfile = false) {
             if (released) return;
-            var old = view; view = null;
-            if (old != null) { Controls.Remove(old); old.Dispose(); }
+            EndRecovery(); navigationCheck.Stop(); panelAttempt++;
+            if (freshProfile) {
+                // Recovery slots are bounded. Alternating keeps a failed
+                // environment from being reused immediately, without creating
+                // an unbounded set of user data folders during an outage.
+                profileGeneration = profileGeneration % MaxRecoveryProfiles + 1;
+                profileFolder = Path.Combine(WebViewDependencies.DataRoot, "profiles", endpoint.Key + "-r" + profileGeneration.ToString());
+            }
+            var old = view; view = null; pageReady = false;
+            if (old != null) { try { Controls.Remove(old); } catch (InvalidOperationException) {} old.Dispose(); }
             notice.Text = "正在恢复控制台窗口…"; notice.Visible = true; notice.BringToFront();
             UpdateStatus("disconnected");
             browserRetry.Interval = browserDelay; browserDelay = Math.Min(30000, browserDelay * 2); browserRetry.Start();
+        }
+        private void BeginRecovery() {
+            if (released || exiting || !pageReady || recoveryActive || !Visible || view == null || view.CoreWebView2 == null) return;
+            recoveryActive = true; recoveryData = dataSerial; recoveryPhase = 0; probeAnswered = false;
+            recoveryDeadline = NowMs() + DataGrace;
+            try { view.CoreWebView2.PostWebMessageAsString("probe"); }
+            catch (InvalidOperationException) { RetryBrowser(true); return; }
+            probeCheck.Interval = ProbeGrace;
+            probeCheck.Start();
+            ArmRecovery(DataGrace);
+        }
+        private void ArmRecovery(int milliseconds) {
+            if (!recoveryActive) return;
+            long remaining = recoveryDeadline - NowMs();
+            if (remaining < 1) remaining = 1;
+            int wait = (int)Math.Min((long)Math.Max(500, milliseconds), remaining);
+            recoveryCheck.Stop();
+            recoveryCheck.Interval = Math.Max(1, wait);
+            recoveryCheck.Start();
+        }
+        private void ProbeExpired() {
+            if (!recoveryActive || released || !pageReady) return;
+            if (dataSerial != recoveryData) { EndRecovery(); return; }
+            if (!probeAnswered) RetryBrowser(true);
+        }
+        private void CheckRecovery() {
+            if (!recoveryActive || released) return;
+            if (dataSerial != recoveryData) { EndRecovery(); return; }
+            long now = NowMs();
+            // Every phase has one absolute deadline. Neither pageReady nor a
+            // retry hint may move it later; the retry message is only a signal.
+            if (now < recoveryDeadline) {
+                ArmRecovery((int)(recoveryDeadline - now));
+                return;
+            }
+            if (view == null || view.CoreWebView2 == null || !pageReady || !probeAnswered) {
+                RetryBrowser(true); return;
+            }
+            if (recoveryPhase == 0) {
+                recoveryPhase = 1;
+                recoveryDeadline = now + DataGrace;
+                try { view.CoreWebView2.Reload(); }
+                catch (InvalidOperationException) { RetryBrowser(true); return; }
+                navigationCheck.Interval = NavigationTimeout;
+                navigationCheck.Start();
+                ArmRecovery(DataGrace);
+            } else RetryBrowser(true);
+        }
+        private void EndRecovery() {
+            recoveryActive = false; probeAnswered = false; recoveryPhase = 0; recoveryDeadline = 0;
+            recoveryCheck.Stop(); probeCheck.Stop(); navigationCheck.Stop();
         }
 
         // Only static interface assets are served here. Session/command/event requests go straight to the existing daemon.
@@ -242,30 +378,51 @@ namespace AiRule.DshDesktop
         }
         private async void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args) {
             var core = (CoreWebView2)sender;
-            if (released || !IsPage(args.Source) || !IsPage(core.Source)) return;
+            if (released || view == null || core != view.CoreWebView2 || !IsPage(args.Source) || !IsPage(core.Source)) return;
             string text;
             try { text = args.TryGetWebMessageAsString(); } catch (ArgumentException) { return; }
-            if (text == "connected" || text == "disconnected" || text == "recovery-required") { UpdateStatus(text); return; }
-            if (text == null || !Regex.IsMatch(text, "^ticket:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$") || ticketBusy) return;
+            if (text == "connected" || text == "disconnected" || text == "recovery-required") {
+                UpdateStatus(text);
+                if (text == "disconnected") BeginRecovery();
+                else if (text == "recovery-required") EndRecovery();
+                return;
+            }
+            if (text != null && text.StartsWith("data:auth:", StringComparison.Ordinal)) {
+                long revision;
+                if (Int64.TryParse(text.Substring(10), out revision) && revision >= 0) {
+                    dataSerial++; pageReady = true; browserDelay = 1000; UpdateStatus("connected");
+                    if (recoveryActive) EndRecovery();
+                }
+                return;
+            }
+            if (text != null && text.StartsWith("data:", StringComparison.Ordinal)) return;
+            if (text != null && text.StartsWith("state:", StringComparison.Ordinal)) {
+                probeAnswered = true; probeCheck.Stop(); return;
+            }
+            // Retry hints cannot extend a recovery phase deadline.
+            if (text != null && text.StartsWith("retry:", StringComparison.Ordinal)) return;
+            if (text == null || !Regex.IsMatch(text, "^ticket:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")) return;
             string id = text.Substring(7);
+            if (ticketBusy) { Post(core, "deny:" + id); return; }
             ticketBusy = true;
             string reply = "deny:" + id;
             try {
-                string token = previewTicket ?? await Task.Run(() => endpoint.ReadTicket()); previewTicket = null;
+                string token = previewTicket; previewTicket = null;
+                if (token == null) token = await Task.Run(() => endpoint.ReadTicket());
                 reply = "grant:" + id + ":" + token;
             } catch (RuntimeRecoveryRequired) { reply = "recovery:" + id; }
-            catch (Exception) { /* The page's retry timer owns recovery. */ }
+            catch (Exception) { /* The page's bounded retry owns recovery. */ }
             finally { ticketBusy = false; }
-            if (!released && view != null && core == view.CoreWebView2 && IsPage(core.Source)) {
-                try { core.PostWebMessageAsString(reply); } catch (InvalidOperationException) {}
-            }
+            if (!released && view != null && core == view.CoreWebView2 && IsPage(core.Source)) Post(core, reply);
         }
         protected override void Dispose(bool disposing) {
             if (disposing && !released) {
                 released = true; SystemEvents.PowerModeChanged -= PowerChanged;
                 SystemEvents.DisplaySettingsChanged -= DisplayChanged;
                 if (activation != null) activation.Unregister(null);
-                browserRetry.Dispose(); tray.Visible = false; tray.Dispose(); menu.Dispose();
+                EndRecovery(); navigationCheck.Stop();
+                browserRetry.Dispose(); recoveryCheck.Dispose(); probeCheck.Dispose(); navigationCheck.Dispose();
+                tray.Visible = false; tray.Dispose(); menu.Dispose();
                 if (view != null) view.Dispose();
                 panelIcon.Dispose();
             }

@@ -7,9 +7,18 @@
   const number = value => typeof value === 'number' && Number.isFinite(value);
   const formatNumber = value => number(value) ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) : '未提供';
   const modeNames = { 1: '模式 1 · 无峰谷', 2: '模式 2 · 峰时 WorkBuddy', 3: '模式 3 · 原峰谷' };
-  const stateNames = { active: '活动', running: '运行中', tools: '执行工具', starting: '启动中', idle: '闲置', archived: '已归档', unknown: '待确认', 'unknown-live': '状态待确认', queued: '排队中', wait_quota: '等待额度', stopping: '停止中', stopped: '已停止', completed: '已完成', cancelled: '已取消', timed_out: '已超时', failed: '失败', refused: '已拒绝', not_accepted: '未受理', schedule_stopped: '峰谷停止' };
+  const headerModeNames = { 1: '无峰谷', 2: '峰时 WorkBuddy', 3: '原峰谷' };
+  const stateNames = { active: '活动', running: '运行中', tools: '执行工具', starting: '启动中', idle: '闲置', archived: '已归档', unknown: '待确认', 'unknown-live': '待确认', unknown_after_disconnect: '待确认', queued: '排队中', wait_quota: '等待额度', stopping: '停止中', stopped: '已停止', completed: '已完成', cancelled: '已取消', timed_out: '已超时', failed: '失败', refused: '已拒绝', not_accepted: '未受理', schedule_stopped: '峰谷停止' };
   const backendNames = { dsh: 'OpenCode Go DSF', gemini: 'Gemini', 'antigravity-claude': 'Antigravity Claude', claude: 'Claude Code', 'workbuddy-dsf': 'WorkBuddy DSF', hy4: 'HY4' };
-  const quotaNames = { ok: '正常', ready: '额度可用', stale: '数据过期', 'rate-limited': '额度或请求受限', unavailable: '不可用', unverified: '未验证', 'invalid-key': '密钥无效', 'no-entitlement': '无订阅权限', 'balance-blocked': '余额计费已阻止' };
+  const compactBackendNames = { dsh: 'DSF', 'antigravity-claude': '反重力 Claude', 'workbuddy-dsf': 'WorkBuddy' };
+  const settingLabels = { schedule: '峰谷', route: '下一执行者', source: 'Sol 来源' };
+  const quotaNames = { ok: '正常', ready: '额度可用', stale: '读数过期', 'rate-limited': '额度或请求受限', unavailable: '读取失败', unverified: '额度待核实', 'invalid-key': '密钥无效', 'no-entitlement': '无订阅权限', 'balance-blocked': '余额计费已阻止' };
+  const taskErrors = {
+    OPENCODE_GO_RATE_LIMITED: '额度或请求受限', OPENCODE_GO_QUOTA_INVALID_KEY: '额度查询密钥无效',
+    OPENCODE_GO_QUOTA_NO_ENTITLEMENT: '无额度查询权限', OPENCODE_GO_QUOTA_NOT_CONFIGURED: '额度保护条件未就绪',
+    OPENCODE_GO_BALANCE_BLOCKED: '余额计费已阻止', QUOTA_STOPPED: '旧版额度保护停止',
+    OPENCODE_GO_UPSTREAM_UNKNOWN: '推理响应未确认', OPENCODE_GO_LOCAL_TIMEOUT: '推理超时'
+  };
   const phaseNames = { unrestricted: '无峰谷限制', peak: '峰时', prepeak: '峰前', offpeak: '谷时' };
   const reasonNames = {
     'calendar-unavailable': '峰谷日历未配置，模式 2 和 3 暂不可用。',
@@ -21,20 +30,26 @@
   const quotaPeriods = { five_hour: '5 小时', weekly: '每周' };
   const refs = {
     console: $('#console'), body: $('#console-body'), collapse: $('#collapse'), popup: $('#popup'), dashboard: $('#dashboard'),
+    toolbar: $('#session-toolbar'), filterToggle: $('#filter-toggle'), headerSettings: $('#header-settings'),
+    headerScheduleMode: $('#header-schedule-mode'), schedulePopover: $('#schedule-popover'), closeSchedule: $('#close-schedule'),
+    sessionViewButtons: [...document.querySelectorAll('[data-session-view]')], usageColumns: $('.usage-columns'),
+    usageNote: $('#session-usage-note'), sessionsPane: $('#sessions-pane'),
+    sidebar: $('#settings-pane'), scheduleHeading: $('#schedule-heading'),
     viewButtons: [...document.querySelectorAll('.view-switch button')],
     stateButtons: [...document.querySelectorAll('[data-session-state]')], sessionSearch: $('#session-search'),
     executorFilter: $('#executor-filter'), sessionScroll: $('#sessions-scroll'), filterEmpty: $('#session-empty'), clearFilters: $('#clear-session-filters'),
-    conversationList: $('#conversation-list'), conversationListCount: $('#conversation-list-count'),
-    archiveList: $('#archive-list'), archiveListCount: $('#archive-list-count'), retentionStatus: $('#retention-status'),
+    conversationList: $('#conversation-list'), archiveList: $('#archive-list'), retentionStatus: $('#retention-status'),
     dot: $('#connection-dot'), connection: $('#connection-label'), connectionDetail: $('#connection-detail'), message: $('#message'),
-    activeCount: $('#active-count'), idleCount: $('#idle-count'), accountCount: $('#account-count'), revision: $('#revision'),
-    queuedCount: $('#queued-count'), unknownCount: $('#unknown-count'), backendActivity: $('#backend-activity'),
-    activeList: $('#active-list'), idleList: $('#idle-list'), activeListCount: $('#active-list-count'), idleListCount: $('#idle-list-count'),
+    revision: $('#revision'), backendActivity: $('#backend-activity'),
+    backendDetails: $('#backend-activity')?.closest('details'),
+    activeList: $('#active-list'), idleList: $('#idle-list'),
     accounts: $('#account-list'), accountFootnote: $('#account-footnote'), addAccount: $('#add-account'), defaultSchedule: $('#default-schedule'),
     otherSchedules: $('#other-schedule'), otherSearch: $('#other-schedule-search'), otherInput: $('#other-schedule-id'),
     otherResult: $('#other-schedule-result'), otherStatus: $('#other-schedule-status'),
     preview: $('#preview-banner'), previewAddress: $('#preview-address'), quotas: $('#antigravity-quotas'), quotaDialog: $('#quota-dialog'), quotaForm: $('#quota-form'), quotaGroup: $('#quota-group'),
+    providerUsage: $('#provider-usage'), providerUsageList: $('#provider-usage-list'),
     refreshAntigravity: $('[data-action="refresh-antigravity"]'), quotaRefreshStatus: $('#quota-refresh-status'),
+    opencodeMeta: $('#opencode-meta'), antigravityMeta: $('#antigravity-meta'), settingPopover: $('#setting-popover'),
     renameDialog: $('#rename-dialog'), renameForm: $('#rename-form'), renameName: $('#rename-name'),
     accountDialog: $('#account-dialog'), accountForm: $('#account-form'), accountTitle: $('#account-title'), accountDescription: $('#account-description'),
     accountName: $('#account-name'), accountPool: $('#account-pool'), accountParallel: $('#account-parallel'), accountKey: $('#account-key'),
@@ -43,6 +58,8 @@
   let snapshot = null;
   let csrf = null;
   let quotaRefreshing = false;
+  let quotaRefreshError = '';
+  let quotaRefreshFailureCheckedAt = null;
   let live = false;
   let authenticated = true;
   let busy = false;
@@ -50,6 +67,7 @@
   let accountTarget = null;
   let dialogRevision = null;
   const windowMode = new URLSearchParams(location.search);
+  const narrowLayoutQuery = window.matchMedia('(max-width: 760px)');
   const popup = windowMode.get('popup') === '1' || windowMode.get('desktop') === '1';
   const bindingSelections = new Map();
   const scheduleSelections = new Map();
@@ -57,10 +75,17 @@
   const sourceSelections = new Map();
   const pendingCommands = new Map();
   const openDetails = new Set();
+  const openSessionDetails = new Set();
+  const expandedRows = new Set();
   const sessionRows = new Map();
   const lastMarkup = new WeakMap();
   let sessions = new Map();
   let selectedState = 'all', selectedExecutor = '';
+  const sessionViewKey = 'dsh-console.session-view';
+  let usageView = false;
+  try { usageView = localStorage.getItem(sessionViewKey) === 'usage'; } catch { /* The panel can run without local preferences. */ }
+  let rowEditor = null;
+  let schedulePopoverOpen = false;
   let conversationRoutes = new Map();
   let schedules = new Map();
   let otherScopes = new Set();
@@ -92,11 +117,24 @@
   function modeLabel(mode) { return modeNames[mode] || (present(mode) ? `模式 ${mode}` : '未提供'); }
   function quotaLabel(status) { return quotaNames[status] || (present(status) ? String(status) : '未提供'); }
   function versionLabel(value) { return present(value) ? `v${value}` : '版本未提供'; }
-  function isIdle(item) { return item.state === 'idle'; }
-  function stateClass(state) {
-    if (state === 'active' || state === 'running' || state === 'tools') return 'active';
-    if (state === 'unknown' || state === 'unknown-live' || state === 'failed' || state === 'starting' || state === 'wait_quota') return 'warn';
-    return '';
+  function stateTone(state) {
+    if (['active', 'running', 'tools', 'completed'].includes(state)) return 'success';
+    if (['queued', 'wait_quota', 'starting', 'stopping', 'schedule_stopped'].includes(state)) return 'waiting';
+    if (['unknown', 'unknown-live', 'unknown_after_disconnect'].includes(state)) return 'attention';
+    if (['failed', 'refused', 'not_accepted', 'timed_out'].includes(state)) return 'danger';
+    return 'neutral';
+  }
+  function statusBadge(state) {
+    return `<span class="badge ${stateTone(state)}"><span class="badge-dot" aria-hidden="true"></span>${escape(stateLabel(state))}</span>`;
+  }
+  function quotaFreshness(account) {
+    if (!account?.quota_usage_at) return { label: '待读取', tone: 'neutral' };
+    return account.quota_usage_cached ? { label: '历史', tone: 'waiting' } : { label: '实时', tone: 'success' };
+  }
+  function safeId(value) { return String(value).replace(/[^A-Za-z0-9_-]/g, '_'); }
+  function copyableId(label, value, focusKey) {
+    if (!present(value)) return `<p class="session-id"><span>${escape(label)}</span> <span>未提供</span></p>`;
+    return `<p class="session-id"><span>${escape(label)}</span> <code>${escape(value)}</code><button type="button" class="copy-id" data-action="copy-id" data-copy-value="${escape(value)}" data-focus-key="${escape(focusKey)}" aria-label="复制${escape(label)}">复制</button></p>`;
   }
   function metric(label, value) { return `<div><span class="metric-label">${escape(label)}</span><span class="metric-value">${escape(value)}</span></div>`; }
   function usageMarkup(usage) {
@@ -110,39 +148,112 @@
     if (!hasMetrics && !coverage) return `<p class="field-note">${escape(label)} · 暂无用量记录</p>`;
     return `<div class="usage-heading"><strong>${escape(label)}</strong>${coverage ? `<span>有用量记录 / 跟踪记录 ${escape(coverage)}</span>` : ''}</div>${hasMetrics ? usageMarkup(usage) : ''}`;
   }
+  const fixed = (value, digits, lowerBound) => {
+    const scale = 10 ** digits;
+    const scaled = value * scale;
+    const adjusted = lowerBound ? Math.floor(scaled + scaled * Number.EPSILON) / scale : value;
+    return adjusted.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  };
+  function compactTokens(value, lowerBound) {
+    if (!number(value)) return '未提供';
+    if (value < 10000) return formatNumber(value);
+    if (value < 1000000) return `${fixed(value / 10000, 1, lowerBound)}万`;
+    if (value < 100000000) return `${fixed(value / 10000, 0, lowerBound)}万`;
+    return `${fixed(value / 100000000, 2, lowerBound)}亿`;
+  }
+  function estimatedDollars(amount, lowerBound = false) {
+    if (!number(amount) || amount < 0) return '未提供';
+    if (amount === 0) return 'US$0';
+    if (amount < 0.0001) return '<US$0.0001';
+    return `US$${fixed(amount, amount < 1 ? 4 : 2, lowerBound)}`;
+  }
+  function reportScope(report) {
+    if (!report) return '暂无用量记录';
+    if (report.unit === 'cumulative') return `服务回执累计${report.through ? ` · 截至 ${formatDate(report.through)}` : ''}${report.partial ? ' · 部分可见' : ''}`;
+    const unit = report.unit === 'sessions' ? '个会话' : report.unit === 'runs' ? '次执行' : '次请求';
+    const covered = report.total ? `用量 ${report.observed} / ${report.total} ${unit}` : '暂无用量记录';
+    return `${covered}${report.missing_tasks ? ` · ${report.missing_tasks} 个任务未报告请求用量` : ''}`;
+  }
+  function usageTiles(report, className) {
+    const rate = number(report?.cache_hit_rate) ? `${(report.cache_hit_rate * 100).toFixed(1)}%` : '未提供';
+    const cacheDetail = number(report?.cache_basis?.input)
+      ? `命中 ${formatNumber(report.cache_basis.read)} token，占同批有记录输入 ${formatNumber(report.cache_basis.input)} token`
+      : '缺少可配对的输入与命中数据';
+    const partial = samples => Boolean(report?.incomplete || report?.missing_tasks || (samples ?? 0) < (report?.total ?? 0));
+    const estimate = estimatedDollars(report?.estimate?.usd, partial(report?.estimate?.samples));
+    const make = (key, label, value, detail, samples) => {
+      const missing = value === '未提供';
+      const limited = partial(samples);
+      const bound = limited && key !== 'cache' && !missing && !value.startsWith('<');
+      const coverage = number(samples) && report?.total ? `覆盖 ${samples} / ${report.total} 条记录` : '';
+      const scope = [coverage, report?.missing_tasks ? `${report.missing_tasks} 项缺少用量记录` : '',
+        limited && !missing ? (key === 'cache' ? '按已覆盖回执计算' : '实际累计可能更高') : ''].filter(Boolean).join(' · ');
+      const accessible = missing ? '无数据' : `${label} ${bound ? '至少 ' : ''}${value}${scope ? `，${scope}` : ''}${key === 'cost' && limited ? '，部分覆盖' : ''}${key === 'cost' ? '，官方标价估算，实际扣款以回执为准' : ''}`;
+      const partialMark = key === 'cost' && limited && !missing ? '<i class="usage-partial" aria-hidden="true">部分</i>' : '';
+      return `<div class="usage-tile" data-usage-metric="${key}" title="${escape([missing ? '未提供' : '', detail, scope].filter(Boolean).join(' · '))}"><span>${label}</span><strong${missing ? ' class="missing-usage"' : ''} aria-label="${escape(accessible)}">${bound ? '<i class="usage-lower-bound" aria-hidden="true">≥</i>' : ''}${escape(missing ? '—' : value)}</strong>${partialMark}</div>`;
+    };
+    const inputCoverage = report?.coverage?.input, outputCoverage = report?.coverage?.output;
+    return `<div class="${className}" aria-label="${escape(reportScope(report))}">${make('input', '输入 token', compactTokens(report?.input, partial(inputCoverage)), `输入 ${formatNumber(report?.input)} token`, inputCoverage)}${make('output', '输出 token', compactTokens(report?.output, partial(outputCoverage)), `输出 ${formatNumber(report?.output)} token`, outputCoverage)}${make('cache', '缓存命中率', rate, cacheDetail, report?.cache_basis?.samples)}${make('cost', '参考费用', estimate, '官方标价估算，实际扣款以回执为准', report?.estimate?.samples)}</div>`;
+  }
+  function reportDetails(report) {
+    if (!report) return '';
+    const price = report.estimate?.reference;
+    const sources = report.estimate?.sources ?? {};
+    const sourceText = [sources['opencode-list'] ? `OpenCode 回执标价 ${sources['opencode-list']} 笔` : '',
+      price ? `OpenCode ${price.model} ${price.date} 公开参考价 ${sources['opencode-reference']} 笔` : '',
+      sources['claude-cli'] ? `Claude CLI 估算 ${sources['claude-cli']} 笔` : ''].filter(Boolean).join(' · ');
+    const scope = reportScope(report);
+    const cache = number(report.cache_basis?.input)
+      ? `缓存命中率 ${number(report.cache_hit_rate) ? `${formatNumber(report.cache_hit_rate * 100)}%` : '未提供'} · 命中 ${formatNumber(report.cache_basis.read)} / 输入 ${formatNumber(report.cache_basis.input)} token，覆盖 ${report.cache_basis.samples} 条记录`
+      : '缺少可配对的缓存读取记录';
+    const quote = number(report.estimate?.usd) ? `${estimatedDollars(report.estimate.usd)} · 覆盖 ${report.estimate.samples} / ${report.total}` : '未提供';
+    const cost = number(report.balance?.usd) ? `<p class="field-note">OpenCode 回执余额扣款 ${escape(estimatedDollars(report.balance.usd))} · 覆盖 ${report.balance.samples} / ${report.total}</p>` : '';
+    return `<div class="usage-detail"><div class="usage-heading"><strong>用量与参考费用</strong><span>${escape(scope)}${report.partial ? ' · 数据部分覆盖' : ''}</span></div><div class="metrics">${metric('输入 token', formatNumber(report.input))}${metric('输出 token', formatNumber(report.output))}${metric('命中 token', formatNumber(report.cache_read))}${metric('缓存写入', formatNumber(report.cache_write))}</div><p class="field-note">${escape(cache)}</p><p class="field-note">参考费用 ${escape(quote)}${sourceText ? ` · ${escape(sourceText)}` : ''}</p>${cost}</div>`;
+  }
   function taskMarkup(id, tasks) {
     if (!Array.isArray(tasks) || !tasks.length) return '';
     const values = tasks.map(task => {
       if (typeof task === 'string') return task;
       if (!task || typeof task !== 'object') return '';
-      return [task.name || task.title || task.id, task.state || task.status ? stateLabel(task.state || task.status) : ''].filter(present).join(' · ');
+      const check = task.quota_check;
+      const cause = task.error_code === 'OPENCODE_GO_QUOTA_UNVERIFIED'
+        ? `${quotaLabel(check?.status ?? 'unverified')}，未发推理` : taskErrors[task.error_code];
+      const verified = cause && check?.last_verified_at ? `最近成功 ${formatReset(check.last_verified_at)}` : '';
+      return [task.name || task.title || task.id, task.state || task.status ? stateLabel(task.state || task.status) : '', cause, verified].filter(present).join(' · ');
     }).filter(Boolean);
     const key = `tasks:${id}`;
     return values.length ? `<details class="task-details" data-detail-key="${escape(key)}"${openDetails.has(key) ? ' open' : ''}><summary data-focus-key="${escape(key)}">最近任务（${values.length}）</summary><p class="task-line">${escape(values.join('；'))}</p></details>` : '';
   }
   function sessionTitle(item) {
-    const name = item.name || item.id || '未命名会话';
-    if (item.kind === 'conversation') return `<div class="session-name"><h4>${escape(name)}</h4></div>`;
-    const channel = item.backend ? `<span class="in-flight">${escape(backendNames[item.backend] ?? item.backend)}</span>` : '';
-    const detail = item.kind === 'provider' ? item.model : item.active_task_id && present(item.schedule_mode) ? `已接单 · 模式 ${item.schedule_mode}` : null;
-    const badge = detail ? `<span class="in-flight">${escape(detail)}</span>` : '';
-    const action = item.archive
-      ? `<button type="button" class="link-button" aria-label="恢复 ${escape(name)}" data-action="restore-session" data-id="${escape(item.id)}" disabled>恢复</button>`
-      : item.kind === 'provider' && !item.session_id ? '' : `<button type="button" class="link-button" aria-label="重命名 ${escape(name)}" data-action="rename" data-id="${escape(item.id)}" data-focus-key="rename:${escape(item.id)}">重命名</button>`;
-    const project = item.project_directory ? `<span class="session-project" title="${escape(item.working_directory || item.project_directory)}">${escape(item.project_directory)}</span>` : '';
-    return `<div class="session-name"><h4>${escape(name)}</h4><span class="badge ${stateClass(item.state)}">${escape(stateLabel(item.state))}</span>${channel}${badge}${project}</div>${action}`;
+    const name = item.name || '未命名会话';
+    const channel = item.backend ? backendNames[item.backend] ?? item.backend : '';
+    const model = typeof item.model === 'string' ? item.model : '';
+    const fullExecutor = [channel, model].filter(present).join(' · ');
+    const shortChannel = item.backend === 'antigravity-claude' ? '反重力' : channel;
+    const executor = model && !model.toLowerCase().startsWith(channel.toLowerCase()) && shortChannel
+      ? `${shortChannel} · ${model}` : model || shortChannel;
+    const status = item.kind === 'conversation' ? '<span class="badge neutral">仅设置</span>' : statusBadge(item.state);
+    return `<div class="session-name"><div class="session-status">${status}</div><h4 title="${escape(name)}">${escape(name)}</h4><span class="session-executor" title="${escape(fullExecutor)}">${escape(executor)}</span></div>`;
+  }
+  function sessionActionsMarkup(item) {
+    const name = item.name || '未命名会话';
+    if (item.archive) return `<button type="button" class="row-action" aria-label="恢复 ${escape(name)}" data-action="restore-session" data-id="${escape(item.id)}" disabled>恢复</button>`;
+    if (item.kind === 'conversation' || (item.kind === 'provider' && !item.session_id)) return '';
+    return `<button type="button" class="row-action" aria-label="重命名 ${escape(name)}" data-action="rename" data-id="${escape(item.id)}" data-focus-key="rename:${escape(item.id)}">改名</button>`;
   }
   function sessionDetails(item) {
     const id = String(item.id ?? '');
     if (item.archive) {
       const handle = item.kind === 'provider' ? item.session_id ?? id : id;
-      return `<p class="session-id">${escape(handle)}</p><p class="field-note">末次活动 ${escape(formatDate(item.archive.last_activity_at))} · 归档于 ${escape(formatDate(item.archive.at))}</p>${taskMarkup(id, item.tasks)}`;
+      return `${copyableId('会话 ID', handle, `copy-id:${id}:archive`)}<p class="field-note">末次活动 ${escape(formatDate(item.archive.last_activity_at))} · 归档于 ${escape(formatDate(item.archive.at))}</p>${reportDetails(item.usage_report)}${taskMarkup(id, item.tasks)}`;
     }
+    const acceptedMode = item.active_task_id && present(item.schedule_mode)
+      ? `<p class="field-note">已接单 · 模式 ${escape(item.schedule_mode)}</p>` : '';
     if (item.kind === 'provider') {
       const usage = item.usage;
       const metrics = usage ? { input: usage.input_tokens, output: usage.output_tokens,
         reasoning: usage.thinking_tokens, cache_read: usage.cache_read_tokens } : null;
-      return `<p class="session-id">模型会话 ${escape(item.session_id ?? '等待回执')}</p>${taskMarkup(id, item.tasks)}${usageBlock('会话累计', metrics)}`;
+      return `${copyableId('模型会话', item.session_id, `copy-id:${id}:provider`)}${acceptedMode}${taskMarkup(id, item.tasks)}${reportDetails(item.usage_report) || usageBlock('会话累计', metrics)}`;
     }
     const boundId = item.binding?.account_id;
     const accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
@@ -154,41 +265,78 @@
     const boundAccount = accounts.find(account => account.id === boundId);
     const versionChanged = present(item.binding?.version) && present(boundAccount?.credential_version) && String(item.binding.version) !== String(boundAccount.credential_version);
     const controller = item.controller;
-    const controllerText = controller ? [present(controller.source) ? `来源 ${controller.source}` : '', present(controller.scope) ? `范围 ${controller.scope}` : '', present(controller.session_id) ? `会话 ${controller.session_id}` : '', present(controller.epoch) ? `轮次 ${controller.epoch}` : ''].filter(Boolean).join(' · ') || '信息未提供' : '暂无活动协调者';
+    const controllerText = controller ? [present(controller.source) ? `来源 ${controller.source}` : '', present(controller.scope) ? `范围 ${controller.scope}` : '', present(controller.epoch) ? `轮次 ${controller.epoch}` : ''].filter(Boolean).join(' · ') || '信息未提供' : '暂无活动协调者';
+    const controllerSession = controller?.session_id ? copyableId('协调者会话', controller.session_id, `copy-id:${id}:controller`) : '';
     const bindingText = item.binding ? `${accountName(boundId)} · ${versionLabel(item.binding.version)}` : '未绑定';
     const pending = item.pending_binding ? `<p class="notice">切换待生效 → ${escape(accountName(item.pending_binding.account_id))} · ${escape(versionLabel(item.pending_binding.version ?? item.pending_binding.credential_version))}</p>` : '';
     const versionNotice = versionChanged && !item.pending_binding ? `<p class="notice">账号版本与当前绑定不同（${escape(versionLabel(boundAccount.credential_version))}）；选择该账号并申请切换以应用。</p>` : '';
     const currentTask = item.active_task_id && Array.isArray(item.tasks) ? item.tasks.find(task => task?.id === item.active_task_id) : null;
     const currentKey = `current:${id}`;
-    const currentUsage = currentTask ? `<details class="task-details" data-detail-key="${escape(currentKey)}"${openDetails.has(currentKey) ? ' open' : ''}><summary data-focus-key="${escape(currentKey)}">当前任务用量</summary><p class="task-line">${escape(currentTask.id)}</p>${usageBlock('当前任务', currentTask.usage)}</details>` : '';
+    const currentUsage = currentTask ? `<details class="task-details" data-detail-key="${escape(currentKey)}"${openDetails.has(currentKey) ? ' open' : ''}><summary data-focus-key="${escape(currentKey)}">当前任务用量</summary>${copyableId('任务 ID', currentTask.id, `copy-id:${id}:task`)}${usageBlock('当前任务', currentTask.usage)}</details>` : '';
     const bindingActions = unsupportedBackend || !usableAccounts.length
       ? `<p class="field-note">${unsupportedBackend ? '此渠道不支持 OpenCode Go 账号绑定。' : '无可切换的 OpenCode Go 账号。'}</p>`
       : `<div class="binding-actions"><select aria-label="${escape(item.name || id)} 的目标账号" data-bind-select="${escape(id)}" data-focus-key="binding:${escape(id)}"${item.pending_binding ? ' disabled' : ''}>${options}</select><button type="button" class="button" data-action="rebind" data-id="${escape(id)}" data-focus-key="rebind:${escape(id)}" disabled>申请切换</button></div>`;
-    return `<p class="session-id">DSF ID ${escape(id || '未提供')}</p><div class="details"><span>协调者 <strong>${escape(controllerText)}</strong></span><span>绑定 <strong>${escape(bindingText)}</strong></span>${present(item.backend) ? `<span>渠道 <strong>${escape(item.backend)}</strong></span>` : ''}</div>${taskMarkup(id, item.tasks)}${usageBlock('会话累计', item.usage)}${currentUsage}${pending}${versionNotice}${bindingActions}`;
+    return `${copyableId('DSF ID', id, `copy-id:${id}:dsf`)}<div class="details"><span>协调者 <strong>${escape(controllerText)}</strong></span><span>绑定 <strong>${escape(bindingText)}</strong></span>${present(item.backend) ? `<span>渠道 <strong>${escape(item.backend)}</strong></span>` : ''}</div>${controllerSession}${acceptedMode}${taskMarkup(id, item.tasks)}${reportDetails(item.usage_report) || usageBlock('会话累计', item.usage)}${currentUsage}${pending}${versionNotice}${bindingActions}`;
   }
-  function quotaWindow(label, value) {
-    const percent = value?.percent;
-    const hasPercent = number(percent) && percent >= 0 && percent <= 100;
-    const percentText = hasPercent ? `${formatNumber(percent)}%` : '未提供';
-    const meter = hasPercent ? `<progress class="meter" max="100" value="${percent}" aria-label="${escape(label)}已用额度 ${escape(percentText)}"></progress>` : '<div class="meter" aria-hidden="true"></div>';
-    const status = value?.status ? quotaLabel(value.status) : '';
-    const reset = value?.resets_at ? `重置 ${formatDate(value.resets_at)}` : '';
-    return `<div><div class="window-label"><span>${escape(label)}</span><strong>${escape(percentText)}</strong></div>${meter}${status || reset ? `<p class="window-note">${escape([status, reset].filter(Boolean).join(' · '))}</p>` : ''}</div>`;
+  function quotaHead(kind) {
+    return `<div class="quota-table-head" aria-hidden="true"><span>周期</span><span></span><span>${kind === 'used' ? '已用' : '剩余'}</span><span>重置</span></div>`;
+  }
+  function quotaLine(label, value, kind, origin = '') {
+    const raw = kind === 'used' ? value?.percent : value?.remaining_percent;
+    const hasValue = number(raw) && raw >= 0 && raw <= 100;
+    const percent = hasValue ? `${formatNumber(raw)}%` : '—';
+    let tone = '';
+    if (hasValue) {
+      if (kind === 'used') tone = raw >= 95 ? 'danger' : raw >= 80 ? 'waiting' : '';
+      else tone = raw <= 5 ? 'danger' : raw <= 20 ? 'waiting' : '';
+    }
+    let reset = value?.resets_at ? formatReset(value.resets_at) : '—';
+    let abnormal = false;
+    if (kind === 'used' && (value?.status === 'rate-limited' || raw === 100)) {
+      reset = hasValue && raw >= 100 ? '已用尽' : '受限';
+      abnormal = true;
+      if (!tone) tone = 'waiting';
+    } else if (kind === 'remaining' && value?.expired) {
+      reset = '已过期'; abnormal = true;
+      if (!tone) tone = 'waiting';
+    } else if (kind === 'remaining' && hasValue && raw <= 0) {
+      reset = '已用尽'; abnormal = true;
+    }
+    const detail = abnormal ? reset : reset === '—' ? '' : `重置 ${reset}`;
+    const aria = `${label}，${kind === 'used' ? '已用' : '剩余'} ${percent}${detail ? `，${detail}` : ''}${origin ? `，${origin}` : ''}`;
+    const meter = hasValue ? `<progress class="meter" max="100" value="${raw}" aria-label="${escape(aria)}"></progress>` : '<span class="meter" aria-hidden="true"></span>';
+    return `<div class="quota-line${tone ? ` tone-${tone}` : ''}" role="group" aria-label="${escape(aria)}"><span class="quota-period">${escape(label)}${origin ? ` <small>${escape(origin)}</small>` : ''}</span>${meter}<span class="quota-percent">${escape(percent)}</span><span class="quota-reset${abnormal ? ' is-status' : ''}" title="${escape(value?.reset_estimated ? '预计重置时间' : detail)}">${escape(reset)}</span></div>`;
   }
   function formatDate(value) {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? String(value) : new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
   }
+  function formatClock(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+  }
+  function formatReset(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return `${date.getMonth() + 1}/${date.getDate()} ${formatClock(date)}`;
+  }
   function accountMarkup(account) {
     const status = quotaLabel(account.quota_status);
-    const badge = account.quota_status === 'ready' ? 'active' : account.quota_status ? 'warn' : '';
+    const statusTone = !account.quota_status ? 'neutral' : account.quota_status === 'ready' ? 'success'
+      : ['invalid-key', 'no-entitlement', 'balance-blocked'].includes(account.quota_status) ? 'danger' : 'waiting';
+    const freshness = quotaFreshness(account);
     const usage = account.usage || {};
-    const windows = Object.entries(windowNames).map(([key, label]) => quotaWindow(label, usage[key])).join('');
     const meta = [present(account.pool_id) ? `池 ${account.pool_id}` : '', present(account.credential_version) ? `凭据 ${versionLabel(account.credential_version)}` : '', number(account.active_count) ? `活动 ${formatNumber(account.active_count)}${number(account.max_parallel) ? ` / ${formatNumber(account.max_parallel)}` : ''}` : ''].filter(Boolean).join(' · ');
     const detailKey = `account:${account.id}`;
-    const quotaReading = account.quota_usage_at ? `<p class="field-note">${account.quota_usage_cached ? '上次成功记录' : '官方读取'} · ${escape(formatDate(account.quota_usage_at))}</p>`
-      : '<p class="field-note">等待官方额度。服务会自动检查。</p>';
-    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || account.id)}</strong><span class="badge ${badge}">${escape(status)}</span></div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}${quotaReading}<div class="windows">${windows}</div><details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号累计令牌与请求</summary>${usageBlock('账号累计', account.tokens)}</details></article>`;
+    const reading = account.quota_usage_at
+      ? `${account.quota_usage_cached ? '<span class="data-freshness waiting">历史</span>' : ''}<span>最近成功 ${escape(formatReset(account.quota_usage_at))}</span>`
+      : '<span>等待自动更新</span>';
+    const table = `${quotaHead('used')}${Object.entries(windowNames).map(([key, label]) => quotaLine(label, usage[key], 'used')).join('')}`;
+    const began = new Date(account.usage_report?.from ?? NaN);
+    const scope = Number.isNaN(began.getTime()) ? '本机累计（自首次记录）'
+      : `本机累计 · 自 ${new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' }).format(began)} 起`;
+    const accounting = `<div class="account-usage"><p>${escape(scope)}</p>${usageTiles(account.usage_report, 'account-metrics')}</div>`;
+    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || '未命名账号')}</strong>${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}</div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div><div class="account-caption">${reading}</div><div class="quota-table">${table}</div>${accounting}<details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号详情</summary><div class="account-detail-line">${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}${freshness.label === '待读取' ? '' : `<span class="data-freshness ${freshness.tone}">${freshness.label}</span>`}<span>${escape(account.quota_usage_at ? `最近成功 ${formatReset(account.quota_usage_at)}` : '等待自动更新')}</span></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}${reportDetails(account.usage_report) || usageBlock('账号累计', account.tokens)}</details></article>`;
   }
   function scheduleValue(schedule) {
     if (schedule?.inherited) return 'inherit';
@@ -215,8 +363,8 @@
     const missingCalendar = global && modes.some(info => info.reason === 'calendar-unavailable');
     const reason = selected?.reason ?? (missingCalendar ? 'calendar-unavailable'
       : selected?.fallback_ready === false ? 'hy4-unavailable' : null);
-    const phase = global && schedule.phase ? `<p class="schedule-meta">${escape(phaseNames[schedule.phase] || schedule.phase)}</p>` : '';
-    updateMarkup(container, `<div class="${global ? 'default-schedule' : ''}"><div class="schedule-actions"><label>${global ? '' : '<span>下次接单</span>'}<select aria-label="${escape(name)}的峰谷模式" data-schedule-select="${escape(key)}" data-scope="${escape(scope)}" data-focus-key="schedule:${escape(key)}">${options}</select></label><button type="button" class="button" data-action="set-schedule" data-scope="${escape(scope)}" data-focus-key="apply:${escape(key)}" aria-label="应用 ${escape(name)}的峰谷模式" disabled>应用</button></div>${phase}${reason ? `<p class="mode-help">${escape(reasonNames[reason] || reason)}</p>` : ''}</div>`);
+    const phase = global && schedule.phase ? `<span class="schedule-phase">${escape(phaseNames[schedule.phase] || schedule.phase)}</span>` : '';
+    updateMarkup(container, `<div class="schedule-block ${global ? 'default-schedule' : ''}"><div class="compact-field schedule-actions"><span class="control-label">峰谷</span><select aria-label="${escape(name)}的峰谷模式" data-schedule-select="${escape(key)}" data-scope="${escape(scope)}" data-focus-key="schedule:${escape(key)}">${options}</select><button type="button" class="button small inline-apply" data-action="set-schedule" data-scope="${escape(scope)}" data-focus-key="apply:${escape(key)}" aria-label="应用 ${escape(name)}的峰谷模式" disabled>应用</button>${phase}</div>${reason ? `<p class="mode-help">${escape(reasonNames[reason] || reason)}</p>` : ''}</div>`);
     const select = container.querySelector('[data-schedule-select]');
     const draft = scheduleSelections.get(key);
     const desired = draft?.scope === scope && [...select.options].some(option => option.value === draft.value) ? draft.value : current;
@@ -229,51 +377,219 @@
       const sample = records.get(group);
       const windows = Object.entries(quotaPeriods).map(([key, name]) => {
         const value = sample?.windows?.[key];
-        const percent = value ? `${formatNumber(value.remaining_percent)}%` : '尚未记录';
         const official = value?.source === 'official-antigravity-cli';
         const previous = value?.expired || (official && reading && (reading.status !== 'ready' || value.recorded_at !== reading.checked_at));
-        const origin = official ? (previous ? '上次官方记录' : '官方读取') : '手工记录';
-        const detail = value ? [`${origin} ${formatDate(value.recorded_at ?? sample.recorded_at)}`,
-          value.resets_at ? `${value.expired ? '已到重置时间' : value.reset_estimated ? '约重置' : '重置'} ${formatDate(value.resets_at)}` : '重置时间未记录'].join(' · ') : '';
-        return `<div class="quota-reading"><span>${name}</span><strong${previous ? ' class="expired-quota"' : ''}>${escape(previous ? `旧记录 ${percent}` : percent)}</strong>${detail ? `<small>${escape(detail)}</small>` : ''}</div>`;
+        const origin = !value ? '' : !official ? '手工' : previous ? '历史' : '';
+        return quotaLine(name, value, 'remaining', origin);
       }).join('');
-      const source = sample?.source === 'official-antigravity-cli' ? '官方读取' : sample?.source === 'mixed' ? '按窗口显示来源'
-        : sample ? '手工记录' : '尚未记录';
-      return `<article class="quota-row"><div class="quota-top"><strong>${escape(label)}</strong><span>${source}</span></div><div class="quota-windows">${windows}</div></article>`;
+      return `<article class="quota-row"><h3 class="quota-group">${escape(label)}</h3><div class="quota-table">${quotaHead('remaining')}${windows}</div></article>`;
     }).join('');
   }
   function renderAntigravityStatus(reading) {
     if (quotaRefreshing || !reading) return;
-    const text = reading.status === 'refreshing' ? '正在读取官方额度…'
-      : reading.status === 'ready' ? `官方额度已刷新 · ${formatDate(reading.checked_at)}`
-      : reading.message ? [reading.message, reading.next_attempt_at ? `自动重试 ${formatDate(reading.next_attempt_at)}` : ''].filter(Boolean).join(' · ')
-      : reading.status === 'unavailable' ? '官方额度读取组件当前不可用。' : '等待官方额度。';
-    refs.quotaRefreshStatus.hidden = false;
+    if (quotaRefreshError && reading.status === 'ready' && reading.checked_at !== quotaRefreshFailureCheckedAt) {
+      quotaRefreshError = '';
+      quotaRefreshFailureCheckedAt = null;
+    }
+    refs.antigravityMeta.textContent = reading.status === 'ready' ? `剩余额度 · 官方读取 ${formatClock(reading.checked_at)}` : '剩余额度';
+    if (quotaRefreshError && reading.status !== 'refreshing') {
+      refs.quotaRefreshStatus.hidden = false;
+      refs.quotaRefreshStatus.textContent = quotaRefreshError;
+      refs.quotaRefreshStatus.classList.add('error');
+      return;
+    }
+    const failed = reading.status === 'unavailable';
+    const base = reading.status === 'refreshing' ? '正在读取官方额度…'
+      : reading.status === 'ready' ? `官方读取 ${formatDate(reading.checked_at)}`
+      : reading.message || (failed ? '官方额度读取失败。' : '等待官方额度。');
+    const retry = failed ? `已保留上次数据，可直接重试${reading.next_attempt_at ? `；自动重试 ${formatDate(reading.next_attempt_at)}` : ''}` : '';
+    const text = [base, retry].filter(Boolean).join(' · ');
+    refs.quotaRefreshStatus.hidden = reading.status === 'ready';
     refs.quotaRefreshStatus.textContent = text;
+    refs.quotaRefreshStatus.classList.toggle('error', failed);
+  }
+  function renderProviderUsage(reports) {
+    const known = Array.isArray(reports) ? reports : [];
+    refs.providerUsage.hidden = !known.length;
+    updateMarkup(refs.providerUsageList, known.map(item => {
+      const label = item.backend === 'gemini' ? 'Gemini' : '反重力 Claude';
+      return `<section class="provider-usage-row"><h3>${label}</h3>${usageTiles(item.usage_report, 'account-metrics provider-metrics')}<p class="field-note">${escape(reportScope(item.usage_report))}${item.usage_report?.partial ? ' · 部分' : ''}</p></section>`;
+    }).join(''));
   }
   function updateMarkup(element, html) {
     if (lastMarkup.get(element) === html) return;
     element.innerHTML = html;
     lastMarkup.set(element, html);
   }
-  function routeMarkup(item) {
-    const route = conversationRoutes.get(item.schedule_scope);
-    if (!route) return '';
-    const choices = Array.isArray(snapshot.route_choices) ? snapshot.route_choices : [];
-    const selected = routeSelections.get(route.scope) ?? route.backend;
-    const options = [...new Set([...choices, route.backend])].map(backend =>
-      `<option value="${escape(backend)}"${backend === selected ? ' selected' : ''}${choices.includes(backend) ? '' : ' disabled'}>${escape(backendNames[backend] ?? backend)}</option>`).join('');
+  function editorSettings(type, item) {
+    const scope = item.schedule_scope;
+    if (type === 'schedule') {
+      const schedule = schedules.get(scope);
+      if (!schedule) return null;
+      const current = scheduleValue(schedule);
+      const options = [1, 2, 3].map(mode => {
+        const info = schedule.modes?.find(entry => Number(entry.mode) === mode);
+        const disabled = (info?.selectable ?? info?.ready) !== true;
+        const note = info?.reason && reasonNames[info.reason];
+        return { value: String(mode), label: `${modeLabel(mode)}${disabled ? ' · 未就绪' : ''}`, disabled, note };
+      });
+      if (typeof schedule.inherited === 'boolean') options.unshift({ value: 'inherit', label: globalModeLabel(schedules.get('runtime')?.mode) });
+      const chosen = scheduleSelections.get(item.id)?.value ?? current;
+      return { options, current, chosen, scope, action: 'set-schedule', label: '保存' };
+    }
+    const route = conversationRoutes.get(scope);
+    if (!route) return null;
+    if (type === 'route') {
+      const choices = Array.isArray(snapshot.route_choices) ? snapshot.route_choices : [];
+      const options = [...new Set([...choices, route.backend].filter(present))].map(value =>
+        ({ value, label: backendNames[value] ?? value, disabled: !choices.includes(value) }));
+      return { options, current: route.backend, chosen: routeSelections.get(scope) ?? route.backend, scope,
+        action: 'set-conversation-route', label: '保存' };
+    }
     const sol = snapshot.sol_coordinator;
-    const source = sourceSelections.get(route.scope) ?? route.coordinator_mode ?? 'subscription';
-    const apiStatus = sol?.ready ? '受保护 API 已就绪' : !sol?.configured ? '本项目未配置受保护 API'
+    const current = route.coordinator_mode ?? 'subscription';
+    const options = [{ value: 'subscription', label: '订阅' }, { value: 'api', label: '受保护 API' }]
+      .map(option => ({ ...option, disabled: !sol?.configured }));
+    const note = sol?.ready ? '' : !sol?.configured ? '本项目尚未配置受保护 API'
       : sol.code === 'SOL_BROKER_CHECKING' ? '正在检查受保护 API' : '受保护 API 暂不可用';
-    return `<div class="binding-actions"><label for="route-${escape(item.id)}">下一项执行者</label><select id="route-${escape(item.id)}" data-route-select="${escape(route.scope)}" data-focus-key="route:${escape(item.id)}">${options}</select><button type="button" class="button small" data-action="set-route" data-scope="${escape(route.scope)}" data-focus-key="set-route:${escape(item.id)}" disabled>保存路线</button></div>
-      <div class="binding-actions"><label for="source-${escape(item.id)}">Sol 协调来源</label>
-      <select id="source-${escape(item.id)}" data-source-select="${escape(route.scope)}" data-focus-key="source:${escape(item.id)}"${sol?.configured ? '' : ' disabled'}>
-      <option value="subscription"${source === 'subscription' ? ' selected' : ''}>订阅</option>
-      <option value="api"${source === 'api' ? ' selected' : ''}>受保护 API</option>
-      </select><button type="button" class="button small" data-action="set-sol-source" data-scope="${escape(route.scope)}" data-focus-key="set-sol-source:${escape(item.id)}" disabled>保存 Sol 来源</button>
-      <span class="field-note" title="${escape(sol?.code ?? '')}">${apiStatus}</span></div>`;
+    return { options, current, chosen: sourceSelections.get(scope) ?? current, scope, note,
+      action: 'set-sol-coordinator-mode', label: '保存' };
+  }
+  function globalModeLabel(mode) {
+    return `全局 · ${mode === 1 ? '无峰谷' : mode === 2 ? '峰时 WorkBuddy' : mode === 3 ? '原峰谷' : '沿用设置'}`;
+  }
+  function renderSessionControls(row, item) {
+    const id = row.dataset.session;
+    const schedule = item.archive ? null : schedules.get(item.schedule_scope);
+    const route = item.archive ? null : conversationRoutes.get(item.schedule_scope);
+    const values = {};
+    if (schedule) values.schedule = schedule.inherited
+      ? { text: globalModeLabel(schedules.get('runtime')?.mode ?? schedule.mode), inherited: true }
+      : { text: present(schedule.mode) ? `模式 ${schedule.mode}` : '未提供', full: modeLabel(schedule.mode), altered: schedule.inherited === false };
+    if (route) {
+      values.route = { text: compactBackendNames[route.backend] ?? backendNames[route.backend] ?? route.backend ?? '默认', altered: route.source === 'conversation' };
+      values.source = route.coordinator_mode === 'api' ? { text: '保护 API', full: '受保护 API', altered: true } : { text: '订阅' };
+    }
+    const active = rowEditor?.id === id && Object.hasOwn(values, rowEditor.type) ? rowEditor.type : '';
+    row.classList.toggle('editing', Boolean(active));
+    row.classList.toggle('needs-review', stateTone(item.state) === 'attention');
+    const triggers = row.querySelector('.inline-triggers');
+    updateMarkup(triggers, Object.entries(values).map(([type, value]) =>
+      `<button type="button" class="setting-trigger${value.altered ? ' is-altered' : ''}${value.inherited ? ' is-inherited' : ''}" data-setting="${type}" data-focus-key="trigger:${type}:${escape(id)}" aria-controls="setting-popover" aria-expanded="${type === active}" aria-label="${settingLabels[type]} ${escape(value.full ?? value.text)}" title="${settingLabels[type]} ${escape(value.full ?? value.text)}"><span class="setting-label">${settingLabels[type]}</span>${type === 'source' && value.altered ? '<span class="lock-icon" aria-hidden="true"></span>' : ''}<strong>${escape(value.text)}</strong></button>`).join(''));
+    const inline = row.querySelector('.inline-settings');
+    inline.hidden = !Object.keys(values).length;
+    const summary = row.querySelector('.session-summary');
+    if (summary) {
+      const summaryText = [
+        values.schedule ? `${settingLabels.schedule} ${values.schedule.text}` : '',
+        values.route ? `${settingLabels.route} ${values.route.text}` : '',
+        values.source ? `${settingLabels.source} ${values.source.text}` : ''
+      ].filter(Boolean).join(' · ');
+      summary.textContent = summaryText;
+      summary.title = summaryText;
+    }
+    if (narrowLayoutQuery.matches) {
+      const menu = row.querySelector('.session-menu');
+      if (triggers.parentElement !== menu) menu.insertBefore(triggers, menu.firstElementChild);
+    } else if (triggers.parentElement !== inline) {
+      inline.append(triggers);
+    }
+  }
+  function activeSetting() {
+    const row = rowEditor && sessionRows.get(rowEditor.id);
+    return row?.isConnected ? row.querySelector(`[data-setting="${rowEditor.type}"]`) : null;
+  }
+  function positionEditor() {
+    const popup = refs.settingPopover;
+    const anchor = activeSetting();
+    if (!anchor || popup.hidden) return;
+    const box = anchor.getBoundingClientRect();
+    const list = refs.sessionScroll.getBoundingClientRect();
+    if (box.bottom <= list.top || box.top >= list.bottom || !box.width) {
+      closeRowEditor(anchor.closest('[data-session]'), false);
+      return;
+    }
+    const gap = 6, margin = 8;
+    const { width, height } = popup.getBoundingClientRect();
+    const left = Math.max(margin, Math.min(box.left, innerWidth - width - margin));
+    const top = box.bottom + gap + height <= innerHeight - margin || box.top < innerHeight / 2
+      ? Math.min(box.bottom + gap, innerHeight - height - margin) : box.top - height - gap;
+    popup.style.left = `${left}px`;
+    popup.style.top = `${Math.max(margin, top)}px`;
+  }
+  function renderRowEditor() {
+    const popup = refs.settingPopover;
+    const item = rowEditor && sessions.get(rowEditor.id);
+    const settings = item && !item.archive && editorSettings(rowEditor.type, item);
+    if (!settings || !activeSetting()) {
+      if (popup.hidePopover && popup.matches(':popover-open')) popup.hidePopover();
+      popup.hidden = true;
+      return;
+    }
+    const { type, id } = rowEditor;
+    const options = settings.options.map(option =>
+      `<label class="setting-choice"${option.note ? ` title="${escape(option.note)}"` : ''}><input type="radio" name="row-setting" value="${escape(option.value)}" data-editor-option data-focus-key="option:${type}:${escape(id)}:${escape(option.value)}"${option.disabled ? ' disabled' : ''}><span>${escape(option.label)}</span></label>`).join('');
+    updateMarkup(popup, `<h3 id="setting-popover-label">${settingLabels[type]}</h3><div class="setting-choices" role="radiogroup" aria-labelledby="setting-popover-label">${options}</div>${settings.note ? `<p class="field-note">${escape(settings.note)}</p>` : ''}<div class="setting-footer"><button type="button" class="button small" data-editor-cancel data-focus-key="editor:cancel:${escape(type)}:${escape(id)}">取消</button><button type="button" class="button primary small" data-editor-apply data-focus-key="editor:apply:${escape(type)}:${escape(id)}" hidden>${settings.label}</button></div>`);
+    for (const radio of popup.querySelectorAll('[data-editor-option]')) radio.checked = radio.value === settings.chosen;
+    popup.hidden = false;
+    if (popup.showPopover && !popup.matches(':popover-open')) popup.showPopover();
+    updateEditorControls();
+    positionEditor();
+  }
+  function updateEditorControls() {
+    const popup = refs.settingPopover;
+    if (popup.hidden || !rowEditor) return;
+    const item = sessions.get(rowEditor.id);
+    const settings = item && editorSettings(rowEditor.type, item);
+    if (!settings) return;
+    const apply = popup.querySelector('[data-editor-apply]');
+    const legal = settings.options.some(option => option.value === settings.chosen && !option.disabled);
+    const mode = settings.chosen === 'inherit' ? null : Number(settings.chosen);
+    const retry = rowEditor.type === 'schedule' && pendingCommands.has(JSON.stringify(['set-schedule', { scope: settings.scope, mode }, false]));
+    apply.hidden = false;
+    apply.disabled = !permitted() || !legal || (!retry && settings.current === settings.chosen);
+  }
+  function closeRowEditor(row, discard, restoreFocus = true) {
+    if (!row || rowEditor?.id !== row.dataset.session) return;
+    const { id, type } = rowEditor;
+    const item = sessions.get(id);
+    if (discard && item) {
+      if (type === 'schedule') scheduleSelections.delete(id);
+      else (type === 'source' ? sourceSelections : routeSelections).delete(item.schedule_scope);
+    }
+    const narrowRestore = Boolean(restoreFocus && narrowLayoutQuery.matches);
+    if (narrowRestore) expandedRows.delete(id);
+    rowEditor = null;
+    render();
+    if (restoreFocus) {
+      const target = narrowRestore ? row.querySelector('[data-row-more]') : row.querySelector(`[data-setting="${type}"]`);
+      target?.focus({ preventScroll: true });
+    }
+  }
+  function setSessionDetails(row, id, open) {
+    const item = sessions.get(id);
+    const button = row.querySelector('[data-session-details-toggle]');
+    const panel = row.querySelector('.session-details-panel');
+    if (!button || !panel || !item) return;
+    open = Boolean(open) && item.kind !== 'conversation';
+    if (open) openSessionDetails.add(id); else openSessionDetails.delete(id);
+    row.classList.toggle('details-open', open);
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? '收起' : '详情';
+    panel.hidden = !open;
+    if (open) {
+      updateMarkup(panel, sessionDetails(item));
+      updateControls();
+    }
+  }
+  function setRowExpanded(row, id, open) {
+    const button = row.querySelector('[data-row-more]');
+    const menu = row.querySelector('.session-menu');
+    if (!button || !menu) return;
+    open = Boolean(open) && !button.hidden;
+    if (open) expandedRows.add(id); else expandedRows.delete(id);
+    button.setAttribute('aria-expanded', String(open));
+    menu.hidden = !open;
   }
   function renderSessionList(list, items) {
     if (!items.length && !list.firstElementChild) return;
@@ -285,19 +601,36 @@
         row = document.createElement('article');
         row.className = 'session-row';
         row.dataset.session = id;
-        row.innerHTML = `<div class="session-title"></div><div class="conversation-route"></div><div class="session-schedule"></div><details class="session-details" data-session-details="${escape(id)}"><summary data-focus-key="details:${escape(id)}">详情与用量</summary><div class="session-data"></div></details>`;
+        const suffix = safeId(id);
+        row.innerHTML = `<div class="session-head"><div class="session-title"></div><div class="session-actions"><div class="session-archive-action"></div><button type="button" class="row-action row-more" data-row-more aria-expanded="false" aria-controls="session-menu-${suffix}" aria-label="更多操作" title="更多操作" hidden>⋯</button></div></div><div class="session-menu" id="session-menu-${suffix}" hidden><button type="button" class="row-action session-details-toggle" data-session-details-toggle aria-expanded="false" aria-controls="session-details-panel-${suffix}">详情</button><div class="session-actions-dynamic"></div></div><div class="inline-settings"><div class="inline-triggers"></div></div><div class="session-summary"></div><div class="session-metrics-container"></div><div class="session-details-panel" id="session-details-panel-${suffix}" hidden></div>`;
         sessionRows.set(id, row);
       }
       if (row !== next) list.insertBefore(row, next);
       next = row.nextElementSibling;
-      const [title, route, selector, details] = row.children;
+      const title = row.querySelector('.session-title');
+      const dynamic = row.querySelector('.session-actions-dynamic');
+      const detailsButton = row.querySelector('[data-session-details-toggle]');
+      const detailsPanel = row.querySelector('.session-details-panel');
+      const more = row.querySelector('[data-row-more]');
       updateMarkup(title, sessionTitle(item));
-      updateMarkup(route, item.archive ? '' : routeMarkup(item));
-      details.hidden = item.kind === 'conversation';
-      if (item.archive) updateMarkup(selector, '');
-      else renderSchedule(selector, schedules.get(item.schedule_scope), id, item.name || id,
-        item.schedule_scope ? '服务未提供该对话的峰谷设置。' : '对话归属待核实，暂不可设置峰谷。');
-      if (details.open) updateMarkup(details.lastElementChild, sessionDetails(item));
+      updateMarkup(dynamic, item.archive ? '' : sessionActionsMarkup(item));
+      updateMarkup(row.querySelector('.session-archive-action'), item.archive ? sessionActionsMarkup(item) : '');
+      renderSessionControls(row, item);
+      updateMarkup(row.querySelector('.session-metrics-container'), usageView ? usageTiles(item.usage_report, 'session-metrics') : '');
+      const canDetails = item.kind !== 'conversation';
+      if (!canDetails) openSessionDetails.delete(id);
+      detailsButton.hidden = !canDetails;
+      const expanded = canDetails && openSessionDetails.has(id);
+      row.classList.toggle('details-open', expanded);
+      detailsButton.setAttribute('aria-expanded', String(expanded));
+      detailsButton.textContent = expanded ? '收起' : usageView ? '用量明细' : '详情';
+      detailsPanel.hidden = !expanded;
+      if (expanded) updateMarkup(detailsPanel, sessionDetails(item));
+      const hasSettings = row.querySelector('.inline-triggers')?.childElementCount > 0;
+      const hasControls = canDetails || dynamic.childElementCount > 0 || (narrowLayoutQuery.matches && hasSettings);
+      if (!hasControls) expandedRows.delete(id);
+      more.hidden = !hasControls;
+      setRowExpanded(row, id, expandedRows.has(id) && hasControls);
     }
     while (next) {
       const extra = next;
@@ -309,7 +642,7 @@
   function stateGroup(item) {
     if (item.archive) return 'archived';
     if (item.kind === 'conversation') return 'conversation';
-    if (isIdle(item)) return 'idle';
+    if (item.state === 'idle') return 'idle';
     if (['active', 'running', 'tools', 'starting', 'stopping'].includes(item.state)) return 'running';
     if (['queued', 'wait_quota'].includes(item.state)) return 'waiting';
     if (['unknown', 'unknown-live', 'unknown_after_disconnect'].includes(item.state)) return 'attention';
@@ -317,6 +650,7 @@
   }
   function searchable(value) { return String(value ?? '').normalize('NFKC').toLowerCase(); }
   function renderSessionFilters() {
+    if (selectedState === 'archived' && !snapshot.session_retention) selectedState = 'all';
     const items = [...sessions.values()];
     const channels = new Set(items.map(item => item.backend).filter(Boolean));
     if (selectedExecutor) channels.add(selectedExecutor);
@@ -355,16 +689,11 @@
       button.setAttribute('aria-pressed', String(group === selectedState));
       button.querySelector('span').textContent = String(counts[group]);
     }
-    for (const [list, heading, count, rows] of [
-      [refs.activeList, $('#active-heading'), refs.activeListCount, active],
-      [refs.idleList, $('#idle-heading'), refs.idleListCount, idle],
-      [refs.conversationList, $('#conversation-heading'), refs.conversationListCount, conversations],
-      [refs.archiveList, $('#archive-heading'), refs.archiveListCount, archived]
+    for (const [list, rows] of [
+      [refs.activeList, active], [refs.idleList, idle], [refs.conversationList, conversations], [refs.archiveList, archived]
     ]) {
       renderSessionList(list, rows);
       list.parentElement.hidden = !rows.length;
-      heading.hidden = selectedState !== 'all';
-      count.textContent = `(${rows.length})`;
     }
     const retention = snapshot.session_retention;
     refs.retentionStatus.hidden = !retention || selectedState !== 'archived';
@@ -379,19 +708,140 @@
     const filtered = Boolean(terms.length || selectedExecutor || selectedState !== 'all');
     refs.filterEmpty.querySelector('span').textContent = filtered ? '没有符合条件的会话' : '暂无执行会话';
     refs.clearFilters.hidden = !filtered;
+    const advancedFilter = Boolean(terms.length || selectedExecutor);
+    refs.filterToggle.classList.toggle('has-value', advancedFilter);
+    refs.filterToggle.setAttribute('aria-label', advancedFilter ? '筛选（已应用）；展开名称、任务、模型与执行者筛选' : '展开名称、任务、模型与执行者筛选');
   }
   function refreshFilters() {
-    if (snapshot) { renderSessionFilters(); updateControls(); }
+    if (snapshot) { renderSessionFilters(); renderRowEditor(); updateControls(); }
     refs.sessionScroll.scrollTop = 0;
+  }
+  function setView(view) {
+    if (!['sessions', 'settings'].includes(view)) return;
+    if (view === 'settings' && rowEditor) closeRowEditor(sessionRows.get(rowEditor.id), false, false);
+    refs.dashboard.dataset.view = view;
+    for (const button of refs.viewButtons) button.setAttribute('aria-pressed', String(button.dataset.view === view));
+  }
+  function setFiltersExpanded(open, focus = false) {
+    refs.toolbar.classList.toggle('filters-open', Boolean(open));
+    refs.filterToggle.setAttribute('aria-expanded', String(Boolean(open)));
+    if (open && focus) {
+      requestAnimationFrame(() => refs.sessionSearch.focus({ preventScroll: true }));
+    }
   }
   for (const button of refs.stateButtons) button.addEventListener('click', () => {
     selectedState = button.dataset.sessionState; refreshFilters();
+  });
+  function syncSessionView() {
+    refs.sessionsPane.dataset.usageView = String(usageView);
+    for (const button of refs.sessionViewButtons) button.setAttribute('aria-pressed', String((button.dataset.sessionView === 'usage') === usageView));
+    refs.usageColumns.hidden = !usageView;
+    refs.usageNote.hidden = !usageView;
+  }
+  const sessionListViewport = $('#sessions-scroll');
+  new ResizeObserver(() => {
+    const gutter = sessionListViewport.offsetWidth - sessionListViewport.clientWidth;
+    refs.sessionsPane.style.setProperty('--session-gutter', `${gutter}px`);
+  }).observe(sessionListViewport);
+  narrowLayoutQuery.addEventListener('change', () => {
+    if (snapshot) {
+      renderSessionFilters();
+      updateControls();
+    }
+    renderRowEditor();
+    positionSchedulePopover();
+  });
+  syncSessionView();
+  for (const button of refs.sessionViewButtons) button.addEventListener('click', () => {
+    const selected = button.dataset.sessionView === 'usage';
+    if (busy || selected === usageView) return;
+    if (rowEditor) closeRowEditor(sessionRows.get(rowEditor.id), false, false);
+    usageView = selected;
+    try { localStorage.setItem(sessionViewKey, button.dataset.sessionView); } catch { /* Current panel setting remains available. */ }
+    syncSessionView();
+    if (snapshot) { renderSessionFilters(); updateControls(); }
+    button.focus({ preventScroll: true });
   });
   refs.sessionSearch.addEventListener('input', refreshFilters);
   refs.executorFilter.addEventListener('change', () => { selectedExecutor = refs.executorFilter.value; refreshFilters(); });
   refs.clearFilters.addEventListener('click', () => {
     selectedState = 'all'; selectedExecutor = ''; refs.sessionSearch.value = '';
-    refreshFilters(); refs.sessionSearch.focus();
+    setFiltersExpanded(true, false); refreshFilters(); refs.sessionSearch.focus({ preventScroll: true });
+  });
+  refs.filterToggle.addEventListener('click', () => {
+    const open = !refs.toolbar.classList.contains('filters-open');
+    setFiltersExpanded(open, open);
+  });
+  function positionSchedulePopover() {
+    if (!schedulePopoverOpen) return;
+    const popup = refs.schedulePopover, trigger = refs.headerSettings;
+    if (!popup || !trigger) return;
+    const box = trigger.getBoundingClientRect();
+    const margin = 8, gap = 6;
+    const width = popup.offsetWidth || Math.min(360, innerWidth - margin * 2);
+    const left = Math.max(margin, Math.min(box.right - width, innerWidth - width - margin));
+    const top = box.bottom + gap;
+    popup.style.left = `${left}px`;
+    popup.style.top = `${Math.min(top, innerHeight - 160)}px`;
+    popup.style.maxHeight = `${Math.max(160, innerHeight - top - margin)}px`;
+  }
+  function openSchedulePopover() {
+    if (!refs.schedulePopover) return;
+    if (rowEditor) closeRowEditor(sessionRows.get(rowEditor.id), false, false);
+    schedulePopoverOpen = true;
+    refs.schedulePopover.hidden = false;
+    refs.headerSettings.setAttribute('aria-expanded', 'true');
+    positionSchedulePopover();
+    refs.scheduleHeading.focus({ preventScroll: true });
+  }
+  function closeSchedulePopover(restoreFocus = false) {
+    if (!schedulePopoverOpen) return;
+    schedulePopoverOpen = false;
+    refs.schedulePopover.hidden = true;
+    refs.headerSettings.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) refs.headerSettings.focus({ preventScroll: true });
+  }
+  refs.headerSettings.addEventListener('click', () => {
+    if (schedulePopoverOpen) closeSchedulePopover(true);
+    else openSchedulePopover();
+  });
+  refs.closeSchedule?.addEventListener('click', () => closeSchedulePopover(true));
+  document.addEventListener('pointerdown', event => {
+    if (!schedulePopoverOpen) return;
+    if (refs.schedulePopover.contains(event.target) || refs.headerSettings.contains(event.target)) return;
+    closeSchedulePopover(false);
+  });
+  window.addEventListener('resize', positionSchedulePopover);
+  document.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      setView('sessions');
+      setFiltersExpanded(true, true);
+    }
+    if (event.key === 'Escape' && schedulePopoverOpen && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      closeSchedulePopover(true);
+      return;
+    }
+    if (event.key === 'Escape' && rowEditor && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      closeRowEditor(sessionRows.get(rowEditor.id), true);
+      return;
+    }
+    if (event.key === 'Escape' && document.activeElement === refs.sessionSearch
+      && refs.toolbar.classList.contains('filters-open') && window.matchMedia('(max-width: 760px)').matches) {
+      setFiltersExpanded(false);
+      refs.filterToggle.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === 'Escape' && !busy && !document.querySelector('dialog[open]')) {
+      const row = document.activeElement?.closest('[data-session]');
+      if (row && expandedRows.has(row.dataset.session)) {
+        event.preventDefault();
+        setRowExpanded(row, row.dataset.session, false);
+        row.querySelector('[data-row-more]').focus({ preventScroll: true });
+      }
+    }
   });
 
   function renderOtherSchedule() {
@@ -406,7 +856,11 @@
     refs.refreshAntigravity.disabled = !ok || quotaRefreshing || snapshot?.antigravity_quota_status?.status === 'refreshing'
       || snapshot?.capabilities?.antigravity_quota_refresh !== true;
     refs.refreshAntigravity.title = snapshot?.capabilities?.antigravity_quota_refresh === true ? '' : '此控制台未连接官方额度读取器。';
-    refs.console.querySelectorAll('[data-action="rename"], [data-action="restore-session"], [data-action="edit-account"], [data-action="set-schedule"], [data-action="set-route"], [data-action="set-sol-source"], [data-action="rebind"], [data-action="record-quota"], [data-action="open-antigravity"]').forEach(button => {
+    const refreshingQuota = quotaRefreshing || snapshot?.antigravity_quota_status?.status === 'refreshing';
+    const failedQuota = Boolean(quotaRefreshError) || snapshot?.antigravity_quota_status?.status === 'unavailable' || refs.quotaRefreshStatus.classList.contains('error');
+    refs.refreshAntigravity.textContent = refreshingQuota ? '刷新中…' : failedQuota ? '重试' : '刷新';
+    refs.refreshAntigravity.setAttribute('aria-label', failedQuota ? '重试读取反重力官方额度' : '刷新反重力官方额度');
+    refs.console.querySelectorAll('[data-action="rename"], [data-action="restore-session"], [data-action="edit-account"], [data-action="set-schedule"], [data-action="rebind"], [data-action="record-quota"], [data-action="open-antigravity"]').forEach(button => {
       const action = button.dataset.action;
       let enabled = ok;
       if (action === 'edit-account') enabled = enabled && snapshot?.capabilities?.account_management === true;
@@ -420,20 +874,12 @@
         const mode = select.value === 'inherit' ? null : Number(select.value);
         const schedule = schedules.get(button.dataset.scope);
         const retry = pendingCommands.has(JSON.stringify(['set-schedule', { scope: button.dataset.scope, mode }, false]));
-        enabled = enabled && Boolean(schedule && select.selectedOptions[0] && !select.selectedOptions[0].disabled && (retry || select.value !== scheduleValue(schedule)));
-      }
-      if (action === 'set-route') {
-        const select = button.parentElement.querySelector('select');
-        const route = conversationRoutes.get(button.dataset.scope);
-        enabled = enabled && Boolean(route && select?.selectedOptions[0] && !select.selectedOptions[0].disabled && select.value !== route.backend);
-      }
-      if (action === 'set-sol-source') {
-        const select = button.parentElement.querySelector('select');
-        const route = conversationRoutes.get(button.dataset.scope);
-        enabled = enabled && Boolean(route && snapshot?.sol_coordinator?.configured && select?.value !== route.coordinator_mode);
+        const changed = retry || select.value !== scheduleValue(schedule);
+        enabled = enabled && Boolean(schedule && select.selectedOptions[0] && !select.selectedOptions[0].disabled && changed);
       }
       button.disabled = !enabled;
     });
+    updateEditorControls();
     for (const button of document.querySelectorAll('dialog button[type="submit"]')) button.disabled = !ok;
   }
   function render() {
@@ -453,26 +899,35 @@
     const accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
     sessions = new Map(items.map(item => [String(item.id), item]));
     schedules = new Map((Array.isArray(snapshot.schedules) ? snapshot.schedules : []).map(item => [item.scope, item]));
+    const globalSchedule = schedules.get('runtime');
+    const globalMode = [1, 2, 3].includes(globalSchedule?.mode) ? globalSchedule.mode : null;
+    const globalModeText = globalMode ? headerModeNames[globalMode] : '未提供';
+    if (refs.headerScheduleMode) refs.headerScheduleMode.textContent = globalModeText;
+    refs.headerSettings.dataset.mode = globalMode ? String(globalMode) : '';
+    refs.headerSettings.title = `查看全局峰谷设置（当前：${globalModeText}）`;
+    refs.headerSettings.setAttribute('aria-label', `全局峰谷，当前${globalModeText}；打开设置`);
     const visibleScopes = new Set([...executions, ...routeOnly].map(item => item.schedule_scope));
     otherScopes = new Set([...schedules.keys()].filter(scope => scope && scope !== 'runtime' && !visibleScopes.has(scope)));
-    refs.activeCount.textContent = number(snapshot.active_count) ? `${formatNumber(snapshot.active_count)}${number(snapshot.capacity) ? ` / ${formatNumber(snapshot.capacity)}` : ''}` : '未提供';
-    refs.queuedCount.textContent = formatNumber(snapshot.queued_count);
-    refs.unknownCount.textContent = formatNumber(snapshot.unknown_count);
-    refs.idleCount.textContent = Array.isArray(snapshot.dsfs) ? formatNumber(executions.filter(isIdle).length) : '未提供';
     const backendMarkup = (snapshot.backend_activity ?? []).map(row => `<span><strong>${escape(backendNames[row.backend] ?? row.backend)}</strong> · 活动 ${formatNumber(row.active_count)} · 等待 ${formatNumber(row.queued_count)} · 已完成 ${formatNumber(row.completed_count)}${row.unknown_count ? ` · 待确认 ${formatNumber(row.unknown_count)}` : ''}</span>`);
     if (snapshot.provider_receipt_errors) backendMarkup.push(`<span>读取失败的模型回执 ${formatNumber(snapshot.provider_receipt_errors)}</span>`);
     updateMarkup(refs.backendActivity, backendMarkup.join(''));
-    refs.accountCount.textContent = Array.isArray(snapshot.accounts) ? formatNumber(accounts.length) : '未提供';
+    if (refs.backendDetails) refs.backendDetails.hidden = backendMarkup.length === 0;
+    const latestOpenCode = accounts.map(account => account.quota_usage_at).filter(Boolean).sort().at(-1);
+    refs.opencodeMeta.textContent = `已用额度 · 自动更新${latestOpenCode ? ` · ${formatClock(latestOpenCode)}` : ''}`;
     refs.preview.hidden = snapshot.preview !== true;
     if (snapshot.preview === true) {
       refs.previewAddress.textContent = location.host;
       document.title = 'DSH 隔离预览';
     }
     renderSessionFilters();
+    if (rowEditor && !sessions.has(rowEditor.id)) rowEditor = null;
+    renderRowEditor();
     for (const id of sessionRows.keys()) if (!sessions.has(id)) {
       sessionRows.delete(id);
       scheduleSelections.delete(id);
       bindingSelections.delete(id);
+      openSessionDetails.delete(id);
+      expandedRows.delete(id);
     }
     renderSchedule(refs.defaultSchedule, schedules.get('runtime'), 'global', '全局默认');
     renderOtherSchedule();
@@ -480,8 +935,10 @@
       : '尚无已登记的 OpenCode Go 账号，暂时无法读取额度。';
     updateMarkup(refs.accounts, accounts.length ? accounts.map(accountMarkup).join('') : `<p class="empty">${accountHint}</p>`);
     updateMarkup(refs.quotas, antigravityMarkup(Array.isArray(snapshot.antigravity_quotas) ? snapshot.antigravity_quotas : [], snapshot.antigravity_quota_status));
+    renderProviderUsage(snapshot.provider_usage);
     renderAntigravityStatus(snapshot.antigravity_quota_status);
-    refs.accountFootnote.textContent = snapshot?.capabilities?.account_management === true ? '密钥仅在提交时发送，不会在面板中回显。' : '此服务当前未开放账号管理；额度与绑定仍可查看。';
+    refs.accountFootnote.hidden = snapshot?.capabilities?.account_management === true;
+    refs.accountFootnote.textContent = '此服务当前未开放账号管理，仍可查看已有额度与绑定。';
     refs.revision.textContent = present(snapshot.revision) ? `状态版本 ${snapshot.revision}` : '版本未提供';
     updateControls();
     if (focusKey && !focused.isConnected && document.activeElement === document.body) {
@@ -507,7 +964,7 @@
     status(state, seconds) {
       live = state === 'live' || state === 'polling';
       if (state === 'renewing' || state === 'locked' || state === 'recovery') { authenticated = false; csrf = null; }
-      if (state === 'live') setConnection('本地服务已连接', '状态实时更新', 'live');
+      if (state === 'live') setConnection('本地服务已连接', '', 'live');
       else if (state === 'polling') setConnection('本地服务已连接', '正在刷新状态', 'live');
       else if (state === 'locked') setConnection('面板登录已过期', '请从桌面入口打开控制台', 'error');
       else if (state === 'renewing') setConnection('正在恢复面板登录', '正在连接本地服务');
@@ -646,9 +1103,24 @@
   document.querySelectorAll('.close-dialog').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
   refs.addAccount.addEventListener('click', () => openAccount());
   for (const button of refs.viewButtons) button.addEventListener('click', () => {
-    refs.dashboard.dataset.view = button.dataset.view;
-    for (const view of refs.viewButtons) view.setAttribute('aria-pressed', String(view === button));
+    setView(button.dataset.view);
+    if (button.dataset.view === 'settings') refs.sidebar.scrollTop = 0;
   });
+  refs.sessionScroll.addEventListener('scroll', positionEditor, { passive: true });
+  window.addEventListener('resize', positionEditor);
+  async function writeClipboard(text) {
+    try {
+      if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+    } catch {}
+    try {
+      const area = document.createElement('textarea');
+      area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
+      document.body.append(area); area.select();
+      const copied = document.execCommand('copy');
+      area.remove();
+      return copied;
+    } catch { return false; }
+  }
   refs.otherSearch.addEventListener('submit', event => {
     event.preventDefault();
     const id = refs.otherInput.value.trim().toLowerCase();
@@ -660,13 +1132,13 @@
   });
   refs.console.addEventListener('change', event => {
     if (event.target.matches('[data-bind-select]')) bindingSelections.set(event.target.dataset.bindSelect, event.target.value);
-    if (event.target.matches('[data-route-select]')) {
-      routeSelections.set(event.target.dataset.routeSelect, event.target.value);
-      render();
-    }
-    if (event.target.matches('[data-source-select]')) {
-      sourceSelections.set(event.target.dataset.sourceSelect, event.target.value);
-      render();
+    if (rowEditor && event.target.matches('[data-editor-option]')) {
+      const { id, type } = rowEditor;
+      const scope = sessions.get(id)?.schedule_scope;
+      if (!scope) return;
+      if (type === 'schedule') scheduleSelections.set(id, { scope, value: event.target.value });
+      else (type === 'source' ? sourceSelections : routeSelections).set(scope, event.target.value);
+      updateEditorControls();
     }
     if (event.target.matches('[data-schedule-select]')) {
       const { scope, scheduleSelect } = event.target.dataset;
@@ -675,19 +1147,66 @@
     }
   });
   refs.console.addEventListener('toggle', event => {
-    const id = event.target.dataset?.sessionDetails;
-    if (id && event.target.open && sessions.has(id)) {
-      updateMarkup(event.target.lastElementChild, sessionDetails(sessions.get(id)));
-      updateControls();
-    }
     const key = event.target.dataset?.detailKey;
     if (!key) return;
     if (event.target.open) openDetails.add(key); else openDetails.delete(key);
   }, true);
   refs.console.addEventListener('click', async event => {
+    const setting = event.target.closest('[data-setting]');
+    if (setting) {
+      if (busy) return;
+      const row = setting.closest('[data-session]');
+      const type = setting.dataset.setting;
+      if (rowEditor?.id === row.dataset.session && rowEditor.type === type) {
+        closeRowEditor(row, true);
+      } else {
+        rowEditor = { id: row.dataset.session, type };
+        render();
+        const popup = refs.settingPopover;
+        (popup.querySelector('[data-editor-option]:checked:not(:disabled)') ?? popup.querySelector('[data-editor-option]:not(:disabled)')
+          ?? popup.querySelector('[data-editor-cancel]'))?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (event.target.closest('[data-editor-cancel]')) {
+      if (!busy && rowEditor) closeRowEditor(sessionRows.get(rowEditor.id), true);
+      return;
+    }
+    const apply = event.target.closest('[data-editor-apply]');
+    if (apply && !apply.disabled && rowEditor) {
+      const { id, type } = rowEditor;
+      const item = sessions.get(id);
+      const edit = item && editorSettings(type, item);
+      if (!edit || !edit.options.some(option => option.value === edit.chosen && !option.disabled)) return;
+      const value = type === 'schedule' ? edit.chosen === 'inherit' ? null : Number(edit.chosen) : edit.chosen;
+      const fields = { scope: edit.scope, [type === 'route' ? 'backend' : 'mode']: value };
+      if (await command(edit.action, fields)) closeRowEditor(sessionRows.get(id), true);
+      return;
+    }
+    const moreButton = event.target.closest('[data-row-more]');
+    if (moreButton) {
+      const row = moreButton.closest('.session-row');
+      if (row) {
+        const open = !expandedRows.has(row.dataset.session);
+        if (!open && rowEditor?.id === row.dataset.session) closeRowEditor(row, false, false);
+        setRowExpanded(row, row.dataset.session, open);
+      }
+      return;
+    }
+    const detailsButton = event.target.closest('[data-session-details-toggle]');
+    if (detailsButton) {
+      const row = detailsButton.closest('.session-row');
+      if (row) setSessionDetails(row, row.dataset.session, !row.classList.contains('details-open'));
+      return;
+    }
     const button = event.target.closest('[data-action]');
     if (!button || button.disabled) return;
     const { action, id, scope } = button.dataset;
+    if (action === 'copy-id') {
+      if (await writeClipboard(button.dataset.copyValue ?? '')) showMessage('已复制会话 ID。');
+      else showMessage('无法访问剪贴板。请选中详情中的 ID 手动复制。', true);
+      return;
+    }
     if (action === 'rename') { openRename(id); return; }
     if (action === 'restore-session') {
       const key = sessions.get(id)?.archive?.key;
@@ -701,28 +1220,43 @@
       return;
     }
     if (action === 'refresh-antigravity') {
+      const priorCheck = snapshot?.antigravity_quota_status?.checked_at ?? null;
       quotaRefreshing = true;
+      quotaRefreshError = '';
+      quotaRefreshFailureCheckedAt = null;
+      let succeeded = false;
       refs.quotaRefreshStatus.hidden = false;
+      refs.quotaRefreshStatus.classList.remove('error');
       refs.quotaRefreshStatus.textContent = '正在读取官方额度…';
       updateControls();
       try {
         const response = await fetch('/api/antigravity/refresh', { method: 'POST', credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json', 'X-DSH-CSRF': csrf }, body: '{}' });
         const result = await response.json();
-        if (!response.ok || result.refreshed !== true) throw new Error(result.error?.message || '本次读取失败，已保留上次记录。');
+        if (!response.ok || result.refreshed !== true) throw new Error(result.error?.message || '本次读取失败');
+        quotaRefreshError = '';
+        quotaRefreshFailureCheckedAt = null;
         acceptSnapshot(result.snapshot);
-        refs.quotaRefreshStatus.textContent = `官方额度已刷新 · ${formatDate(result.recorded_at)}`;
+        succeeded = true;
       } catch (error) {
-        refs.quotaRefreshStatus.textContent = error.message || '本次读取失败，已保留上次记录。';
+        quotaRefreshError = `${error.message || '本次读取失败'} · 已保留上次数据，可直接重试。`;
+        quotaRefreshFailureCheckedAt = priorCheck;
+        refs.quotaRefreshStatus.textContent = quotaRefreshError;
+        refs.quotaRefreshStatus.classList.add('error');
       } finally {
         quotaRefreshing = false;
+        if (snapshot?.antigravity_quota_status) renderAntigravityStatus(snapshot.antigravity_quota_status);
+        else if (succeeded) {
+          refs.quotaRefreshStatus.hidden = true;
+          refs.quotaRefreshStatus.classList.remove('error');
+        }
         updateControls();
       }
       return;
     }
     if (action === 'copy-quota') {
-      try { await navigator.clipboard.writeText('/usage'); showMessage('已复制 /usage，粘贴到 Antigravity CLI 并回车。'); }
-      catch { showMessage('无法访问剪贴板。请在 Antigravity CLI 中输入 /usage。', true); }
+      if (await writeClipboard('/usage')) showMessage('已复制 /usage，粘贴到 Antigravity CLI 并回车。');
+      else showMessage('无法访问剪贴板。请在 Antigravity CLI 中输入 /usage。', true);
       return;
     }
     if (action === 'open-antigravity') {
@@ -755,24 +1289,9 @@
         render();
       }
     }
-    if (action === 'set-route') {
-      const select = button.parentElement.querySelector('select');
-      if (!select || select.selectedOptions[0]?.disabled) return;
-      if (await command('set-conversation-route', { scope, backend: select.value })) {
-        routeSelections.delete(scope);
-        render();
-      }
-    }
-    if (action === 'set-sol-source') {
-      const mode = button.parentElement.querySelector('select')?.value;
-      if (!['subscription', 'api'].includes(mode)) return;
-      if (await command('set-sol-coordinator-mode', { scope, mode })) {
-        sourceSelections.delete(scope);
-        render();
-      }
-    }
   });
   refs.collapse.addEventListener('click', () => {
+    closeSchedulePopover(false);
     const collapsed = !refs.body.hidden;
     refs.body.hidden = collapsed; refs.collapse.setAttribute('aria-expanded', String(!collapsed));
     refs.collapse.setAttribute('aria-label', collapsed ? '展开面板' : '收起面板');

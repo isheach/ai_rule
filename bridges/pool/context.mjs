@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { resolveRootChain, defaultSessionsRoot } from './host.mjs';
 import { runtimeBase } from '../dsh/core.mjs';
 
@@ -13,6 +14,7 @@ const DEFAULT_TTL_MS = 5 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 
 const real = value => (fs.realpathSync.native || fs.realpathSync)(value);
+const apiSessions = () => path.join(os.homedir(),'.codex-api','sessions');
 const isInside = (base, value) => {
   const rel = path.relative(base, value);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
@@ -74,7 +76,8 @@ export function issueContext({ config, env = process.env, sessionsRoot = default
   const value = {
     schema: 1, context_id: id, root_chat_id: resolved.rootChatId, child_id: childId,
     chain_length: resolved.chain.length, created_at: created.toISOString(), expires_at: new Date(created.getTime() + ttlMs).toISOString(),
-    ...(allowRoot ? { purpose } : {})
+    ...(allowRoot ? { purpose } : {}),
+    ...(allowRoot && !path.relative(sessionsRoot,apiSessions()) ? {profile_kind:'native-api'} : {})
   };
   const file = path.join(dir, `${id}.json`);
   const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
@@ -100,6 +103,15 @@ export function resolveContext({ config, reference, sessionsRoot = defaultSessio
     throw Error('context reference has an invalid shape');
   }
   if ((value.purpose ?? 'dsh-root-pool') !== purpose) throw Error('context reference belongs to a different local service');
+  if (value.profile_kind !== undefined) {
+    // Never take a path from the client. Only the fixed sibling profile, with
+    // its own real host chain and intersection of the two trust registries.
+    if (value.profile_kind!=='native-api' || !allowRoot || path.relative(apiSessions(),real(apiSessions())) ||
+        ![apiSessions(),path.join(os.homedir(),'.codex','sessions')].some(p=>!path.relative(p,sessionsRoot))) {
+      throw Error('Unknown Codex host profile.');
+    }
+    sessionsRoot=apiSessions();
+  }
   const now = clock();
   const current = now instanceof Date ? now : new Date(now);
   const created = Date.parse(value.created_at);
@@ -117,6 +129,7 @@ export function resolveContext({ config, reference, sessionsRoot = defaultSessio
   catch (error) { throw Error(`context host chain cannot be re-resolved: ${error.message}`); }
   if (resolved.rootChatId !== value.root_chat_id) throw Error('context root does not match the current host parent chain');
   return { rootId: resolved.rootChatId, childId: value.child_id, contextId: reference, expiresAt: value.expires_at,
+    ...(value.profile_kind==='native-api'?{secondaryProfile:true}:{}),
     chainLength: resolved.chain.length, rootCwd: resolved.rootCwd, childCwd: resolved.childCwd,
     rootWorkspaceRoots: resolved.rootWorkspaceRoots, childWorkspaceRoots: resolved.childWorkspaceRoots,
     activeRootCwd: resolved.activeRootCwd, activeChildCwd: resolved.activeChildCwd, workspaceWrite: resolved.workspaceWrite,

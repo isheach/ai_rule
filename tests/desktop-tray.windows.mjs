@@ -24,7 +24,7 @@ const [binary] = process.argv.slice(2).filter(arg => arg !== '--without-inspecto
 const exe = binary ? path.resolve(binary) : file('../dist/DSH Console.exe'), probe = path.join(root, 'probe.exe');
 const key = randomBytes(32).toString('base64url');
 const runtime = new EventEmitter();
-let ticks = 0, geminiState = 'running', archived = true;
+let ticks = 0, geminiState = 'running', archived = true, recoveryEvidence = null;
 const scope = '00000000-0000-4000-8000-000000000001';
 const worker = (id, name, state, backend) => ({ id, name, state, backend, schedule_scope: scope, tasks: [] });
 const archiveFixture = { ...worker('old-dsf', '已结束七天', 'archived', 'dsh'), archive: {
@@ -157,6 +157,147 @@ async function again() {
   try { const [code]=await once(child,'exit',{signal:timeout});assert.equal(code,0); }
   finally { if (child.exitCode===null) child.kill(); }
 }
+async function inspectTargets() {
+  const reply = await fetch('http://127.0.0.1:'+inspectorPort+'/json/list', { signal: AbortSignal.timeout(1000) });
+  return reply.ok ? reply.json() : [];
+}
+async function nativeRecovery(port) {
+  const page = 'http://127.0.0.1:'+port+'/?desktop=1';
+  const findDeadline = Date.now() + 8000;
+  let target;
+  while (!target && Date.now() < findDeadline) {
+    try { target = (await inspectTargets()).find(item => item.type === 'page' && item.url.startsWith(page)); }
+    catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED' && error.name !== 'TimeoutError') throw error;
+    }
+    if (!target) await delay(150);
+  }
+  assert.ok(target, 'the isolated test panel must be the inspected page');
+  const oldTargetId = target.id;
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await once(socket, 'open');
+  let seq = 0;
+  function send(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timer = setTimeout(() => { socket.removeEventListener('message', listen); reject(Error('native recovery command timed out')); }, 7000);
+      function listen(event) {
+        const packet = JSON.parse(event.data);
+        if (packet.id !== id) return;
+        clearTimeout(timer); socket.removeEventListener('message', listen);
+        if (packet.error) reject(Error('native recovery command failed'));
+        else resolve(packet.result);
+      }
+      socket.addEventListener('message', listen);
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  function evaluate(expression) {
+    return send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }).then(result => result.result.value);
+  }
+  function advanceRevision(value) {
+    const match = /^状态版本 (\d+)$/.exec(String(value ?? ''));
+    return match ? Number(match[1]) : -1;
+  }
+  let replacementSocket, evidence;
+  const mutationsBefore = log.mutations;
+  try {
+    const beforeRevision = advanceRevision(await evaluate("document.getElementById('revision').textContent"));
+    assert.ok(beforeRevision >= 0, 'the fixture must first show a live authenticated revision');
+    await send('Page.enable', {});
+    // This registration is intentionally never removed. It survives every
+    // ordinary document reload of the original target, and only a new WebView
+    // target (or a new browser process) starts without it.
+    await send('Page.addScriptToEvaluateOnNewDocument', { source:
+      "(()=>{const original=window.fetch.bind(window);window.fetch=(input,init)=>{const url=typeof input==='string'?input:input&&input.url;return url&&url.includes('/api/snapshot')?new Promise(()=>{}):original(input,init);};})();" });
+    await send('Page.reload', { ignoreCache: true });
+    const ready = Date.now() + 6000;
+    while (Date.now() < ready) {
+      try { if (await evaluate('document.readyState') === 'complete') break; } catch {}
+      await delay(100);
+    }
+    await delay(9000);
+    const faultLabel = await evaluate("document.getElementById('connection-label').textContent");
+    const faultRevision = await evaluate("document.getElementById('revision').textContent");
+    assert.doesNotMatch(String(faultLabel ?? ''), /本地服务已连接/);
+    assert.equal(advanceRevision(faultRevision), -1, 'the injected document must not accept a snapshot');
+    const firstOrigin = await evaluate('performance.timeOrigin');
+    await again();
+    // The ordinary reload happens on the same target. Wait for its navigation
+    // origin to change, then prove that the persistent fault still leaves it
+    // offline. The full WebView replacement must come only after this phase.
+    let reloaded = false;
+    const reloadEnd = Date.now() + 30000;
+    while (Date.now() < reloadEnd) {
+      if (primary?.exitCode != null) throw Error('Panel exited during ordinary recovery reload, code ' + primary.exitCode);
+      try { if (await evaluate('performance.timeOrigin') !== firstOrigin) { reloaded = true; break; } } catch {}
+      await delay(250);
+    }
+    assert.ok(reloaded, 'native recovery did not perform the ordinary document reload');
+    const stillSame = (await inspectTargets()).some(item => item.id === oldTargetId && item.url.startsWith(page));
+    assert.ok(stillSame, 'an ordinary reload must keep the original CDP target');
+    await delay(8000);
+    const reloadLabel = await evaluate("document.getElementById('connection-label').textContent");
+    const reloadRevision = await evaluate("document.getElementById('revision').textContent");
+    assert.doesNotMatch(String(reloadLabel ?? ''), /本地服务已连接/);
+    assert.equal(advanceRevision(reloadRevision), -1, 'the ordinary reload must remain offline under the persistent fault');
+    socket.close();
+    // Only a new WebView instance escapes the injected target. Wait for a
+    // different target id at the same fixture page and verify a newer snapshot.
+    let replacement;
+    const replacementEnd = Date.now() + 45000;
+    while (!replacement && Date.now() < replacementEnd) {
+      if (primary?.exitCode != null) throw Error('Panel exited during full WebView recovery, code ' + primary.exitCode);
+      try { replacement = (await inspectTargets()).find(item => item.id !== oldTargetId && item.type === 'page' && item.url.startsWith(page)); }
+      catch { /* The inspector port can briefly disappear with the old process. */ }
+      if (!replacement) await delay(250);
+    }
+    assert.ok(replacement, 'full WebView recovery did not create a different inspected target');
+    replacementSocket = new WebSocket(replacement.webSocketDebuggerUrl);
+    await once(replacementSocket, 'open');
+    let replacementSeq = seq, revision = '', label = '';
+    function sendReplacement(method, params) {
+      return new Promise((resolve, reject) => {
+        const id = ++replacementSeq;
+        const timer = setTimeout(() => { replacementSocket.removeEventListener('message', listen); reject(Error('replacement UI check timed out')); }, 7000);
+        function listen(event) {
+          const packet = JSON.parse(event.data);
+          if (packet.id !== id) return;
+          clearTimeout(timer); replacementSocket.removeEventListener('message', listen);
+          if (packet.error) reject(Error('replacement UI action failed'));
+          else resolve(packet.result);
+        }
+        replacementSocket.addEventListener('message', listen);
+        replacementSocket.send(JSON.stringify({ id, method, params }));
+      });
+    }
+    function evaluateReplacement(expression) {
+      return sendReplacement('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }).then(result => result.result.value);
+    }
+    const connectedEnd = Date.now() + 20000;
+    while (Date.now() < connectedEnd) {
+      if (primary?.exitCode != null) throw Error('Panel exited after full WebView recovery, code ' + primary.exitCode);
+      try {
+        revision = await evaluateReplacement("document.getElementById('revision').textContent");
+        label = await evaluateReplacement("document.getElementById('connection-label').textContent");
+      } catch { /* A new target may briefly be incomplete. */ }
+      if (advanceRevision(revision) > beforeRevision && /本地服务已连接/.test(String(label ?? ''))) break;
+      await delay(250);
+    }
+    assert.ok(advanceRevision(revision) > beforeRevision, 'recovered target did not advance past ' + beforeRevision);
+    assert.match(String(label ?? ''), /本地服务已连接/);
+    const rows = windows();
+    assert.equal(rows.length, 1, 'recovery must keep one panel window');
+    assert.equal(rows[0][0], firstHandle, 'recovery must keep the same HWND');
+    assert.equal(log.mutations, mutationsBefore, 'recovery must not send a write command');
+    evidence = { nativeRecovery: true, oldTargetId, newTargetId: replacement.id, sameHwnd: true,
+      singleInstance: true, authenticatedRevisionAdvanced: true, browserPidVerified: false };
+    recoveryEvidence = evidence;
+  } finally {
+    if (replacementSocket) replacementSocket.close();
+    if (socket.readyState === WebSocket.OPEN) socket.close();
+  }
+}
 try {
   const compiler = path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
   execFileSync(compiler,['/nologo','/codepage:65001','/out:'+probe,file('desktop-window-probe.cs')],{windowsHide:true});
@@ -185,6 +326,7 @@ try {
   await until('recover a reachable title bar on the same window',visibleOnMonitor);
   assert.deepEqual(windows('geometry')[0].slice(4),originalBounds);
   if (inspectBrowser) await checkFilters(port);
+  if (inspectBrowser) await nativeRecovery(port);
   windows('close');await until('close to tray',()=>windows().length===1 && windows()[0][1]===0);
   await again();await until('reopen on a monitor',visibleOnMonitor);
   windows('minimize');await until('minimize to tray',()=>windows()[0]?.[1]===0);
@@ -212,7 +354,8 @@ try {
   assert.ok(ticks>beforeQuit, 'the same background runtime kept publishing after tray exit');
   console.log(JSON.stringify({realWebView:true,singleInstance:true,closeToTray:true,minimizeToTray:true,
     recoveredOffscreenBounds:true,restoredMinimizedBounds:true,expiredSessionRenewed:true,recoveredAfterOutage:true,sameWindow:true,simulationKeptRunning:true,
-    explicitExitKeptRuntime:true,filtersSearchAndLiveCounts:inspectBrowser,archivedViewAndRestore:inspectBrowser,...log}));
+    explicitExitKeptRuntime:true,filtersSearchAndLiveCounts:inspectBrowser,archivedViewAndRestore:inspectBrowser,
+    nativeRecovery:recoveryEvidence,...log}));
 } finally {
   clearInterval(pulse);
   if(primary?.exitCode===null){

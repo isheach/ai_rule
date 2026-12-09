@@ -13,6 +13,7 @@ import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 import { PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
 import { executorSettingTools, taskSettingFields } from '../model-settings.mjs';
 import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
+import { imageToolFields, startImageReview, validateImageRequest } from '../provider/image-admission.mjs';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const text = { type: 'string' };
@@ -25,9 +26,12 @@ const handoff = {
   acceptance: text, title: { type: 'string', description: 'Optional short, nonsecret name shown in the local task list.' },
   acceptSolCharges: { type: 'boolean', description: 'Explicit user consent for this task’s protected Sol Responses charges. Choosing API as a preference is separate.' },
   acceptTerraCharges: { type: 'boolean', description: 'Explicit billing consent for a specialist API Terra task. Required before the protected Terra client sends a response.' },
-  acceptAntigravityUsage: { type: 'boolean', description: 'Explicit user consent to sending this task’s content to Google Antigravity and using its allowance.' },
-  model: text, sessionId: text, ...taskSettingFields, ...PATH_PROPERTIES,
-  providerChildren: { type: 'array', items: choices('gemini', 'claude'), uniqueItems: true, description: 'Explicitly authorized local provider collaborators for independent child work.' },
+  acceptAntigravityUsage: { type: 'boolean', description: 'Set true when the responsible authorized coordinator approves sending this task’s content to Google Antigravity and using its allowance within the user’s existing authorization; no separate per-task user confirmation is needed. Explicit false rejects Antigravity usage.' },
+  ...imageToolFields,
+  model: text, sessionId: text,
+  newSession: { type: 'boolean', description: 'Start a fresh managed DSF or local text-provider session. Omit to allow safe automatic reuse. Do not combine with an explicit continuation.' },
+  ...taskSettingFields, ...PATH_PROPERTIES,
+  providerChildren: { type: 'array', items: choices('gemini', 'claude'), uniqueItems: true, description: 'Optional local provider collaborators for independent child work, only when the authorized parent handoff lists them and the API Sol chooses to use one. The gemini option also requires the parent handoff to carry acceptAntigravityUsage:true.' },
   acceptPeerCharges: { type: 'boolean', description: 'Explicit billing consent for Sol to call available Terra or Luna collaborators when this API coordination needs one. No calls are made merely by enabling consent.' },
   timeoutMs: { type: 'integer', minimum: DSH_TIMEOUT_MS.minimum, maximum: DSH_TIMEOUT_MS.maximum,
     description: 'Total coordination budget. The local API Sol configuration can impose a lower maximum and defines the default.' },
@@ -42,6 +46,7 @@ const tool = (name, description, properties = {}, required = [], readOnlyHint = 
   annotations: { readOnlyHint }
 });
 const TOOLS = [
+  tool('get_image_review_status','Check the shared Antigravity image review channel without sending any images.',{},[],true),
   ...executorSettingTools(text),
   ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => tool(name, name.replaceAll('_', ' '), properties, required, name === 'get_dispatch_path')),
   tool('get_sol_entry_structure', 'Read the verified root’s current entry structure.', {}, [], true),
@@ -71,7 +76,8 @@ function validate(tool, args) {
   }
 }
 
-export function startSolServer({ configPath, stdin = process.stdin, stdout = process.stdout, callBroker, clock, sessionsRoot, dispatch = {}, identifyEntryCaller } = {}) {
+export function startSolServer({ configPath, stdin = process.stdin, stdout = process.stdout, callBroker, clock, sessionsRoot,
+  dispatch = {}, identifyEntryCaller, isolatedImageHost } = {}) {
   const config = loadSolConfig(configPath);
   discardLegacyEnvironment(config);
   const responses = new ResponsesClient({ config, callBroker });
@@ -96,6 +102,19 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     const contextRecord = resolveContext({ config: config.contextConfig, reference: args.context, purpose: SERVICE, sessionsRoot: nativeSessions, inspectCaller });
     const { rootId } = contextRecord;
     const identity = identityFor(contextRecord, 'api', config.pool.allow_write);
+    if (name === 'get_image_review_status') return runtime?.config.central ? runtime.call('image',identity,{action:'capabilities'}) : {available:false};
+    if (name === 'start_sol_coordination' || name === 'run_sol_coordination') {
+      const paths = validateImageRequest(args);
+      if (paths && args.newSession !== undefined) throw Error('Image reviews already use fresh sessions. Omit newSession.');
+      if (paths && isolatedImageHost) return isolatedImageHost.submit(contextRecord, args, paths, name === 'run_sol_coordination');
+      if (paths) {
+        try { return await startImageReview(runtime,identity,args,name==='run_sol_coordination',hook=>runs.set(id,hook)); }
+        finally { runs.delete(id); }
+      }
+    }
+    const imageAction = { get_sol_coordination: 'get', wait_sol_coordination: 'wait', cancel_sol_coordination: 'cancel' }[name];
+    const imageOperation = imageAction && isolatedImageHost?.observe(contextRecord, args, imageAction);
+    if (imageOperation) return imageOperation;
     const role = identifyEntryCaller?.(contextRecord);
     if (['astra', 'sol', 'user', 'host', 'other'].includes(role)) contextRecord.caller = { role, evidence: 'trusted_host_adapter' };
     identity.role = contextRecord.caller?.role;
@@ -171,7 +190,8 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     if (id === undefined) {
       if (method === 'notifications/cancelled') {
         const run = runs.get(params.requestId);
-        if (run) await service.cancel(run.rootId, run.key, run.taskId);
+        if (run?.cancel) await run.cancel().catch(()=>{});
+        else if (run) await service.cancel(run.rootId, run.key, run.taskId);
       }
       return;
     }

@@ -1,6 +1,6 @@
 # Sol 协调器
 
-部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。达到执行层的一般任务默认使用 DSH/OpenCode Go DSF，也可显式选择 WorkBuddy DSF、Gemini 或 Claude。截止在 Sol 时由 Sol 自行完成。Terra 专家任务和 Sol 的 Terra/Luna 协作使用已选来源，并服从当前路径。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md) · [路径设置与例子](../skills/multi-agent-dispatch/references/dispatch-paths.md)
+部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。达到执行层的一般任务默认使用 DSH/OpenCode Go DSF，也可显式选择 WorkBuddy DSF、Gemini、Antigravity Claude 或普通 Claude Code。截止在 Sol 时由 Sol 自行完成。Terra 专家任务和 Sol 的 Terra/Luna 协作使用已选来源，并服从当前路径。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md) · [路径设置与例子](../skills/multi-agent-dispatch/references/dispatch-paths.md)
 
 ## 执行宿主与目标机
 
@@ -10,9 +10,9 @@
 
 已接入常驻 DSH 运行时的项目可在独立 Sol JSON 中设置 `managed_source_selection:true`，指定 `mcp_server_name` 为项目注册的实际名称。运行时的 `sol_config` 指向这份 JSON，两个入口使用同一池配置。Sol 状态目录单独存放，模型固定为 GPT-6.2 Sol Max，凭据由原 Windows broker 持有。
 
-对话内用项目工具 `get_sol_coordinator_mode` 读出当前来源、实际 `server_name` 和代理就绪状态，用 `set_sol_coordinator_mode` 记录用户选择。首次未指定时为订阅。「用 DSH」只选择执行者。项目的 `resolve_layer_dispatch` 会同时报告来源和指定的实际项目入口。选订阅时用原生 Sol 和项目根池，选 API 时用返回的项目 Sol MCP。API 任务须单独取得用户明确计费授权，并在 `start_sol_coordination` 或 `run_sol_coordination` 中传 `acceptSolCharges:true`。保存偏好和检查状态均不会生成模型回复。Antigravity 另需授权本次 Google 用量及发送的文本，并传 `acceptAntigravityUsage:true`。
+对话内用项目工具 `get_sol_coordinator_mode` 读出当前来源、实际 `server_name` 和代理就绪状态，用 `set_sol_coordinator_mode` 记录用户选择。首次未指定时为订阅。「用 DSH」只选择执行者。项目的 `resolve_layer_dispatch` 会同时报告来源和指定的实际项目入口。选订阅时用原生 Sol 和项目根池，选 API 时用返回的项目 Sol MCP。API 任务须单独取得用户明确计费授权，并在 `start_sol_coordination` 或 `run_sol_coordination` 中传 `acceptSolCharges:true`。保存偏好和检查状态均不会生成模型回复。Antigravity 的内容外发和 Google 用量分别核对：任务与实际提交文本须本来允许外发；用量决定可按本机有效 AGENTS 的委托由 Sol 作出，没有该委托时按原门禁取得该项授权；无须逐单再问只适用于已有委托，但每次仍显式传 `acceptAntigravityUsage:true`，缺省或 false 按原门禁拒绝。该字段只记录用量决定，不替代内容、附件、账号或路径授权。图片另需用户按项点名并同意发送指定附件（`acceptImageAttachments:true`），且 Google 用量为 true，只发送点名图片。
 
-切换来源仅影响后续协调选择。用户明确只覆盖本次时，可在对应来源的真实入口传 `coordinatorMode`，对话偏好保持。已受理的 API 协调按原 `task_id` 和幂等键取回；已受理的订阅任务保留项目根池回执。旧聊天如果仍使用上次加载的工具，请在相关工作空闲时重新加载项目所在宿主的 MCP，再回到同一个对话。
+切换来源仅影响后续协调选择。用户明确只覆盖本次时，可在对应来源的真实入口传 `coordinatorMode`，对话偏好保持。已受理的 API 协调按原 `task_id` 和幂等键取回；已受理的订阅任务保留项目根池回执。旧聊天如果仍使用上次加载的工具，先重读本机有效 AGENTS 与技能/项目说明，按实际缓存 schema 使用原有 flag 和已登记入口；在相关工作空闲时重新加载项目所在宿主的 MCP，再回到同一个对话，并保留原任务/选择。
 
 ## 固定源码修订
 
@@ -173,8 +173,8 @@ $registeredSol = & {
 
 - `get_dispatch_path`、`set_dispatch_path` 和一次性交接 hold 使用同一已验证根的持久状态。根路径和 API/订阅来源独立选择。已受理协调继续使用原路径和回执。
 - `stopAt: "sol"` 的受保护 API 任务须明确使用 `capability: "text-only"`、`permissionMode: "read-only"`。Sol 从已提供材料生成结果，工具列表只有完成回报。所选工作需要本机文件、命令或动作时，按用户已选路径使用有实际工具授权的订阅 Sol，或按 API 入口的能力结果报告受阻。
-- 用户明确选择 Gemini 或 Claude 时，Sol MCP 可在 `dispatchVia: "entry"` 的 Astra 入口直接派给配置好的官方 CLI，也可由 API Sol 通过原工具循环派发并验收。Astra 直派 DSF 使用已验证的 `dsh-root-pool`。 [接口示例和 CLI 配置](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
-- 需要独立的 Gemini/Claude 协作时，在 `start/run_sol_coordination` 明确提供 `providerChildren` 中获准的 `gemini` 或 `claude`，并核对路径允许。API Sol 通过 `delegate_peer` 派发，`peer_results[].steps[].receipt` 保存各自会话，执行者用量沿各自渠道计。Terra/Luna 的 Responses 计费授权仍用 `acceptPeerCharges`。 [协作字段](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
+- 用户明确选择 Gemini、Antigravity Claude 或普通 Claude Code 时，Sol MCP 可在 `dispatchVia: "entry"` 的 Astra 入口直接派给配置好的官方 CLI，也可由 API Sol 通过原工具循环派发并验收。Astra 直派 DSF 使用已验证的 `dsh-root-pool`。 [接口示例和 CLI 配置](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
+- 需要独立的 Gemini 或普通 Claude Code 协作时，在 `start/run_sol_coordination` 明确提供 `providerChildren` 中获准的 `gemini` 或 `claude`，并核对路径允许。`claude` 指普通 Claude Code；Antigravity Claude 不在 `providerChildren` 中，它是明确的主/直达/执行后端。Gemini 子任务还须父 handoff 显式 `acceptAntigravityUsage:true` 且已有 Google 用量授权；缺省或 false 优先拒绝。API Sol 通过 `delegate_peer` 派发，`peer_results[].steps[].receipt` 保存各自会话，执行者用量沿各自渠道计。Terra/Luna 的 Responses 计费授权仍用 `acceptPeerCharges`。 [协作字段](../skills/multi-agent-dispatch/references/dispatch-paths.md#接口与例子)
 
 ## Sol 调用 Terra 或 Luna
 

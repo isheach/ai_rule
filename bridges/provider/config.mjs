@@ -15,11 +15,14 @@ const providerKeys = ['enabled', 'executable', 'model', 'version', 'capabilities
 const antigravityKeys = ['proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
 const capabilityKeys = ['readOnly', 'workspaceWrite', 'commands'];
 const taskKeys = ['backend', 'prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability',
-  'writes', 'writeScopes', 'commands', 'sessionId', 'authorizationNote', 'model', 'parentIdempotencyKey', 'dispatchPath', 'acceptAntigravityUsage'];
+  'writes', 'writeScopes', 'commands', 'sessionId', 'newSession', 'authorizationNote', 'model', 'parentIdempotencyKey', 'dispatchPath', 'acceptAntigravityUsage'];
 const systemEnv = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
   'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
   'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
 const versions = /^(\d{1,3})\.(\d{1,4})\.(\d{1,5})$/;
+const versionToken = /\b\d{1,3}\.\d{1,4}\.\d{1,5}\b/;
+// AGY must declare its version, rather than merely printing a number in a warning or on stderr.
+const antigravityDeclaration = /^(?:(\d{1,3}\.\d{1,4}\.\d{1,5})|(?:agy|antigravity[\s-]+cli)(?:\s+version)?\s*:?\s*v?(\d{1,3}\.\d{1,4}\.\d{1,5}))$/i;
 const minimum = { gemini: '1.5.14', claude: '2.1.314', 'antigravity-claude': '1.5.14' };
 const geminiDefault = 'gemini-3.6-flash-medium';
 const geminiTools = Object.freeze({
@@ -32,9 +35,10 @@ const readTools = ['Read', 'Glob', 'Grep'];
 const claudeTools = Object.freeze({ 'text-only': [], 'workspace-read': readTools, 'workspace-write': [...readTools, 'Edit', 'Write'] });
 const fileDenyRules = [...DENY_READ, ...DENY_READ.map(rule => rule.replace(/^Read/, 'Edit'))];
 const claudeScopeHook = fileURLToPath(new URL('./claude-scope-hook.mjs', import.meta.url));
-// AGY 1.5.21 reports its built-in registry in init even when strict permissions block tool actions.
+// These signed AGY versions report this built-in registry even with strict tool denial active.
 const strictAntigravityRegistries = Object.freeze({
-  '1.5.21': '87c25834bedc27f810079b457e6425c7b4c54e3fc0bacd74ccead610fd82c997'
+  '1.5.21': '87c25834bedc27f810079b457e6425c7b4c54e3fc0bacd74ccead610fd82c997',
+  '1.5.25': '87c25834bedc27f810079b457e6425c7b4c54e3fc0bacd74ccead610fd82c997'
 });
 const strictAntigravitySettings = JSON.stringify({ toolPermission: 'strict', allowNonWorkspaceAccess: false, modelProvider: '',
   permissions: { allow: [], ask: [], deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)'] } });
@@ -106,6 +110,8 @@ export function normalizeProviderTask(input, workspaceRoot) {
   const capability = suppliedCapability === 'default' ? (permissionMode === 'workspace-write' ? 'workspace-write' : 'workspace-read') : suppliedCapability;
   if ((capability === 'workspace-write') !== (permissionMode === 'workspace-write')) invalid('The provider task capability and permissionMode do not match.');
   if (input.sessionId !== undefined && !safeString(input.sessionId, PROVIDER_SESSION_ID)) invalid('Use an exact provider session UUID from a prior receipt.');
+  if (input.newSession !== undefined && typeof input.newSession !== 'boolean') invalid('newSession must be a boolean.');
+  if (input.newSession === true && input.sessionId !== undefined) invalid('A new provider session cannot specify a prior session ID.');
   if (input.model !== undefined && !validModel(input.backend, input.model)) invalid('Invalid provider model slug.');
   if (input.acceptAntigravityUsage !== undefined && (!usesAntigravity(input.backend) || typeof input.acceptAntigravityUsage !== 'boolean')) invalid('acceptAntigravityUsage must be a boolean on an Antigravity route.');
   if (input.authorizationNote !== undefined && (typeof input.authorizationNote !== 'string' || input.authorizationNote.length > 2000)) {
@@ -159,19 +165,54 @@ function meetsVersion(version, atLeast) {
   return major > minMajor || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)));
 }
 
-function probeVersion(backend, executable, env, configuration, cache) {
-  const stat = fs.statSync(executable);
-  const key = `${backend}:${executable}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-  let version = cache.get(key);
-  if (!version) {
-    const probe = spawnSync(executable, ['--version'], { cwd: path.dirname(executable), env, shell: false,
-      windowsHide: true, encoding: 'utf8', timeout: 3000, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'pipe'] });
-    version = `${probe.stdout ?? ''}\n${probe.stderr ?? ''}`.match(/\b\d{1,3}\.\d{1,4}\.\d{1,5}\b/)?.[0];
-    if (probe.status !== 0 || !version) throw providerError('PROVIDER_CLI_UNAVAILABLE', 'The installed provider CLI did not confirm its native version.');
-    cache.set(key, version);
+function declaredAntigravityVersion(stdout) {
+  const declarations = String(stdout ?? '').replace(/\r\n?/g, '\n').split('\n')
+    .map(line => line.trim()).filter(Boolean)
+    .map(line => line.match(antigravityDeclaration)).filter(Boolean)
+    .map(match => match[1] ?? match[2]);
+  return declarations.length === 1 ? declarations[0] : undefined;
+}
+
+function executableIdentity(executable) {
+  try {
+    const pathname = fs.realpathSync.native(executable);
+    const info = fs.statSync(pathname, { bigint: true });
+    return { path: pathname, signature: [info.dev, info.ino, info.mode, info.nlink, info.size, info.mtimeNs,
+      info.ctimeNs, info.birthtimeNs].join(':') };
+  } catch {
+    throw providerError('PROVIDER_CLI_UNAVAILABLE', 'The installed provider CLI identity could not be read.');
   }
-  if (!meetsVersion(version, minimum[backend]) || (configuration.version && configuration.version !== version)) {
-    throw providerError('PROVIDER_CLI_VERSION_MISMATCH', `Installed ${basename(backend)} version ${version} does not match the required CLI version ${configuration.version ?? `>=${minimum[backend]}`}.`);
+}
+
+function acceptedVersion(backend, version, configuration) {
+  return typeof version === 'string' && versions.test(version) && meetsVersion(version, minimum[backend])
+    && (!configuration.version || configuration.version === version);
+}
+
+export function probeVersion(backend, executable, env, configuration, cache, spawn = spawnSync) {
+  const before = executableIdentity(executable);
+  const key = `${backend}:${before.path}:${before.signature}`;
+  let version = cache.get(key);
+  if (version !== undefined && !acceptedVersion(backend, version, configuration)) {
+    // A cached non-matching number must not suppress a fresh, legitimate probe.
+    cache.delete(key);
+    version = undefined;
+  }
+  if (version === undefined) {
+    const probe = spawn(executable, ['--version'], { cwd: path.dirname(executable), env, shell: false,
+      windowsHide: true, encoding: 'utf8', timeout: 3000, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'pipe'] });
+    version = usesAntigravity(backend)
+      ? declaredAntigravityVersion(probe.stdout)
+      : `${probe.stdout ?? ''}\n${probe.stderr ?? ''}`.match(versionToken)?.[0];
+    if (probe.status !== 0 || !version) throw providerError('PROVIDER_CLI_UNAVAILABLE', 'The installed provider CLI did not confirm its native version.');
+    const after = executableIdentity(executable);
+    if (after.path !== before.path || after.signature !== before.signature) {
+      throw providerError('PROVIDER_CLI_UNAVAILABLE', 'The installed provider CLI changed while it was confirming its native version.');
+    }
+    if (!acceptedVersion(backend, version, configuration)) {
+      throw providerError('PROVIDER_CLI_VERSION_MISMATCH', `Installed ${basename(backend)} version ${version} does not match the required CLI version ${configuration.version ?? `>=${minimum[backend]}`}.`);
+    }
+    cache.set(key, version);
   }
   return version;
 }
@@ -235,12 +276,40 @@ function verifyGeminiProfile(agent, cwd) {
     || settings.permissions?.allow?.some?.(rule => typeof rule !== 'string' || /^(?:read_file|write_file)\s*\(/i.test(rule.trim()))) {
     throw providerError('PROVIDER_PROFILE_UNVERIFIED', 'The Antigravity worker cannot use a local setting that independently grants file access or bypasses review.');
   }
+  return settings;
+}
+
+function defaultWindowsAntigravityLogin(settings, env) {
+  if (process.platform !== 'win32' || Object.keys(settings).some(key =>
+    /^(?:modelProvider|auth|account|login|creden|gcp|adc|geminiApi|googleApi|oauth|profile)/i.test(key))) return false;
+  return !Object.keys(env).some(key => /^(?:XDG_(?:CONFIG|DATA|STATE)_HOME|GEMINI_API_KEY|GOOGLE_API_KEY|AGY_ADC_AUTH)$/i.test(key)
+    && Boolean(env[key]));
+}
+
+export function confirmDefaultAntigravityTextProfile(directory, env) {
+  return defaultWindowsAntigravityLogin(verifyGeminiProfile(geminiAgents['text-only'], directory), env);
 }
 
 function providerProcess(backend, config, workspaceRoot) {
   const executable = resolveExecutable(backend, config, workspaceRoot);
   const env = childEnvironment();
+  if (config.pinnedTextProgram) env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   return { executable, env: usesAntigravity(backend) ? antigravityEnvironment(env, config.proxy) : env };
+}
+
+export function bindAgyProgramPin(backend, configured, pin) {
+  if (!pin || !usesAntigravity(backend) || configured?.strictTextOnly !== true) return configured;
+  const unverified = () => providerError('PROVIDER_CLI_PIN_UNVERIFIED', 'The independently verified DSH Antigravity program is unavailable. Restore the fixed release before submitting new text.');
+  if (configured.version !== (pin.baseVersion ?? pin.version) || !path.isAbsolute(configured.executable ?? '')) throw unverified();
+  let selection;
+  try { selection = pin.select ? pin.select() : { physical: pin.resolve(), version: pin.version }; } catch { throw unverified(); }
+  const { physical: executable, version, compatibilityRegistryHash, compatibilityExecutable, compatibilityVersion } = selection;
+  if (typeof executable !== 'string' || !path.isAbsolute(executable) || !versions.test(version ?? '')) throw unverified();
+  const stableProof = compatibilityRegistryHash && compatibilityVersion === configured.version &&
+    path.isAbsolute(compatibilityExecutable ?? '') && compatibilityRegistryHash === strictAntigravityRegistries[compatibilityVersion];
+  if (version !== configured.version && !stableProof) throw unverified();
+  return { ...configured, executable, version, originalExecutable: path.normalize(configured.executable), pinnedTextProgram: true,
+    ...(stableProof ? { compatibilityRegistryHash, compatibilityExecutable, compatibilityVersion } : {}) };
 }
 
 export function checkAntigravityCatalog(providers, workspaceRoot) {
@@ -272,8 +341,9 @@ export function checkAntigravityCatalog(providers, workspaceRoot) {
 export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsCache) {
   const { backend, capability } = task;
   if (config?.enabled !== true) throw providerError('PROVIDER_NOT_CONFIGURED', `The ${backend} worker is not enabled in the local provider configuration.`);
-  if ((backend === 'antigravity-claude' || config.requireUsageConsent) && task.acceptAntigravityUsage !== true) {
-    throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent to the task content and Google usage.');
+  if ((usesAntigravity(backend) && task.acceptAntigravityUsage === false)
+    || ((backend === 'antigravity-claude' || config.requireUsageConsent) && task.acceptAntigravityUsage !== true)) {
+    throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent for this task’s content and Google usage from the responsible authorized coordinator, within the user’s existing authorization.');
   }
   if ((backend === 'antigravity-claude' || config.strictTextOnly) && capability !== 'text-only') {
     throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The local ${backend} worker is limited to text-only tasks.`);
@@ -288,7 +358,7 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
   const agy = usesAntigravity(backend);
   const { executable, env } = providerProcess(backend, config, workspaceRoot);
   const agent = agy ? geminiAgents[capability] : null;
-  if (agent) verifyGeminiProfile(agent, task.cwd);
+  const settingsProfile = agent ? verifyGeminiProfile(agent, task.cwd) : null;
   const version = probeVersion(backend, executable, env, config, versionsCache);
   const write = capability === 'workspace-write';
   if (agy) {
@@ -298,7 +368,12 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
     if (strict) args.push('--settings', strictAntigravitySettings);
     if (task.sessionId) args.push('--conversation', task.sessionId);
     return { executable, env, args, version, model, agent, tools: geminiTools[capability],
-      ...(strict ? { permissionMode: 'strict', registeredToolsHash: strictAntigravityRegistries[version] } : {}),
+      defaultWindowsLogin: strict && defaultWindowsAntigravityLogin(settingsProfile, env),
+      confirmDefaultWindowsLogin: () => strict && defaultWindowsAntigravityLogin(verifyGeminiProfile(agent, task.cwd), env),
+      localReasoningEffort: settingsProfile.effort ?? settingsProfile.reasoningEffort ?? settingsProfile.thinkingLevel ?? null,
+      ...(strict ? { permissionMode: 'strict', registeredToolsHash: config.compatibilityRegistryHash ?? strictAntigravityRegistries[version],
+        ...(config.compatibilityExecutable ? { compatibilityExecutable: config.compatibilityExecutable,
+          compatibilityVersion: config.compatibilityVersion } : {}) } : {}),
       input: JSON.stringify({ event: 'user', message: { content: task.prompt } }) + '\n' };
   }
   const tools = task.commands.length ? [...claudeTools[capability], 'Bash'] : claudeTools[capability];

@@ -7,11 +7,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { assertAgentAllowed } from '../dispatch/path.mjs';
 import { sha256, taskFingerprint } from '../hy4/policy.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
-import { normalizeProviderTask, prepareLaunch, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, usesAntigravity, validateProviderConfig } from './config.mjs';
+import { bindAgyProgramPin, normalizeProviderTask, prepareLaunch, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, usesAntigravity, validateProviderConfig } from './config.mjs';
 import { LOCAL_PROVIDERS } from '../dispatch/policy.mjs';
 import { ProviderStream, sanitizeProviderText } from './protocol.mjs';
 import { cleanTaskTitle, taskTitle } from '../task-title.mjs';
 import { providerSessionKey, terminalActivity } from '../runtime/session-retention.mjs';
+import { normalizeProviderUsage, reportUsage } from '../runtime/usage.mjs';
+import { rejectUntilImageProviderVerified } from './image-admission.mjs';
+import { idleProviderSessions, providerAccountProof } from './session-reuse.mjs';
 
 export { validateProviderConfig };
 
@@ -103,7 +106,7 @@ function releaseSession(lock) {
 }
 
 function publicReceipt(record, owner) {
-  const { schema, fingerprint, scope, requested_session_id, execution_identity, authorization_hash, worker_cwd, ...receipt } = record;
+  const { schema, fingerprint, scope, requested_session_id, execution_identity, authorization_hash, worker_cwd, reuse_proof, ...receipt } = record;
   if (!owner && receipt.status === 'running') {
     receipt.status = 'unknown_after_disconnect';
     receipt.admission_state = 'unknown';
@@ -114,8 +117,26 @@ function publicReceipt(record, owner) {
     final: terminal.has(receipt.status) ? { reason: { kind: receipt.status, code: receipt.error_code, message: receipt.message } } : null };
 }
 
+function providerUsageReport(backend, items) {
+  if (usesAntigravity(backend)) {
+    const anchor = items.findLastIndex(task => Boolean(task.cumulative_usage));
+    if (anchor >= 0) {
+      const item = items[anchor];
+      return reportUsage([{ usage: normalizeProviderUsage(item.cumulative_usage, backend) }], {
+        unit: 'cumulative', through: item.ended_at ?? item.created_at,
+        missingTasks: items.slice(anchor + 1).filter(task => task.status !== 'not_accepted').length
+      });
+    }
+  }
+  const finished = items.filter(task => task.usage || task.ended_at && task.status !== 'not_accepted');
+  return reportUsage(finished.map(task => ({ usage: normalizeProviderUsage(task.usage, backend),
+    cliEstimate: backend === 'claude' ? task.estimated_cost_usd : null })), {
+    unit: 'runs', missingTasks: items.filter(task => !task.ended_at && !task.usage && task.status !== 'not_accepted').length
+  });
+}
+
 export class ProviderTasks extends EventEmitter {
-  constructor({ stateDir, config, workspaceRoot, allowWrite = false }) {
+  constructor({ stateDir, config, workspaceRoot, allowWrite = false, antigravityProgramPin }) {
     super();
     if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir)) throw Error('An absolute provider state directory is required.');
     if (typeof workspaceRoot !== 'string' || !path.isAbsolute(workspaceRoot)) throw Error('An absolute provider workspace root is required.');
@@ -123,6 +144,7 @@ export class ProviderTasks extends EventEmitter {
     this.stateDir = ensureDirectory(stateDir);
     this.workspaceRoot = fs.realpathSync.native(workspaceRoot);
     this.allowWrite = allowWrite === true;
+    this.antigravityProgramPin = antigravityProgramPin;
     this.versionCache = new Map();
     this.active = new Map();
     this.closing = null;
@@ -144,10 +166,10 @@ export class ProviderTasks extends EventEmitter {
 
   remember(record) {
     const { task_id: id, scope, backend, status, session_id, requested_session_id, configured_model, returned_model,
-      created_at, ended_at, usage, cumulative_usage, error_code } = record;
+      created_at, ended_at, usage, cumulative_usage, estimated_cost_usd, error_code } = record;
     this.taskSummaries.set(id, { id, title: cleanTaskTitle(record.title), scope, backend, status, session_id, requested_session_id, model: returned_model ?? configured_model,
       settings_model: record.executor_settings?.model ?? configured_model, project_directory: record.workspace_root ?? null, working_directory: record.cwd ?? null,
-      created_at, ended_at, usage, cumulative_usage, error_code });
+      created_at, ended_at, usage, cumulative_usage, estimated_cost_usd, error_code });
   }
 
   changed(record) {
@@ -182,10 +204,18 @@ export class ProviderTasks extends EventEmitter {
         project_directory: last.project_directory, working_directory: last.working_directory,
         backend: last.backend, model: last.model, schedule_scope: last.scope, session_id: last.session_id,
         state: current?.status ?? 'idle', active_task_id: current?.id ?? null, last_activity_at: last.ended_at ?? last.created_at,
-        usage: usage?.cumulative_usage ?? usage?.usage ?? null,
+        usage: usage?.cumulative_usage ?? usage?.usage ?? null, usage_report: providerUsageReport(last.backend, items),
         tasks: items.slice(-8).reverse().map(({ scope, cumulative_usage, project_directory, working_directory, ...task }) => task) };
     });
-    return { sessions, tasks, unreadable_receipts: this.unreadableReceipts };
+    const channelReports = [];
+    for (const backend of ['gemini', 'antigravity-claude']) {
+      const knownSessions = sessions.filter(session => session.backend === backend);
+      if (!knownSessions.length) continue;
+      const reports = knownSessions.map(session => session.usage_report);
+      channelReports.push({ backend, usage_report: reportUsage(reports.map(usage => ({ usage, cacheBasis: usage.cache_basis })),
+        { unit: 'sessions', incomplete: reports.some(usage => usage.partial) }) });
+    }
+    return { sessions, tasks, channel_usage: channelReports, unreadable_receipts: this.unreadableReceipts };
   }
 
   retentionActivity() {
@@ -280,7 +310,31 @@ export class ProviderTasks extends EventEmitter {
     return previous;
   }
 
-  start(scope, input, caller, { workspaceRoot = this.workspaceRoot, textWorkspace, allowWrite = this.allowWrite, resolveWorkerSettings } = {}) {
+  claimIdleSession(directory, scope, task, taskId, { proof, model, isArchived }) {
+    const candidates = () => {
+      try {
+        return idleProviderSessions(this.records(directory, scope),
+          { backend: task.backend, scope, model, proof, prompt: task.prompt, isArchived });
+      } catch { return []; }
+    };
+    for (const candidate of candidates()) {
+      let lock;
+      try { lock = lockSession(directory, { ...task, sessionId: candidate.session_id }, taskId); }
+      catch (error) {
+        if (error.code === 'PROVIDER_SESSION_BUSY') continue;
+        throw error;
+      }
+      // Another task may have finished after the discovery read and before we acquired its lock.
+      const previous = candidates().find(item => item.session_id === candidate.session_id);
+      if (previous) return { previous, lock };
+      releaseSession(lock);
+    }
+    return null;
+  }
+
+  start(scope, input, caller, { workspaceRoot = this.workspaceRoot, textWorkspace, allowWrite = this.allowWrite,
+    resolveWorkerSettings, sessionReuse } = {}) {
+    rejectUntilImageProviderVerified(input);
     const directory = this.directory(scope, true);
     const { title: suppliedTitle, model, reasoningEffort, settingsRef, ...request } = input ?? {};
     if (!resolveWorkerSettings && (reasoningEffort !== undefined || settingsRef !== undefined)) {
@@ -294,6 +348,7 @@ export class ProviderTasks extends EventEmitter {
     const fingerprint = sha256(JSON.stringify({ task: taskFingerprint(task), model: model ?? null,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(settingsRef === undefined ? {} : { settingsRef }),
       ...(task.acceptAntigravityUsage === true ? { acceptAntigravityUsage: true } : {}),
+      ...(task.newSession === true ? { newSession: true } : {}),
       parentIdempotencyKey: task.parentIdempotencyKey ?? null, dispatchPath: task.dispatchPath ?? null }));
     const old = readRecord(directory, keyFile(task.idempotencyKey), scope);
     if (old) return this.existing(old, fingerprint);
@@ -301,7 +356,8 @@ export class ProviderTasks extends EventEmitter {
     if (task.dispatchPath) assertAgentAllowed(task.dispatchPath, task.backend);
     const authorizationHash = sha256(JSON.stringify([task.writes, task.writeScopes, task.commands]));
     const taskId = randomUUID();
-    let lock, previous, launch, record, workerTask;
+    let lock, previous, launch, record, workerTask, proofForCurrentLaunch, reuseProof;
+    let autoReused = false;
     try {
       lock = lockSession(directory, task, taskId);
       previous = this.previous(directory, scope, task);
@@ -317,12 +373,32 @@ export class ProviderTasks extends EventEmitter {
       const pair = resolveWorkerSettings?.({ model, reasoningEffort, settingsRef }, previous?.configured_model);
       const selectedModel = pair?.model ?? task.model ?? (task.backend === 'gemini' ? previous?.configured_model : undefined);
       workerTask = { ...task, cwd: workerCwd, ...(selectedModel ? { model: selectedModel } : {}) };
-      launch = prepareLaunch(workerTask, this.config[task.backend], workerCwd === textWorkspace ? textWorkspace : workspaceRoot, allowWrite, this.versionCache);
-      const identity = sha256(JSON.stringify([launch.executable, os.homedir()]));
+      const configuration = bindAgyProgramPin(task.backend, this.config[task.backend], this.antigravityProgramPin);
+      const launchRoot = workerCwd === textWorkspace ? textWorkspace : workspaceRoot;
+      launch = prepareLaunch(workerTask, configuration, launchRoot, allowWrite, this.versionCache);
+      // The fixed binary has identical approved bytes and keeps the original Windows account profile.
+      const identity = sha256(JSON.stringify([configuration.originalExecutable ?? launch.executable, os.homedir()]));
       if (previous && (previous.execution_identity !== identity || previous.configured_model !== launch.model
         || previous.authorization_hash !== authorizationHash)) {
         reject('PROVIDER_SESSION_SCOPE_MISMATCH', 'The requested provider session has no matching prior receipt in this workspace and permission scope.');
       }
+      const accountScope = { scope, workspaceRoot, workerCwd, authorizationHash, pair };
+      proofForCurrentLaunch = () => providerAccountProof(task, sessionReuse, launch, accountScope);
+      const currentProof = proofForCurrentLaunch();
+      if (currentProof && !task.sessionId && task.newSession !== true) {
+        const selection = this.claimIdleSession(directory, scope, task, taskId,
+          { proof: currentProof, model: launch.model, isArchived: sessionReuse.isArchived });
+        if (selection) {
+          ({ previous, lock } = selection);
+          workerTask.sessionId = previous.session_id;
+          launch = prepareLaunch(workerTask, configuration, launchRoot, allowWrite, this.versionCache);
+          if (proofForCurrentLaunch() !== currentProof) {
+            reject('PROVIDER_ACCOUNT_CHANGED', 'The verified provider account changed before continuation.');
+          }
+          autoReused = true;
+        }
+      }
+      if (currentProof && (!previous || previous.reuse_proof === currentProof)) reuseProof = currentProof;
       record = { schema: 1, fingerprint, scope, execution_identity: identity, authorization_hash: authorizationHash, task_id: taskId,
       idempotency_key: task.idempotencyKey, backend: task.backend, status: 'running', admission_state: 'accepted',
       ...(title ? { title } : {}),
@@ -334,7 +410,8 @@ export class ProviderTasks extends EventEmitter {
       dispatch_path: task.dispatchPath ?? null, parent_idempotency_key: task.parentIdempotencyKey ?? null,
       configured_model: launch.model, returned_model: null, cli_version: launch.version, cli_agent: launch.agent,
       ...(pair ? { executor_settings: pair, settings_ref: previous?.settings_ref ?? previous?.task_id ?? taskId } : {}),
-      requested_session_id: task.sessionId ?? null, session_id: null, answer: null, usage: null, cumulative_usage: null,
+      ...(autoReused ? { session_reused: true } : {}),
+      requested_session_id: workerTask.sessionId ?? null, session_id: null, answer: null, usage: null, cumulative_usage: null,
       usage_unknown: true, created_at: now(), ended_at: null, exit_code: null, signal: null, error_code: null, message: null };
       writeRecord(directory, record, true);
     } catch (error) {
@@ -349,9 +426,14 @@ export class ProviderTasks extends EventEmitter {
 
     let resolve;
     const done = new Promise(finish => { resolve = finish; });
-    const entry = { record, directory, lock, previous, done, resolve, spawned: false, inputSent: false };
+    const entry = { record, directory, lock, previous, done, resolve, spawned: false, inputSent: false,
+      reuseProof, proofForCurrentLaunch };
     const sendPrompt = () => {
       if (entry.stopReason || entry.inputSent) return;
+      if (autoReused && proofForCurrentLaunch() !== reuseProof) {
+        this.stop(entry, 'not_accepted', 'PROVIDER_ACCOUNT_CHANGED');
+        return;
+      }
       entry.inputSent = true;
       entry.child.stdin.end(launch.input);
     };
@@ -405,11 +487,14 @@ export class ProviderTasks extends EventEmitter {
       outcome.error_code = code;
       outcome.message = status === 'timed_out' ? 'The provider task reached its deadline and its process stopped.'
         : status === 'cancelled' ? 'The provider task process stopped after cancellation.'
+          : code === 'PROVIDER_ACCOUNT_CHANGED' ? 'The verified provider account changed before the bridge sent task input.'
           : status === 'not_accepted' ? 'The native provider did not confirm the required scope before the bridge sent task input.'
           : outcome.message ?? 'The provider execution outcome is unresolved. Inspect the original receipt.';
     }
     Object.assign(record, outcome, { exit_code: exitCode, signal, ended_at: now(),
       admission_state: outcome.status === 'unknown_after_disconnect' ? 'unknown' : outcome.status === 'not_accepted' ? 'not_accepted' : 'accepted' });
+    if (outcome.status === 'completed' && entry.inputSent && entry.reuseProof
+      && entry.proofForCurrentLaunch() === entry.reuseProof) record.reuse_proof = entry.reuseProof;
     clearTimeout(entry.deadline);
     clearTimeout(entry.escalation);
     clearTimeout(entry.reapDeadline);

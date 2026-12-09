@@ -99,7 +99,7 @@ export class RuntimeClient {
 
   async call(method, identity, args) {
     await this.ensure();
-    const waiting = method === 'wait' || (['sol', 'provider'].includes(method) && args?.action === 'wait');
+    const waiting = method === 'wait' || (['sol', 'provider', 'image'].includes(method) && args?.action === 'wait');
     return this.request(method, identity, args, waiting ? (args?.waitMs ?? args?.input?.waitMs ?? WAIT_MS.default) + 7000 : 35000);
   }
 }

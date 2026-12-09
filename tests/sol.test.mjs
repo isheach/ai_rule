@@ -365,9 +365,12 @@ test('Sol MCP executes a direct local provider without API, preserves the provid
     assert.ok(receipt.executor_receipt.session_id);
     assert.deepEqual(receipt.responses, []);
     assert.equal((await start(peer, request)).task_id, receipt.task_id);
+    assert.equal((await start(peer, { ...request, newSession: false })).task_id, receipt.task_id);
+    await assert.rejects(start(peer, { ...request, idempotencyKey: `conflict-${name}`, newSession: true,
+      sessionId: receipt.executor_receipt.session_id }), /newSession/);
   }
   assert.equal(f.requests.length, 0);
-  const coordinated = await run(peer, task(f, context, 'astra-sol-gemini', { coordinatorMode: 'api', backend: 'Gemini' }));
+  const coordinated = await run(peer, task(f, context, 'astra-sol-gemini', { coordinatorMode: 'api', backend: 'Gemini', newSession: true }));
   assert.equal(coordinated.status, 'completed');
   assert.equal(coordinated.steps[0].receipt.session_id, coordinated.steps[1].receipt.session_id);
   const children = await run(peer, task(f, context, 'direct-sol-multiple', { coordinatorMode: 'api', entryStructure: 'sol',

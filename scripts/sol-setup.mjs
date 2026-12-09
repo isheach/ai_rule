@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { redact } from '../bridges/dsh/core.mjs';
+import { openCodeBroker } from '../bridges/runtime/broker.mjs';
 import { discardLegacyEnvironment } from '../bridges/sol/config.mjs';
 import { ResponsesClient } from '../bridges/sol/responses.mjs';
 import { apply, buildPlan, verifyInstallation } from './manage.mjs';
@@ -19,6 +20,9 @@ const brokerFiles = ['install.ps1', 'build.ps1', 'Protocol.cs', 'WindowsPipe.cs'
   'OpenCodeGo.cs', 'OpenCodeGoUpstream.cs', 'ProcessJob.cs', 'Program.cs'];
 const maxRequestsPerHour = 1000;
 const maxBrokerBundleBytes = 320000;
+const openCodeGoInstallOperation = 'InstallOpenCodeGo';
+const openCodeGoInstallModel = 'gpt-6.2-sol';
+const openCodeGoInstallEffort = 'max';
 export const NEW_INSTALL_REQUESTS_PER_HOUR = 100;
 export const LEGACY_REQUESTS_PER_HOUR = 24;
 
@@ -108,6 +112,80 @@ export function verifyCheckout(expectedRevision, gitExecutable, repository = rep
   }
   if (required.size) throw Error('The reviewed commit does not contain the Windows Sol setup and broker sources.');
   return { revision, sources };
+}
+
+export async function openCodeGoInstallStatus(programFiles) {
+  if (!path.isAbsolute(programFiles ?? '')) {
+    throw Error('The target Windows Program Files directory is unavailable.');
+  }
+  const installRoot = path.join(programFiles, 'AiRuleSolBroker');
+  const executable = path.join(installRoot, 'SolBroker.exe');
+  const installRootPresent = fs.existsSync(installRoot);
+  const executablePresent = fs.existsSync(executable);
+  let ready = false;
+  if (executablePresent) {
+    // This is the same read-only Go-specific local status pipe used by runtime
+    // callers. It is independent of the protected Responses readiness path.
+    try { ready = (await openCodeBroker(executable).ready()) === true; } catch { ready = false; }
+  }
+  return {
+    install_root: installRoot,
+    executable,
+    install_root_present: installRootPresent,
+    executable_present: executablePresent,
+    ready
+  };
+}
+
+export async function openCodeGoInstallPlan(sources, programFiles, revision) {
+  const existing = await openCodeGoInstallStatus(programFiles);
+  const bundle = brokerBundle(sources);
+  return {
+    operation: openCodeGoInstallOperation,
+    revision,
+    install_root: existing.install_root,
+    source_bundle_sha256: hash(bundle),
+    source_files: brokerFiles,
+    changed_files: ['SolBroker.exe', 'policy.json'],
+    service_registration_changed: true,
+    credential_accessed: false,
+    state_accessed: false,
+    preview_side_effects: false,
+    existing_broker: {
+      install_root_present: existing.install_root_present,
+      executable_present: existing.executable_present,
+      ready: existing.ready
+    },
+    fresh_install_path: !existing.install_root_present && !existing.executable_present,
+    policy: {
+      caller_sid_source: 'ordinary caller SID supplied only to the protected elevation',
+      model: openCodeGoInstallModel,
+      reasoning_effort: openCodeGoInstallEffort,
+      requests_per_hour: NEW_INSTALL_REQUESTS_PER_HOUR,
+      sol_terra_luna_api_roles: false,
+      account_or_key_setup: false
+    },
+    account_or_key_setup: false,
+    network_access: false
+  };
+}
+
+function validateOpenCodeGoClientSid(value) {
+  if (typeof value !== 'string' || !/^S-1-(?:5-21|12-1)(?:-[0-9]+){4}$/.test(value)) {
+    throw Error('The OpenCode Go first-install elevation requires the current ordinary caller SID.');
+  }
+}
+
+function validateOpenCodeGoBundlePath(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.endsWith(path.sep) || value.endsWith('/') ||
+      !/^[A-Za-z]:[\\/]/.test(value) || path.resolve(value).substring(2).includes(':')) {
+    throw Error('The OpenCode Go first-install elevation requires an absolute protected local bundle file path.');
+  }
+  let parent;
+  try { parent = fs.statSync(path.dirname(value)); }
+  catch { throw Error('The OpenCode Go first-install bundle directory does not exist.'); }
+  if (!parent.isDirectory()) throw Error('The OpenCode Go first-install bundle directory is not a directory.');
+  if (fs.existsSync(value)) throw Error('The OpenCode Go first-install bundle path already exists.');
 }
 
 function deploymentPlan(opts) {
@@ -208,9 +286,55 @@ async function main(args) {
   }
   if (Number(process.versions.node.split('.')[0]) < 22) throw Error('Windows Sol setup requires Node.js 22 or later.');
   const { values: opts, positionals: [mode, ...extra] } = parseArgs({ args, options, allowPositionals: true });
+  const install = /^opencode-go-install-(plan|elevation)$/.exec(mode ?? '');
   const upgrade = /^(terra|luna|opencode-go)-(plan|elevation)$/.exec(mode ?? '');
-  if (extra.length || (!upgrade && !['plan', 'elevation', 'apply'].includes(mode))) {
+  if (extra.length) {
+    throw Error(install ? 'The OpenCode Go first-install mode does not accept positional arguments.'
+      : 'Use the reviewed scripts/setup-sol.ps1 entry point.');
+  }
+  if (!install && !upgrade && !['plan', 'elevation', 'apply'].includes(mode)) {
     throw Error('Use the reviewed scripts/setup-sol.ps1 entry point.');
+  }
+  if (install) {
+    // Public first-install path. It deliberately never builds the normal deployment
+    // plan, checks Responses readiness, accepts a key/project/organization, or touches
+    // Codex and WorkBuddy configuration.
+    const action = install[1];
+    const allowed = new Set(action === 'plan'
+      ? ['revision', 'git', 'program-files']
+      : ['revision', 'git', 'program-files', 'bundle-path', 'client-sid']);
+    for (const name of Object.keys(opts)) {
+      if (!allowed.has(name)) throw Error(`The OpenCode Go first-install ${action} does not accept --${name}.`);
+    }
+    for (const name of ['revision', 'git', 'program-files']) {
+      if (!opts[name]) throw Error(`The OpenCode Go first-install ${action} requires --${name}.`);
+    }
+    if (!/^[a-f\d]{40}$/i.test(opts.revision)) {
+      throw Error('The OpenCode Go first install requires the reviewed full Git commit SHA.');
+    }
+    if (!path.isAbsolute(opts['program-files'])) throw Error('The target Windows Program Files directory is unavailable.');
+    if (action === 'plan') {
+      const { revision, sources } = verifyCheckout(opts.revision, opts.git);
+      console.log(printableJson({ status: await openCodeGoInstallPlan(sources, opts['program-files'], revision) }, 2));
+      return;
+    }
+    if (!opts['bundle-path'] || !opts['client-sid']) {
+      throw Error('The OpenCode Go first-install elevation requires --bundle-path and --client-sid.');
+    }
+    validateOpenCodeGoClientSid(opts['client-sid']);
+    validateOpenCodeGoBundlePath(opts['bundle-path']);
+    const { sources } = verifyCheckout(opts.revision, opts.git);
+    const { bundle, encodedCommand } = prepareElevation(sources, {
+      action: 'Install',
+      setKey: false,
+      model: 'gpt-6.2-sol',
+      effort: 'max',
+      clientSid: opts['client-sid'],
+      bundlePath: opts['bundle-path']
+    });
+    fs.writeFileSync(opts['bundle-path'], bundle, { flag: 'wx' });
+    console.log(encodedCommand);
+    return;
   }
   if (opts['allow-brief-restart'] === true && upgrade?.[2] !== 'elevation') {
     throw Error('-AllowBriefRestart is accepted only for the reviewed API role elevation or OpenCode Go broker upgrade elevation.');

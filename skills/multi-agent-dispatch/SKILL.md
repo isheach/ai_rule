@@ -6,7 +6,7 @@ description: Route Codex tasks from Astra or GPT-6.2 Sol Max with an explicit st
 
 # 多代理调度
 
-按当前生效的 AGENTS 执行。先确定入口与截止层，再选择派发方和后端。独立新会话的一般任务默认 Astra → 订阅 GPT-6.2 Sol Max → DSH/OpenCode Go DSF。“Astra → Sol，到 Sol 为止”由 Sol 自己完成和验收，截止层禁止本次任务派发 DSF、Gemini、Claude 和 Terra/Luna 协作。用户明确选择 Gemini 或 Claude 时，按本次路径由 Astra 直接派发或由 Sol 派发。读取 [路径字段、覆盖、官方 CLI 与回执](references/dispatch-paths.md)。
+按当前生效的 AGENTS 执行。先确定入口与截止层，再选择派发方和后端。独立新会话的一般任务默认 Astra → 订阅 GPT-6.2 Sol Max → DSH/OpenCode Go DSF。“Astra → Sol，到 Sol 为止”由 Sol 自己完成和验收，截止层禁止本次任务派发 DSF、Gemini、Claude 和 Terra/Luna 协作。用户明确选择 Gemini、Antigravity Claude 或普通 Claude Code 时，按本次路径由 Astra 直接派发或由 Sol 派发。Antigravity 的内容外发、Google 用量和图片附件按 [统一参考](references/antigravity-usage.md) 核对。读取 [路径字段、覆盖、官方 CLI 与回执](references/dispatch-paths.md)。
 
 已启用常驻运行时的宿主按 [DSH 入口与控制权](references/dsh.md#常驻运行时) 附带稳定 DSF 标识和 controller epoch。订阅 Sol 可以由真实宿主直接进入。用户在控制台改日程或账号时，按已有受理回执和新设置的作用域继续。
 
@@ -24,7 +24,7 @@ description: Route Codex tasks from Astra or GPT-6.2 Sol Max with an explicit st
 
 用户说「这个聊天 DSF 用 high，Gemini 用 Neon medium」时，在当前可信根分别调用 `set_executor_settings`。用 `get_executor_settings` 读回。聊天可以随时改，新子代理沿用各自后端的聊天设置。未指定时，DSF 使用 `deepseek-v4.1-flash/max`，Gemini 使用 `gemini-4-hydrogen-low`。DSF 支持 low、high、max，Gemini Hydrogen 和 Neon 支持 low、medium、high、xhigh，Carbon 支持前三档。
 
-「这套叫文献复核」传 `saveAs`。「沿用文献复核」传 `settingsRef`，也可以引用原回执的 `settings_ref`。跨聊天只复制模型与档位，新任务使用本聊天自己的目录、权限和历史。原执行会话续跑沿用已记录的模型与档位。只指定本次则在新任务传 `model`、`reasoningEffort` 或 `settingsRef`。设置与选择执行后端、Sol 来源及 Google 用量授权分别处理。
+「这套叫文献复核」传 `saveAs`。「沿用文献复核」传 `settingsRef`，也可以引用原回执的 `settings_ref`。跨聊天只复制模型与档位，新任务使用本聊天自己的目录、权限和历史。原执行会话续跑沿用已记录的模型与档位。只指定本次则在新任务传 `model`、`reasoningEffort` 或 `settingsRef`。设置与选择执行后端、Sol 来源及 Google 用量决定分别处理；用量决定可按本机有效 AGENTS 委托给 Sol，仍显式传 `acceptAntigravityUsage:true`，内容与图片按原门禁。
 
 旧聊天尚未加载新工具时，从实际注册的中央 `dsh-framework` 找到 `bridges/pool/cli.mjs` 和配置路径，在当前聊天用 `worker-settings --config <配置路径>` 查询。指定时加 `--backend DSH --effort high` 或 `--backend Gemini --model Neon --effort medium`，可选 `--save-as 文献复核`、`--ref 文献复核`。
 
@@ -68,7 +68,7 @@ Astra 根据本次路径确定接手者，明确交付目标、范围、授权�
 | 明确由 Sol 派 DSH、Gemini 或 Claude | `stopAt: "executor"`、`dispatchVia: "sol"`，显式传后端。 | Sol 等待原回执并验收 |
 | 主机操作/验收、写作、绘图或图像生成与识别 | 路径允许时交 GPT-6.1 Terra Max。仅使用实际提供的工具。 | Terra |
 
-- DSH 默认模型为 `deepseek-v4.1-flash`、max。WorkBuddy DSF 使用 `deepseek-v4-flash`，按明确选择或既有模式 2 的合格峰时任务派发。显式 Gemini/Claude 使用各自官方 CLI，DSH 峰谷不改写它们。路径拒绝、CLI 未配置或认证失败时，保留原后端和具体阻塞。
+- DSH 默认模型为 `deepseek-v4.1-flash`、max。WorkBuddy DSF 使用 `deepseek-v4-flash`，按明确选择或既有模式 2 的合格峰时任务派发。显式 Gemini、Antigravity Claude 和普通 Claude Code 使用各自官方 CLI，DSH 峰谷不改写它们。Antigravity 的 Google 用量、内容外发和图片附件按 [统一参考](references/antigravity-usage.md) 核对；Antigravity Claude 是直接后端，不是 API peer。路径拒绝、CLI 未配置或认证失败时，保留原后端和具体阻塞。
 - A 模式由原生 Sol 规划、执行、分析和自审。只有 `stopAt: "executor"` 且允许相应代理时，Sol 才能请 Terra 或 Luna 接手独立协作任务。外部 Harness 继续负责自己的执行和监守。
 - Terra 专家任务不默认改走 DSF 或 WorkBuddy，也不在订阅和 API 间自动回退。订阅来源只用宿主实际提供并已核对的 Terra 代理、CUA/主机工具或图像工具；未提供时报告能力不可用。
 - 纯写作可直接返回文本，不要求工具动作。主机操作/验收、图像生成或识别只通过实际提供的 CUA/图像工具或项目预注册动作；证据取本地回执或调用记录，不取模型自述。限定范围的 CUA 工作完成、失败或取消后关闭该范围，不影响无关窗口、进程或任务。
@@ -126,12 +126,26 @@ API 的 `purpose:"writing"` 不要求 host capability，由受保护 Terra clien
 2. 交接本次冻结的路径。Sol 在自身上下文核实路径和已加载工具。截止于 Sol 时由它使用宿主已授权工具自行执行和验收。向执行层派发时由 Sol 实际调用所选 MCP 的提交、查询、等待、取消或修订接口。工具缺失或调用拒绝时报告实际执行宿主和调用结果。
 3. Astra 用宿主原生 wait 等待真实 agent ID。一个 Sol 可以并行协调多个独立任务，分别保存回执及归属。使用一次性 native hold 时，记录其覆盖同根新派发的时段，在该任务终态后由根释放。
 
+### 多个 Sol 并行
+
+普通订阅 DSH 任务按本规则可由 Astra 按需并行，无需每次重复取得并行授权。用户或项目有更窄限制时从其限制。各子任务须有独立范围、读写路径、资源和权限，并有明确时间收益。符合条件时，Astra 用 Codex 宿主提供的真实原生入口分别创建、核对和等待 `gpt-6.2-sol`/max。短小、同一任务、有依赖或冲突、只有一个可用入口或已受理的任务，按原所有者顺序处理。各 Sol 沿现有路由派发 DSH 并保留原有专家协作，禁止递归增开 Sol 或重复提交。DSH 根池调度下游任务。
+
+每个 Sol 在自己的子会话核对当前路由和 workspace，保存授权 cwd、范围/能力、预算、原生 agent ID、下游原键、task_id、DSF ID/控制权及原回执，等待、续跑、取消和修订只沿原执行者/入口，不交叉复用上下文、会话、DSF ID、控制权或设置。走中央/根池 DSH 的 Sol 才从实际注册入口运行 `context --config`。API、原生 Sol 直连、专用后端及其他既有路线按自身入口，不套用根池 `context`。实际宿主 agent ID、返回模型/档位和实时入口是权威，相同根的配置项、只读状态和测试夹具不单独证明真实并行。
+
+传统独立根池的全局 `running_cap` 默认 3，`binding_cap` 未配置时不限。启用中央托管运行时后，并行受当前容量、账户额度和准入约束，不套用 `running_cap` 默认 3。已验证根的路由和日程按根共享，托管运行时的默认执行设置也按根共享，兄弟任务不要改动共享设置。常驻运行时任务按受理时的设置执行，传统根池日程按原约定可能作用于运行中任务。单项差异用该入口支持的任务字段，如权限、范围、预算和托管模型/档位，需要不同根级设置时使用独立根或顺序处理。
+
+DSH 的 `writes` 是 cwd 内的绝对文件，`writeScopes` 是 cwd 内的现有目录，`commands` 是逐条完整命令。它们是经本机工作区授权后交给执行者的任务指令，回执为 `task_instructions`，不是文件级强制校验。每个 Sol 按自己的任务范围完成验收。共享文件、资源、合并和集成验收统一由指定集成人负责，只有该人按授权执行唯一一次正式安装。
+
+Astra 按各原生 agent ID 等候并协调依赖，不越级派发或抢占运行。保留现有共享查询作用域和明确允许的只读调度审计。取消、继续和修订等控制操作沿原执行者/控制权，不越权控制兄弟任务。例如 UI 优化与断连排查分给两个 Sol 时，使用各自的工作区和写入范围，正式服务、账号、托盘、代理等资源不共享正式写入，结果交指定集成人合并验收。
+
+未知先按原键核实，容量、身份、工作区、权限等拒绝报告真实原因，顺序处理仍沿原路径和原角色。尊重宿主、根池、配额、峰谷、预算、权限和禁用项，不绕过限制，不制造额外费用或新付费探针。受保护 API、专用后端、原生 Sol 直连、既有路径/模型和已受理任务保持原规则。普通单 Sol 任务沿用原路径，不因本节增加额外步骤。
+
 ### OpenAI Responses API Sol
 
 1. 使用实际会话的 `sol-coordinator` 提交。首次检查或入口变化时，核对 `get_sol_coordinator_mode` 的就绪状态及已选入口。沿用本次路径和已批准权限。截止在 API Sol 时明确传 `capability: "text-only"` 和 `permissionMode: "read-only"`，由 Sol 仅基于交接材料返回文本。需要本机文件、命令或其他宿主动作且当前入口无法执行时，报告具体阻塞。使用专家路由前核对适用的 `purpose` 与 `acceptTerraCharges`。`workspace-write` 任务须传 `authorizationNote`。
 2. DSH 首次转入另一个根池前，读取 `get_sol_schedule`。两条链共用同根池且模式一致时直接派单。来源开关只设置协调来源。显式 Gemini 或 Claude 派发使用已配置的官方 CLI 入口。
 3. 可用同步 `run_sol_coordination` 时等待结果。需要提早取得 ID 或单次调用超时不足时，用 `start_sol_coordination` 和 `wait_sol_coordination`。查询、等待及取消使用原任务 ID 与键。一般任务允许派发时，API Sol 在工具循环中实际派发、验收或用原会话修订。API Sol 截止时只有完成回报工具。保留实际 Responses ID、模型、档位、用量和可得的执行回执。
-4. API Sol 需要交给 Gemini/Claude 独立协作子任务时，在父 handoff 明确列出已授权的 `providerChildren`，并让本次路径允许对应代理。Sol 用 `delegate_peer`，原子任务回执和可得的独立用量随父回执保存。 [协作参数和回执](references/dispatch-paths.md#接口与例子)
+4. API Sol 需要交给 Gemini 或普通 Claude Code 独立协作子任务时，在父 handoff 明确列出已授权的 `providerChildren`，并让本次路径允许对应代理。`claude` 指普通 Claude Code；Antigravity Claude 不在此列，它是明确的主/直达/执行后端。Gemini 子任务还须父 handoff 显式 `acceptAntigravityUsage:true` 且已有 Google 用量授权；缺省或 false 优先拒绝。Sol 用 `delegate_peer`，原子任务回执和可得的独立用量随父回执保存。 [协作参数和回执](references/dispatch-paths.md#接口与例子)
 
 ### 由 Sol 调用 Terra 或 Luna
 

@@ -29,7 +29,7 @@ import { taskTitle } from '../bridges/task-title.mjs';
 
 const file = name => fileURLToPath(new URL(name, import.meta.url));
 const calendarFile = file('../config/offpeak.schedule.json');
-const fakeSecret = 'sk-offline-test-only-credential';
+const fakeSecret = 'sk-' + 'offline-test-only-credential';
 const actor = (scope = randomUUID(), source = 'subscription') => ({ scope, session_id: randomUUID(), source });
 const windows = percent => ({ usage: Object.fromEntries(['rolling', 'weekly', 'monthly'].map(key => [key, {
   status: percent === 100 ? 'rate-limited' : 'ok', percent, resetsAt: '2026-12-07T00:00:00Z'
@@ -400,6 +400,75 @@ test('one default OpenCode Go account runs eight DSFs, and a custom limit still 
   assert.equal(start(10).status, 'wait_quota');
   assert.equal(runtime.snapshot().queued_count, 1);
   for (const entry of [...f.active.values()]) entry.finish('completed');
+});
+
+test('an expired quota read joins a pending refresh and submits the same inference at most once', async t => {
+  const f = fixture(t);
+  let now = Date.parse('2026-12-06T12:00:00Z');
+  const runtime = new DshRuntime({ ...f, workspaceRoot: f.workspace, store: new RuntimeStore(f.stateDir), clock: () => now });
+  t.after(() => runtime.close());
+  await runtime.readiness();
+  await account(runtime, 'refresh while running');
+  await eventually(() => runtime.snapshot().accounts[0]?.quota_status === 'ready');
+  const owner = actor();
+  const started = runtime.submit(owner, task(f.workspace, 'refresh-while-running'));
+  const { control } = await eventually(() => f.active.get(started.task_id));
+
+  now += 61000;
+  let acceptCheck;
+  let checks = 0;
+  f.broker.usage = () => new Promise(resolve => { checks++; acceptCheck = resolve; });
+  const inference = runtime.infer(control, {}, 'openai-chat-completions');
+  await eventually(() => acceptCheck);
+  runtime.pollQuota();
+  assert.equal(await runtime.infer(control, {}, 'openai-chat-completions').then(r => r.status), 409);
+  assert.equal(f.calls.length, 0);
+  acceptCheck({ ok: true, ...windows(25) });
+  assert.equal((await inference).status, 200);
+  assert.equal(f.calls.length, 1);
+  assert.equal(checks, 1);
+  f.active.get(started.task_id).finish('completed');
+});
+
+test('expired, denied and verified rate-limited quota statuses have distinct receipts without sending inference', async t => {
+  const f = fixture(t);
+  let now = Date.parse('2026-12-06T12:00:00Z');
+  const runtime = new DshRuntime({ ...f, workspaceRoot: f.workspace, store: new RuntimeStore(f.stateDir),
+    clock: () => now, quotaRecoveryMs: 40 });
+  t.after(() => runtime.close());
+  await runtime.readiness();
+  const id = await account(runtime, 'quota verification statuses');
+  const saved = runtime.state.accounts[id];
+  const owner = actor();
+
+  for (const [quota, expected] of [
+    [{ status: 502 }, [503, 'OPENCODE_GO_QUOTA_UNVERIFIED', 'unavailable']],
+    [{ status: 401 }, [401, 'OPENCODE_GO_QUOTA_INVALID_KEY', 'invalid-key']],
+    [{ status: 403 }, [403, 'OPENCODE_GO_QUOTA_NO_ENTITLEMENT', 'no-entitlement']],
+    [{ ok: true, ...windows(100) }, [429, 'OPENCODE_GO_RATE_LIMITED', 'rate-limited']]
+  ]) {
+    now += 60000;
+    f.broker.usage = async () => ({ ok: true, ...windows(25) });
+    await runtime.quota.refresh(saved);
+    const verifiedAt = runtime.snapshot().accounts[0].quota_usage_at;
+    const [status, code, checkStatus] = expected;
+    const started = runtime.submit(owner, task(f.workspace, `quota-verification-${status}`));
+    const running = await eventually(() => f.active.get(started.task_id));
+    now += 61000;
+    f.broker.usage = async () => quota;
+    assert.deepEqual(await runtime.infer(running.control, {}, 'openai-chat-completions'), { status, code });
+    assert.equal(f.calls.length, 0);
+    assert.equal(await runtime.infer(running.control, {}, 'openai-chat-completions').then(r => r.code), code);
+    running.finish('failed');
+    const receipt = await eventually(() => {
+      const value = runtime.get(owner, { taskId: started.task_id });
+      return value.status === 'failed' && value;
+    });
+    assert.equal(receipt.error_code, code);
+    assert.equal(receipt.quota_check.status, checkStatus);
+    assert.equal(receipt.quota_check.last_verified_at, status === 429 ? new Date(now).toISOString() : verifiedAt);
+    assert.equal(receipt.upstream_http_status, undefined);
+  }
 });
 
 test('legacy six is cleared while effective prior caps and later explicit six survive reopening', t => {

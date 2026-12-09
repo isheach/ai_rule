@@ -9,15 +9,15 @@ import { preparePoolTask } from '../pool/service.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { QuotaCollector, credentialKey } from './quota.mjs';
 import { RuntimeError } from './store.mjs';
-import { combineUsage, usageFromResponse } from './usage.mjs';
+import { combineUsage, reportDshUsage, usageFromResponse } from './usage.mjs';
 import { assertAgentAllowed, authorizeDispatchCaller, dispatchPath, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
 import { Backend, LOCAL_PROVIDERS, normalizeBackend } from '../dispatch/policy.mjs';
 import { antigravityQuotaView, mergeAntigravityQuotaReadings, recordAntigravityQuota } from './antigravity-quota.mjs';
 import { taskTitle } from '../task-title.mjs';
 import { DEFAULT_SETTINGS, DSH_EFFORTS, GEMINI_CATALOG, profileRef, referenceName, resolveSettings,
   sameSettings, settingsBackend, settingsError } from '../model-settings.mjs';
-import { dsfRetentionKey, dueSessions, needsSessionRebind, restoreExecutionSession, sessionArchive,
-  sessionRetentionSummary, terminalActivity, writeSessionArchive } from './session-retention.mjs';
+import { dsfRetentionKey, dueSessions, needsSessionRebind, restoreExecutionSession, SESSION_RETENTION_HOURS,
+  sessionArchive, sessionRetentionSummary, terminalActivity, writeSessionArchive } from './session-retention.mjs';
 
 export const PROVIDER = 'opencode-go';
 export const CONVERSATION_BACKENDS = Object.freeze([Backend.DSH, Backend.GEMINI, Backend.ANTIGRAVITY_CLAUDE]);
@@ -27,6 +27,10 @@ export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out'
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const POOL = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
 const ANTIGRAVITY_REFRESH_MS = 10 * 60 * 1000;
+const AUTO_REUSE_INPUT_TOKEN_LIMIT = 96000;
+const AUTO_REUSE_MISSING_USAGE_LIMIT = 6;
+const AUTO_REUSE_SCOPE_SCHEMA = 1;
+const AUTO_REUSE_ACTIVITY_MS = SESSION_RETENTION_HOURS * 3600000;
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const dates = value => new Date(value).toISOString();
 const own = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
@@ -48,6 +52,8 @@ const inside = (dir, target) => {
 };
 const overlaps = (a, b) => inside(a, b) || inside(b, a);
 const sameController = (current, identity) => current && current.session_id === identity.session_id && current.source === identity.source && current.scope === identity.scope;
+const sameBinding = (current, previous) => previous?.account_id === current.account_id && previous.version === current.version
+  && previous.pool_id === current.pool_id && previous.epoch === current.epoch;
 const scheduleScope = dsf => dsf.controller?.scope ?? (dsf.scope_known === false ? null : dsf.scope);
 const savedTaskTitle = task => taskTitle(task?.title, task?.input?.prompt);
 const defaultDsfName = id => `DSF ${id.slice(0, 8)}`;
@@ -65,6 +71,35 @@ const running = task => LIVE.has(task.status) && !unknown(task);
 function countTasks(tasks) {
   return { active_count: tasks.filter(running).length, queued_count: tasks.filter(task => PENDING.has(task.status)).length,
     unknown_count: tasks.filter(unknown).length, completed_count: tasks.filter(task => task.status === 'completed').length };
+}
+
+const scopePath = value => {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.replace(/\//g, '\\').toLowerCase() : resolved;
+};
+const taskTime = task => Date.parse(task.finished_at ?? task.accepted_at ?? task.started_at ?? '') || 0;
+function lastValidInput(task) {
+  const usage = Array.isArray(task?.usage) ? task.usage : [];
+  for (let index = usage.length - 1; index >= 0; index--) {
+    const input = usage[index]?.input;
+    if (Number.isSafeInteger(input) && input > 0) return input;
+  }
+  return null;
+}
+function autoReuseScope(task, capability, workspaceRoot) {
+  return digest({
+    schema: AUTO_REUSE_SCOPE_SCHEMA,
+    backend: 'dsh',
+    workspace_root: scopePath(workspaceRoot),
+    cwd: scopePath(task.cwd),
+    permission_mode: task.permissionMode,
+    capability: capability ?? 'default',
+    writes: (task.writes ?? []).map(write => ({ path: scopePath(write.path), mode: write.mode, content_sha256: write.content_sha256 ?? null }))
+      .sort((a, b) => a.path.localeCompare(b.path)),
+    write_scopes: (task.writeScopes ?? []).map(scope => ({ path: scopePath(scope.path), operations: [...scope.operations] }))
+      .sort((a, b) => a.path.localeCompare(b.path)),
+    commands: [...(task.commands ?? [])].sort()
+  });
 }
 
 function cleanIdentity(identity) {
@@ -94,7 +129,8 @@ const commandFields = {
 
 export class DshRuntime extends EventEmitter {
   constructor({ store, broker, worker, workspaceRoot, workspacePolicy, originalWorkspace, allowWrite = true, calendar, clock = Date.now,
-    freshnessMs, paths, providers, preview = false, readAntigravityQuota, autoRefreshAntigravity = false } = {}) {
+    freshnessMs, quotaRecoveryMs = 35000, paths, providers, providerAccountKey, preview = false, readAntigravityQuota,
+    autoRefreshAntigravity = false } = {}) {
     super();
     this.store = store;
     this.broker = broker;
@@ -105,6 +141,7 @@ export class DshRuntime extends EventEmitter {
     this.allowWrite = allowWrite;
     this.paths = paths;
     this.providers = providers;
+    this.providerAccountKey = providerAccountKey;
     this.solCoordinator = null;
     this.solReadiness = { configured: false, ready: false, code: 'PROJECT_SOL_NOT_CONFIGURED' };
     this.providerChanged = () => this.emit('change');
@@ -118,6 +155,7 @@ export class DshRuntime extends EventEmitter {
     this.antigravityFailures = 0;
     this.calendar = calendar;
     this.clock = clock;
+    this.quotaRecoveryMs = quotaRecoveryMs;
     this.managementReady = false;
     this.controls = new Map();
     this.runningCommands = new Map();
@@ -201,6 +239,7 @@ export class DshRuntime extends EventEmitter {
   }
 
   assertExecutorKey(scope, key) {
+    if (this.images?.owns(scope,key)) throw conflict('SOL_EXECUTOR_KEY_EXISTS','This key belongs to an image task. Query its original entry.');
     if (values(this.state.tasks).some(task => task.scope === scope && task.idempotency_key === key) || this.recordedProvider(scope, key)) {
       throw conflict('SOL_EXECUTOR_KEY_EXISTS', 'This key has an original executor receipt. Read it through the original pool task entry.');
     }
@@ -538,6 +577,7 @@ export class DshRuntime extends EventEmitter {
     }
     const dsfRows = values(dsfs).map(dsf => {
       const tasks = byDsf.get(dsf.id) ?? [];
+      const started = tasks.filter(task => task.started_at);
       const current = tasks.find(task => LIVE.has(task.status)) ?? tasks.find(task => PENDING.has(task.status));
       const key = dsfRetentionKey(dsf.id);
       const archive = sessionArchive(this.state, key, current ? null : terminalActivity(tasks, TERMINAL, dsf.last_activity_at));
@@ -548,18 +588,21 @@ export class DshRuntime extends EventEmitter {
         schedule_scope: scheduleScope(dsf),
         schedule_mode: current?.schedule_mode ?? this.effectiveMode(dsf.controller?.scope ?? dsf.scope),
         backend: dsf.backend ?? current?.backend ?? null, active_task_id: current?.id ?? null,
-        last_activity_at: dsf.last_activity_at ?? null, usage: usage(tasks.filter(task => task.started_at)),
+        last_activity_at: dsf.last_activity_at ?? null, usage: usage(started), usage_report: reportDshUsage(started),
         tasks: tasks.slice(-8).reverse().map(task => ({ id: task.id, title: savedTaskTitle(task), status: task.status, backend: task.backend,
-          binding: task.account, usage: usage(task.started_at ? [task] : []), schedule_mode: task.schedule_mode })) };
+          binding: task.account, usage: usage(task.started_at ? [task] : []), schedule_mode: task.schedule_mode,
+          error_code: task.error_code ?? null, quota_check: task.quota_check ?? null })) };
     });
     return { revision, preview: this.preview, capacity: null, ...countTasks(combined), dsf_active_count: active.length,
       provider_sessions: provider.sessions.filter(session => !session.archive), provider_receipt_errors: provider.unreadable_receipts, sol_coordinator: this.solReadiness,
+      provider_usage: provider.channel_usage ?? [],
       archived_sessions: [...dsfRows, ...provider.sessions].filter(session => session.archive),
       session_retention: { ...sessionRetentionSummary(this.state), last_check: this.retentionCheck },
       conversation_routes: [...conversations.keys()].map(scope => this.routeSummary(scope)), route_choices: this.routeChoices(),
       backend_activity: [...byBackend].map(([backend, tasks]) => ({ backend, ...countTasks(tasks) })),
       dsfs: dsfRows.filter(session => !session.archive),
       accounts: values(accounts).map(account => {
+        const tasks = byAccount.get(account.id) ?? [];
         const sample = this.quota.get(account, account.credential_version);
         const saved = own(this.state.opencode_go_quotas ?? {}, account.id);
         const history = saved?.credential_version === account.credential_version ? saved : null;
@@ -568,13 +611,14 @@ export class DshRuntime extends EventEmitter {
         return { id: account.id, name: account.name, provider: account.provider, pool_id: account.pool_id,
           credential_version: account.credential_version, max_parallel: account.max_parallel, active_count: loads.get(account.id) ?? 0,
           usage: sample.usage ?? history?.usage ?? null, quota_status: quotaStatus, quota_usage_at: quotaUsageAt,
-          quota_usage_cached: Boolean(quotaUsageAt) && (quotaUsageAt !== sample.checked_at || !['ready', 'rate-limited'].includes(quotaStatus)),
-          quota_checked_at: sample.checked_at, tokens: usage(byAccount.get(account.id) ?? []) };
+          quota_usage_cached: Boolean(quotaUsageAt) && !(quotaStatus === 'ready' || (quotaStatus === 'rate-limited' && quotaUsageAt === sample.checked_at)),
+          quota_checked_at: sample.checked_at, tokens: usage(tasks), usage_report: reportDshUsage(tasks) };
       }),
       schedules: [this.schedule(), ...[...conversations].map(([scope, names]) => ({ ...this.schedule(scope),
         ...(names.length ? { label: names[0], session_count: names.length } : {}) }))],
       antigravity_quotas: antigravityQuotaView(this.state.antigravity_quotas, this.clock()),
       antigravity_quota_status: this.antigravityQuotaStatus,
+      ...(this.antigravityProgramStatus ? { antigravity_program: this.antigravityProgramStatus() } : {}),
       local_providers: this.providers?.configuredProviders?.() ?? [],
       capabilities: { account_management: this.managementReady, providers: this.managementReady ? [PROVIDER] : [],
         antigravity_quota_refresh: Boolean(this.readAntigravityQuota) }
@@ -617,24 +661,89 @@ export class DshRuntime extends EventEmitter {
     const receipt = task.receipt ?? {};
     const { cwd, pid, runtime, instance_metadata_path, ...publicReceipt } = receipt;
     const status = task.status === 'unknown-live' ? 'unknown_after_disconnect' : task.status;
-    const upstream = task.error_code === 'OPENCODE_GO_UPSTREAM_HTTP' && task.upstream_http_status
+    const upstream = (task.inference_error_code ?? task.error_code) === 'OPENCODE_GO_UPSTREAM_HTTP' && task.upstream_http_status
       ? { upstream_http_status: task.upstream_http_status } : {};
+    const quotaCheck = task.quota_check ? { quota_check: task.quota_check } : {};
     return { status, backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
       admission_state: task.status === 'not_accepted' ? 'not_accepted' : 'accepted',
       task_id: task.id, dsf_id: dsf.id, controller_epoch: dsf.controller?.epoch ?? null,
       admitted_controller_epoch: task.controller_epoch ?? null, binding: task.account,
+      ...(task.session_reuse ? { session_reuse: task.session_reuse } : {}),
       ...(task.executor_settings && task.backend === 'dsh' ? { executor_settings: task.executor_settings, settings_ref: dsf.id } : {}),
       ...(task.dispatch_caller ? { dispatch_caller: task.dispatch_caller } : {}),
-      ...upstream, error_code: task.error_code ?? null,
-      receipt: { ...publicReceipt, ...upstream, status, backend: task.backend, task_id: task.id,
+      ...upstream, ...quotaCheck, error_code: task.error_code ?? null,
+      receipt: { ...publicReceipt, ...upstream, ...quotaCheck, status, backend: task.backend, task_id: task.id,
         session_id: dsf.id, usage: combineUsage(task.usage ?? []), ...(task.error_code ? { error_code: task.error_code } : {}) } };
+  }
+
+  _autoReuseCandidate(identity, grant, task, scope, settings) {
+    const now = this.clock();
+    const byDsf = new Map(), live = [];
+    for (const row of values(this.state.tasks)) {
+      if (!byDsf.has(row.dsf_id)) byDsf.set(row.dsf_id, []);
+      byDsf.get(row.dsf_id).push(row);
+      if (LIVE.has(row.status)) live.push(row);
+    }
+    const choices = [];
+    for (const dsf of values(this.state.dsfs)) {
+      if (this._autoReusable(identity, grant, task, scope, settings, dsf, byDsf.get(dsf.id) ?? [], live, now)) choices.push(dsf);
+    }
+    choices.sort((a, b) => (Date.parse(b.last_activity_at ?? '') || 0) - (Date.parse(a.last_activity_at ?? '') || 0)
+      || a.id.localeCompare(b.id));
+    return choices[0] ?? null;
+  }
+
+  _autoReusable(identity, grant, task, scope, settings, dsf, tasks, live, now) {
+    if (dsf.scope !== identity.scope || !sameController(dsf.controller, identity)) return false;
+    if (dsf.scope_known === false || dsf.import_blocked || dsf.legacy_session_id || dsf.pending_binding || dsf.retention_rebind_required) return false;
+    if (dsf.idle_state !== 'idle' || dsf.backend !== 'dsh' || dsf.auto_reuse_invalidated) return false;
+    if (dsf.cwd !== task.cwd || (dsf.workspace_root ?? this.originalWorkspace) !== grant.root || dsf.permission_mode !== task.permission_mode) return false;
+    if (dsf.auto_reuse_scope !== undefined) {
+      if (dsf.auto_reuse_scope !== scope) return false;
+    } else {
+      // Older managed read-only receipts retained capability. Admission never allowed writes or commands in that tier.
+      if (task.permission_mode !== 'read-only' || tasks.some(row => row.legacy_receipt || row.capability !== task.capability)) return false;
+    }
+    if (!dsf.executor_settings || !sameSettings(dsf.executor_settings, settings)) return false;
+    if (!dsf.binding) return false;
+    const account = own(this.state.accounts, dsf.binding.account_id);
+    if (!account || account.credential_version !== dsf.binding.version || account.pool_id !== dsf.binding.pool_id
+      || account.extra_usage_disabled !== true || own(this.state.blocked_pools ?? {}, account.pool_id)) return false;
+    if (needsSessionRebind(this.state, dsf) || !this._candidate(task, dsf, live)) return false;
+    try { if (this.backendFor(task, dsf) !== 'dsh') return false; } catch { return false; }
+    if (!tasks.length || tasks.some(row => !TERMINAL.has(row.status) || this.controls.has(row.id) || row.scope !== identity.scope ||
+      row.coordinator_mode !== identity.source || row.controller_epoch !== dsf.controller.epoch || row.cwd !== dsf.cwd ||
+      row.permission_mode !== dsf.permission_mode || (row.started_at && !sameBinding(dsf.binding, row.account)))) return false;
+    const latest = tasks.find(row => row.id === dsf.checkpoint?.task_id);
+    if (!latest || tasks.some(row => taskTime(row) > taskTime(latest) || row.run_epoch > latest.run_epoch) ||
+      latest.status !== 'completed' || latest.backend !== 'dsh' || latest.error_code
+      || latest.receipt?.error_code || latest.receipt?.status !== 'completed') return false;
+    const session = latest.receipt?.session_id;
+    if (typeof session !== 'string' || !session || dsf.harness_session_id !== session
+      || dsf.checkpoint.session_id !== session || !Number.isSafeInteger(latest.run_epoch)
+      || dsf.checkpoint.run_epoch !== latest.run_epoch || dsf.run_epoch !== latest.run_epoch) return false;
+    const activity = terminalActivity(tasks, TERMINAL, dsf.last_activity_at);
+    if (activity === null || activity > now || now - activity >= AUTO_REUSE_ACTIVITY_MS) return false;
+    if (sessionArchive(this.state, dsfRetentionKey(dsf.id), activity)) return false;
+    const ordered = [...tasks].sort((a, b) => taskTime(a) - taskTime(b) || (a.run_epoch ?? 0) - (b.run_epoch ?? 0));
+    let lastInput = null, measured = -1;
+    for (let index = ordered.length - 1; index >= 0; index--) {
+      const input = lastValidInput(ordered[index]);
+      if (input !== null) { lastInput = input; measured = index; break; }
+    }
+    if (lastInput !== null && lastInput > AUTO_REUSE_INPUT_TOKEN_LIMIT) return false;
+    const missing = lastInput === null ? ordered.length : ordered.length - measured - 1;
+    return missing <= AUTO_REUSE_MISSING_USAGE_LIMIT;
   }
 
   submit(rawIdentity, args, frozenSchedule, frozenPath, coordinatedCaller, acceptedSettings) {
     if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
     const identity = cleanIdentity(rawIdentity);
-    const { dsfId, controllerEpoch, sessionId, requestedBackend, coordinatorMode, title: suppliedTitle,
+    const { dsfId, controllerEpoch, sessionId, newSession, requestedBackend, coordinatorMode, title: suppliedTitle,
       model, reasoningEffort, settingsRef, ...input } = args;
+    if (newSession !== undefined && typeof newSession !== 'boolean') {
+      throw new RuntimeError('SESSION_SELECTION_INVALID', 'newSession must be a boolean.', 400);
+    }
     const selection = { model, reasoningEffort, settingsRef };
     const explicit = Object.values(selection).some(value => value !== undefined);
     const choice = frozenPath ?? (this.paths ? this.paths.resolve(identity.scope, input, identity.session_id) : dispatchPath(input));
@@ -648,8 +757,12 @@ export class DshRuntime extends EventEmitter {
     if (redact(prepared.task.prompt) !== prepared.task.prompt || redact(prepared.task.idempotencyKey) !== prepared.task.idempotencyKey) {
       throw new RuntimeError('TASK_SECRET', 'Remove a probable credential from the task before submitting.');
     }
+    if (newSession === true && (dsfId !== undefined || sessionId !== undefined || controllerEpoch !== undefined)) {
+      throw conflict('SESSION_SELECTION_CONFLICT', 'newSession cannot be combined with an explicit DSF or session identifier.');
+    }
     const prior = values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === prepared.key);
-    const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash, ...(explicit ? [selection] : [])]);
+    const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash, ...(explicit ? [selection] : []),
+      ...(newSession === true ? [{ newSession: true }] : [])]);
     if (prior) {
       if (prior.request_hash !== requestHash) throw conflict('TASK_KEY_CONFLICT', 'This task key belongs to a different request.');
       return { ...this._receipt(prior), replayed: true };
@@ -659,7 +772,7 @@ export class DshRuntime extends EventEmitter {
     const title = taskTitle(suppliedTitle, prepared.task.prompt);
     const caller = coordinatedCaller ?? (rawIdentity.hostContext ? authorizeDispatchCaller(choice, rawIdentity.hostContext) : null);
     this.assertAvailableKey(identity.scope, prepared.key, 'dsh');
-    let dsf;
+    let dsf, reused = false;
     if (id) {
       dsf = own(this.state.dsfs, id) ?? values(this.state.dsfs).find(item => item.scope === identity.scope && (item.harness_session_id === id || item.legacy_session_id === id));
       if (!dsf) throw new RuntimeError('DSF_NOT_FOUND', 'Use an original DSF or migrated session identifier.', 404);
@@ -692,14 +805,48 @@ export class DshRuntime extends EventEmitter {
       ...(caller ? { dispatch_caller: caller } : {}),
       schedule_mode: mode, dispatch_path: choice, accepted_at: dates(this.clock()), started_at: null, usage: [] };
     task.backend = this.backendFor(task, dsf);
+    if (!id && task.backend === 'dsh') {
+      const scope = autoReuseScope(prepared.task, prepared.options.taskCapability, grant.root);
+      if (newSession === true) {
+        dsf.auto_reuse_scope = scope;
+        delete dsf.auto_reuse_invalidated;
+        task.session_reuse = { mode: 'new', reused: false, reason: 'new_session_requested' };
+      } else {
+        const settings = this.workerSettings(identity.scope, 'dsh', selection, undefined, acceptedSettings);
+        const candidate = this._autoReuseCandidate(identity, grant, task, scope, settings);
+        if (candidate) {
+          dsf = { ...candidate, auto_reuse_scope: scope };
+          reused = true;
+          task.dsf_id = dsf.id;
+          task.controller_epoch = dsf.controller.epoch;
+          task.cwd = dsf.cwd;
+          task.backend = this.backendFor(task, dsf);
+          task.session_reuse = { mode: 'automatic', reused: true, reason: 'matching_idle_dsf' };
+        } else {
+          dsf.auto_reuse_scope = scope;
+          delete dsf.auto_reuse_invalidated;
+          task.session_reuse = { mode: 'automatic', reused: false, reason: 'no_idle_match' };
+        }
+      }
+    } else if (!id) {
+      task.session_reuse = newSession === true
+        ? { mode: 'new', reused: false, reason: 'new_session_requested' }
+        : { mode: 'automatic', reused: false, reason: 'route_not_dsh' };
+    } else {
+      task.session_reuse = { mode: 'explicit', reused: true, reason: 'explicit_continuation' };
+    }
     if (task.backend === 'dsh') {
-      const frozen = id ? dsf.executor_settings ?? DEFAULT_SETTINGS.dsh : undefined;
+      const frozen = reused ? dsf.executor_settings : id ? dsf.executor_settings ?? DEFAULT_SETTINGS.dsh : undefined;
       task.executor_settings = this.workerSettings(identity.scope, 'dsh', selection, frozen, acceptedSettings);
       dsf = { ...dsf, executor_settings: task.executor_settings };
     } else if (explicit) throw settingsError('SETTINGS_BACKEND_INVALID', 'This scheduled backend cannot accept DSH model settings.');
+    const continuationScope = id ? autoReuseScope(prepared.task, prepared.options.taskCapability, grant.root) : null;
     this.commit(next => {
-      next.dsfs[dsf.id] = { ...dsf };
-      restoreExecutionSession(next, dsfRetentionKey(dsf.id), this.clock(), 'continuation');
+      const existing = next.dsfs[dsf.id];
+      const record = { ...dsf };
+      if (id && existing?.auto_reuse_scope && existing.auto_reuse_scope !== continuationScope) record.auto_reuse_invalidated = true;
+      next.dsfs[dsf.id] = record;
+      if (!reused) restoreExecutionSession(next, dsfRetentionKey(dsf.id), this.clock(), 'continuation');
       next.tasks[task.id] = task;
     });
     this.pump();
@@ -707,6 +854,7 @@ export class DshRuntime extends EventEmitter {
   }
 
   assertAvailableKey(scope, key, backend) {
+    if (this.images?.owns(scope,key)) throw conflict('TASK_KEY_CONFLICT','This key belongs to an image review. Query the original task.');
     if (backend !== 'dsh' && values(this.state.tasks).some(task => task.scope === scope && task.idempotency_key === key)) {
       throw conflict('TASK_KEY_CONFLICT', 'This task key already belongs to the DSH pool.');
     }
@@ -744,7 +892,7 @@ export class DshRuntime extends EventEmitter {
     return Boolean(config && (!config.configured_model || GEMINI_CATALOG.includes(config.configured_model)));
   }
 
-  startProvider(rawIdentity, request, caller, acceptedSettings) {
+  startProvider(rawIdentity, request, caller, acceptedSettings, coordinationSource = rawIdentity.source) {
     const identity = cleanIdentity(rawIdentity);
     const grant = this.taskWorkspace(rawIdentity, request.cwd);
     if (request.permissionMode === 'workspace-write' && !grant.allowWrite) {
@@ -752,6 +900,10 @@ export class DshRuntime extends EventEmitter {
     }
     this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
     const options = this.workspacePolicy ? { workspaceRoot: grant.root, textWorkspace: this.workspaceRoot, allowWrite: grant.allowWrite } : {};
+    if (rawIdentity.hostContext && ['subscription', 'api'].includes(coordinationSource)) {
+      options.sessionReuse = { source: coordinationSource, controllerSessionId: identity.session_id, workspaceRoot: grant.root,
+        isArchived: key => Boolean(sessionArchive(this.state, key)), accountKeyForLaunch: this.providerAccountKey };
+    }
     if (request.backend === 'gemini' && this.usesGeminiSettings()) {
       options.resolveWorkerSettings = (selection, previousModel) => {
         const frozen = previousModel ? resolveSettings('gemini', { model: previousModel }) : undefined;
@@ -955,7 +1107,7 @@ export class DshRuntime extends EventEmitter {
 
   launch(task, dsf) {
     const abort = new AbortController();
-    const control = { abort, taskId: task.id, runEpoch: task.run_epoch, requests: 0, finished: null, quotaStop: false, rebindStop: false };
+    const control = { abort, taskId: task.id, runEpoch: task.run_epoch, requests: 0, finished: null, quotaStop: null, quotaCheck: null, rebindStop: false };
     this.controls.set(task.id, control);
     const update = (status, checkpoint) => {
       if (this.controls.get(task.id) !== control) return;
@@ -981,9 +1133,10 @@ export class DshRuntime extends EventEmitter {
     this.commit(next => {
       const record = next.tasks[taskId], dsf = next.dsfs[task.dsf_id];
       record.status = confirmed ? result.status : 'unknown-live';
-      record.error_code = result?.error_code ?? (control?.rebindStop ? 'REBIND_CHECKPOINT' : control?.quotaStop ? 'QUOTA_STOPPED'
+      record.error_code = result?.error_code ?? (control?.rebindStop ? 'REBIND_CHECKPOINT' : control?.quotaStop ? control.quotaStop.code
         : record.status === 'failed' ? record.inference_error_code ?? null : null);
       if (!confirmed) return;
+      if (control?.quotaCheck) record.quota_check = control.quotaCheck;
       record.finished_at = dates(this.clock());
       if (result.status === 'not_accepted' && record.initial_binding && dsf.binding?.epoch === record.account?.epoch) {
         dsf.binding = null;
@@ -1015,15 +1168,31 @@ export class DshRuntime extends EventEmitter {
     const dsf = this.state.dsfs[task.dsf_id];
     const pending = () => Boolean(this.state.dsfs[dsf.id].pending_binding);
     if (pending()) { control.rebindStop = true; return { status: 409 }; }
-    if (control.requests > 0 || control.quotaStop) return { status: 429 };
+    if (control.quotaStop) return control.quotaStop;
+    if (control.requests > 0) return { status: 409, code: 'OPENCODE_GO_INFERENCE_BUSY' };
     const account = own(this.state.accounts, task.account?.account_id);
+    const version = task.account?.version;
+    const inboundSignal = signal ? AbortSignal.any([signal, control.abort.signal]) : control.abort.signal;
     control.requests++;
     let response;
     try {
-      const remaining = () => account && this.quota.readyPool(values(this.state.accounts), account, task.account.version, this.state.blocked_pools);
-      if (account && remaining() === null) await this.quota.refresh(account, task.account.version);
-      if (signal?.aborted || !eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
-      if (remaining() == null) { control.quotaStop = true; return { status: 429 }; }
+      const readGate = () => this.quota.poolGate(values(this.state.accounts), account, version, this.state.blocked_pools);
+      let gate = readGate();
+      if (gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED') {
+        const wait = AbortSignal.any([inboundSignal, AbortSignal.timeout(this.quotaRecoveryMs)]);
+        while (gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED' && !wait.aborted && eligible() && !pending()) {
+          await this.quota.waitForVerification(account, version, wait);
+          gate = readGate();
+        }
+      }
+      if (inboundSignal.aborted || !eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
+      if (gate.remaining === null) {
+        const saved = own(this.state.opencode_go_quotas ?? {}, account?.id);
+        control.quotaCheck = { status: gate.status, checked_at: gate.checked_at,
+          last_verified_at: gate.verified_at ?? (saved?.credential_version === version ? saved?.checked_at ?? null : null) };
+        control.quotaStop = { status: gate.http, code: gate.code };
+        return control.quotaStop;
+      }
       if (this.state.tasks[task.id].status === 'tools') this.commit(next => { next.tasks[task.id].status = 'running'; });
       try { response = await this.broker.infer({ credential_ref: account.credential_ref, version: task.account.version,
         session_id: dsf.id, protocol, body }, signal); }
@@ -1034,8 +1203,11 @@ export class DshRuntime extends EventEmitter {
       }
     } finally { control.requests--; }
     const usage = response.ok ? usageFromResponse(response.body, protocol, response.content_type) : null;
-    if (response.status === 429) this.quota.throttle(account.pool_id);
-    if (response.status === 429 || usage?.billing_source === 'balance') control.quotaStop = true;
+    if (response.status === 429) {
+      this.quota.throttle(account.pool_id);
+      control.quotaStop = { status: 429, code: 'OPENCODE_GO_RATE_LIMITED' };
+    }
+    if (usage?.billing_source === 'balance') control.quotaStop = { status: 403, code: 'OPENCODE_GO_BALANCE_BLOCKED' };
     if (this.controls.get(task.id) === control) this.commit(next => {
       next.tasks[task.id].usage.push(usage);
       const stableCode = /^(?:BROKER_POLICY_DENIED|BROKER_PROTOCOL|BROKER_INPUT_LIMIT|OPENCODE_GO_[A-Z_]{1,42})$/;
@@ -1154,8 +1326,9 @@ export class DshRuntime extends EventEmitter {
       this.antigravityFailures = 0;
       this.antigravityNextAttempt = now + ANTIGRAVITY_REFRESH_MS;
       const recorded_at = dates(now);
-      this.antigravityQuotaStatus = { status: 'ready', checked_at: recorded_at };
-      return { refreshed: true, groups: samples.length, recorded_at };
+      const next_attempt_at = this.autoRefreshAntigravity ? dates(this.antigravityNextAttempt) : undefined;
+      this.antigravityQuotaStatus = { status: 'ready', checked_at: recorded_at, ...(next_attempt_at ? { next_attempt_at } : {}) };
+      return { refreshed: true, groups: samples.length, recorded_at, ...(next_attempt_at ? { next_attempt_at } : {}) };
     }).catch(error => {
       if (controller.signal.aborted) throw error;
       const normalized = error instanceof RuntimeError ? error

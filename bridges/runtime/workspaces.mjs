@@ -29,12 +29,12 @@ function physicalDirectory(value) {
 
 const denied = () => new RuntimeError('WORKSPACE_SCOPE_DENIED', 'Use an allowed directory in this Codex conversation’s trusted project.', 403);
 
-export function createWorkspacePolicy({ readTrust, protectedRoots = [], homeDir }) {
+export function createWorkspacePolicy({ readTrust, readSecondaryTrust, protectedRoots = [], homeDir }) {
   const home = physicalDirectory(homeDir) ?? localAbsolute(homeDir);
   const protectedPaths = protectedRoots.map(root => physicalDirectory(root) ?? localAbsolute(root)).filter(Boolean);
 
-  function projects() {
-    const entries = readTrust();
+  function projects(reader=readTrust) {
+    const entries = reader();
     if (!Array.isArray(entries) || entries.length > 512) throw denied();
     const result = new Map();
     for (const entry of entries) {
@@ -66,6 +66,14 @@ export function createWorkspacePolicy({ readTrust, protectedRoots = [], homeDir 
       const rootCwd = physicalDirectory(host?.rootCwd);
       const childCwd = physicalDirectory(host?.childCwd);
       const project = match(entries, rootCwd);
+      if (host?.secondaryProfile) {
+        if (!readSecondaryTrust) throw denied();
+        const other = projects(readSecondaryTrust);
+        const shared = match(other,rootCwd);
+        if (!shared?.trusted || shared.root !== project?.root || match(other,cwd)!==shared || match(other,childCwd)!==shared ||
+            (host.activeRootCwd && match(other,physicalDirectory(host.activeRootCwd))!==shared) ||
+            (host.activeChildCwd && match(other,physicalDirectory(host.activeChildCwd))!==shared)) throw denied();
+      }
       if (!project?.trusted || match(entries, childCwd) !== project || match(entries, cwd) !== project
         || (host.activeRootCwd && match(entries, physicalDirectory(host.activeRootCwd)) !== project)
         || (host.activeChildCwd && match(entries, physicalDirectory(host.activeChildCwd)) !== project)

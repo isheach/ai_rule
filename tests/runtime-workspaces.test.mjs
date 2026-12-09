@@ -29,6 +29,12 @@ test('workspace admission uses the verified project, the host grant and live tru
   const host = (rootCwd, childCwd = rootCwd) => ({ rootCwd, childCwd });
   const denied = { code: 'WORKSPACE_SCOPE_DENIED' };
   assert.deepEqual(policy.authorize(host(first), work), { root: first, cwd: work });
+  const secondary={...host(first),secondaryProfile:true};
+  const two=createWorkspacePolicy({readTrust:()=>registry,readSecondaryTrust:()=>[{path:first,trusted:true},{path:restricted,trusted:false}]});
+  assert.deepEqual(two.authorize(secondary,work),{root:first,cwd:work});
+  assert.throws(()=>two.authorize({...host(second),secondaryProfile:true},second),denied);
+  assert.throws(()=>policy.authorize(secondary,work),denied);
+  assert.throws(()=>two.authorize(secondary,restricted),denied);
   assert.deepEqual(policy.authorize(host(second), second), { root: second, cwd: second });
   assert.deepEqual(policy.authorize(host(third), third), { root: third, cwd: third });
   assert.throws(() => policy.authorize(host(first), second), denied);

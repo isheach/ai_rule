@@ -143,6 +143,13 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
       if (!result.ok || result.status !== 200 || typeof result.body !== 'string' || (res.headersSent && !streaming)) {
         const status = [400, 401, 403, 409, 429, 502, 503, 504].includes(result.status) ? result.status : 502;
         const messages = {
+          OPENCODE_GO_QUOTA_UNVERIFIED: '无法核实实时额度，本次推理未发送。',
+          OPENCODE_GO_QUOTA_INVALID_KEY: 'OpenCode Go 拒绝了额度查询的密钥。',
+          OPENCODE_GO_QUOTA_NO_ENTITLEMENT: '当前凭据无权查询 OpenCode Go 额度。',
+          OPENCODE_GO_QUOTA_NOT_CONFIGURED: '当前账号未满足套餐额度保护条件。',
+          OPENCODE_GO_BALANCE_BLOCKED: '已阻止使用 OpenCode Go 余额计费。',
+          OPENCODE_GO_RATE_LIMITED: 'OpenCode Go 额度或请求受到限制。',
+          OPENCODE_GO_INFERENCE_BUSY: '当前会话已有一条推理请求。',
           OPENCODE_GO_LOCAL_TIMEOUT: 'DSF 达到本机单次推理的等待上限。',
           OPENCODE_GO_UPSTREAM_HTTP: `OpenCode Go 返回 HTTP ${Number.isInteger(result.status) ? result.status : 502}。`,
           OPENCODE_GO_RESPONSE_INVALID: 'OpenCode Go 的响应未通过完整性检查。',
@@ -168,6 +175,19 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     const body = await readJson(req, 256000);
     const { method, identity, args } = body ?? {};
     const caller = () => scoped ? verifyAdmission(identity, identity?.source) : identity;
+    if (method==='image') {
+      if (!scoped || !runtime.images) throw browserError('PROVIDER_IMAGE_PROFILE_UNVERIFIED','The dedicated image host is not ready. No image was opened.',409);
+      const result=await runtime.images.call(caller(),args.action,args.input);
+      if (!result) throw browserError('PROVIDER_TASK_NOT_FOUND','The requested image review does not exist.',404);
+      return reply(res,200,result);
+    }
+    if (scoped && runtime.images && (['get','wait','cancel'].includes(method) ||
+        (method==='sol' && ['get','wait','cancel'].includes(args?.action)))) {
+      const actor=caller();
+      if ((method==='sol') !== (actor.source==='api')) throw browserError('DISPATCH_PATH_CALLER_DENIED','Use the original entry.',403);
+      const image=runtime.images.call(actor,method==='sol'?args.action:method,args);
+      if (image) return reply(res,200,await image);
+    }
     if (method === 'ping') return reply(res, 200, { protocol: 1, pid: process.pid, capacity: null });
     if (method === 'console') return reply(res, 200, issueTicket());
     if (method === 'snapshot') return reply(res, 200, runtime.snapshot());

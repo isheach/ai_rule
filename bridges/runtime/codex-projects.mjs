@@ -53,9 +53,11 @@ export function loadCodexProjects(value) {
       || Object.keys(legacy).length !== 2) throw Error('Invalid original runtime connection identity.');
     legacyClient = { workspace_root: path.normalize(legacy.workspace_root), pool_config: path.normalize(legacy.pool_config) };
   }
+  function readerFor(filename) {
   let canonicalSnapshot, fileSignature;
   const readTrust = () => {
     try {
+      const userConfig = filename;
       const stat = fs.lstatSync(userConfig, { bigint: true });
       if (!stat.isFile() || stat.size > 1048576n || fs.realpathSync.native(userConfig) !== userConfig) throw Error();
       const identity = [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -71,5 +73,8 @@ export function loadCodexProjects(value) {
       throw new RuntimeError('CODEX_PROJECT_TRUST_UNAVAILABLE', 'The current user’s Codex project trust could not be read.', 503);
     }
   };
-  return { homeDir, profile, sessionsRoot: path.join(profile, 'sessions'), python, legacyClient, readTrust };
+  return readTrust;
+  }
+  return { homeDir, profile, sessionsRoot: path.join(profile, 'sessions'), python, legacyClient, readTrust:readerFor(userConfig),
+    readSecondaryTrust:readerFor(path.join(homeDir,'.codex-api','config.toml')) };
 }

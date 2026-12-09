@@ -34,7 +34,7 @@ const ACTIVE = ['starting', 'running', 'cancelling', 'stopping', 'tools', 'queue
 const UNKNOWN = ['unknown', 'unknown_after_disconnect', 'workbuddy_claimed', 'workbuddy_pending', ...ACTIVE];
 const ALLOWED_INPUT = ['coordinatorMode', 'idempotencyKey', 'backend', 'purpose', 'goal', 'cwd', 'permissionMode', 'authorizationNote',
   'constraints', 'contextSummary', 'acceptance', 'timeoutMs', 'capability', 'writeScopes', 'writes', 'commands', 'acceptTerraCharges', 'acceptPeerCharges', 'dsfId', 'controllerEpoch',
-  'model', 'reasoningEffort', 'settingsRef', 'sessionId', 'providerChildren', 'acceptAntigravityUsage', 'acceptSolCharges', 'title', ...Object.keys(PATH_PROPERTIES)];
+  'model', 'reasoningEffort', 'settingsRef', 'sessionId', 'newSession', 'providerChildren', 'acceptAntigravityUsage', 'acceptSolCharges', 'title', ...Object.keys(PATH_PROPERTIES)];
 const DEVELOPER = `You are the API Sol coordinator for one user-authorized task. Own the work from planning through final acceptance. Plan from the supplied goal, scope, and acceptance criteria, then delegate via delegate_work. Carry forward the relevant facts, preferences and prior results from contextSummary in your delegation instructions. Inspect the returned executor evidence against the acceptance criteria and send any necessary revision to the same executor.
 
 Use finish_coordination to give the parent your final verdict and a concise report in the user's language. Accept only when the evidence supports completion under the supplied criteria. Distinguish reported checks from checks you can establish. If a blocker remains after the available in-scope steps, report what was completed, the exact blocker, and any specific decision or authorization needed from the parent.
@@ -146,14 +146,20 @@ function taskRequest(input, config, sanitize, choice, source, legacyStructure, s
   const backend = plan ? plan.executor?.backend_name ?? null : input.backend;
   if (input.acceptAntigravityUsage !== undefined && typeof input.acceptAntigravityUsage !== 'boolean') throw Error('acceptAntigravityUsage must be boolean.');
   const executor = plan?.executor?.backend;
-  if ((executor === 'antigravity-claude' || (config.managedSourceSelection && usesAntigravity(executor))) && input.acceptAntigravityUsage !== true) {
-    throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent to the task content and Google usage.');
+  if (usesAntigravity(executor) && (input.acceptAntigravityUsage === false
+    || ((executor === 'antigravity-claude' || config.managedSourceSelection) && input.acceptAntigravityUsage !== true))) {
+    throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent for this task’s content and Google usage from the responsible authorized coordinator, within the user’s existing authorization.');
   }
   if (config.managedSourceSelection && usesAntigravity(executor)
     && (permissionMode !== 'read-only' || !['default', 'text-only'].includes(capability))) {
     throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'This project’s Antigravity workers require a read-only, text-only handoff.');
   }
   const managedDsh = config.managedSourceSelection && executor === 'dsh';
+  if (input.newSession !== undefined && typeof input.newSession !== 'boolean') throw Error('newSession must be boolean.');
+  if (input.newSession === true && ((!managedDsh && !LOCAL_PROVIDERS.includes(executor)) ||
+    input.dsfId !== undefined || input.controllerEpoch !== undefined || input.sessionId !== undefined)) {
+    throw Error('newSession requires a fresh managed DSF or local text-provider handoff with no explicit continuation.');
+  }
   if ((input.model !== undefined && !managedDsh || input.sessionId !== undefined) && !LOCAL_PROVIDERS.includes(executor)) {
     throw Error('Use a supported local model, and continue a managed DSF with its DSF ID and epoch.');
   }
@@ -175,6 +181,7 @@ function taskRequest(input, config, sanitize, choice, source, legacyStructure, s
   if (input.reasoningEffort !== undefined) handoff.reasoningEffort = take('reasoningEffort', 16, true);
   if (input.settingsRef !== undefined) handoff.settingsRef = take('settingsRef', 64, true);
   if (input.sessionId !== undefined) handoff.sessionId = take('sessionId', 160, true);
+  if (input.newSession === true) handoff.newSession = true;
   if (input.acceptAntigravityUsage === true) handoff.acceptAntigravityUsage = true;
   // Keep the historical hash for general/coordinating work so existing
   // accepted receipts remain replayable. Only specialist purposes add the new
@@ -474,7 +481,9 @@ export class SolService {
     const availableApiPeers = input.acceptPeerCharges === true && broker.delegate_peer === true
       ? PEER_NAMES.filter(peer => allowsAgent(choice, peer) && broker.peer_api?.[peer]?.ready === true)
       : [];
-    const availablePeers = [...availableApiPeers, ...children];
+    const availableChildren = children.filter(child => child !== 'gemini'
+      || !(input.acceptAntigravityUsage === false || (this.config.managedSourceSelection && input.acceptAntigravityUsage !== true)));
+    const availablePeers = [...availableApiPeers, ...availableChildren];
     const active = { rootId, key, handoff, record, availablePeers, runtimeIdentity, choice, selfOnly,
       title: taskTitle(input.title, handoff.goal),
       ...(input.dsfId ? { runtimeDsfId: input.dsfId, controllerEpoch: input.controllerEpoch } : {}), signal: new AbortController(), deadline: Date.now() + timeoutMs, stopReason: null, buddy: null };
@@ -509,7 +518,7 @@ export class SolService {
       cwd: handoff.cwd, permissionMode: handoff.permissionMode, timeoutMs, idempotencyKey: step.downstream_idempotency_key,
       capability: handoff.capability, authorizationNote: handoff.authorizationNote, writes: handoff.writes,
       writeScopes: handoff.writeScopes, commands: handoff.commands, model: handoff.model, sessionId: handoff.sessionId,
-      reasoningEffort: handoff.reasoningEffort, settingsRef: handoff.settingsRef,
+      reasoningEffort: handoff.reasoningEffort, settingsRef: handoff.settingsRef, newSession: handoff.newSession,
       title: taskTitle(input.title, handoff.goal) ?? undefined
     };
     record.steps.push(step);
@@ -680,6 +689,8 @@ export class SolService {
       ...(result.dsf_id ? { dsf_id: cleanId(result.dsf_id, sanitize), controller_epoch: result.controller_epoch,
         admitted_controller_epoch: result.admitted_controller_epoch, binding: result.binding } : {}),
       ...(result.dispatch_caller ? { dispatch_caller: result.dispatch_caller } : {}),
+      ...(result.session_reuse ? { session_reuse: result.session_reuse } : {}),
+      ...(typeof receipt.session_resume === 'boolean' ? { session_resume: receipt.session_resume } : {}),
       instance: cleanId(receipt.instance, sanitize),
       exit_code: Number.isInteger(receipt.exit_code) ? receipt.exit_code : null,
       ...(result.executor_settings ? { executor_settings: result.executor_settings, settings_ref: result.settings_ref } : {}),
@@ -795,6 +806,8 @@ export class SolService {
     if (previous) {
       if (!this.runtime && record.executor_backend === WORKBUDDY_DSF.backend && handoff.backend === 'DSH') task.workBuddyContinuationKey = previous.downstream_idempotency_key;
       else task.sessionId = previous.receipt.session_id;
+    } else if (handoff.newSession === true) {
+      task.newSession = true;
     }
     const step = { call_id: call.id, response_id: record.responses.at(-1).response_id, downstream_idempotency_key: task.idempotencyKey,
       plan, schedule_dispatch: handoff.backend === 'DSH', schedule_mode: scheduleMode, started_at: now(), receipt: null };
@@ -850,8 +863,9 @@ export class SolService {
     const caller = active.dispatchCaller ?? protectedCaller(active.parent ?? active);
     const identity = active.runtimeIdentity ?? active.parent?.runtimeIdentity;
     const frozen = (active.parent?.record.worker_settings ?? record.worker_settings)?.[backend];
+    const source = active.parent?.record.coordinator_mode ?? record.coordinator_mode ?? identity?.source;
     const submitted = this.runtime?.startProvider && identity
-      ? this.runtime.startProvider(identity, request, caller, frozen)
+      ? this.runtime.startProvider(identity, request, caller, frozen, source)
       : this.providers.start(rootId, request, caller);
     const query = { idempotencyKey: task.idempotencyKey, taskId: submitted.task_id };
     step.executed_via = { service: 'ProviderTasks', method: 'start', backend, task_id: submitted.task_id };
@@ -976,6 +990,7 @@ export class SolService {
         authorizationNote: handoff.authorizationNote, writes: handoff.writes, writeScopes: handoff.writeScopes, commands: handoff.commands };
       const receipt = await this._localProvider(child, peer, {
         ...authorization, timeoutMs: active.deadline - Date.now(), idempotencyKey: taskId,
+        newSession: handoff.newSession,
         prompt: [goal, acceptance, handoff.constraints, handoff.contextSummary, contextSummary].filter(Boolean).join('\n\n')
       }, step);
       step.receipt = receipt;

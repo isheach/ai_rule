@@ -16,6 +16,7 @@ import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 import { executorSettingTools, taskSettingFields, withExecutorSettings } from '../model-settings.mjs';
 import { LIVE, PENDING } from '../runtime/runtime.mjs';
+import { imageToolFields, startImageReview, validateImageRequest } from '../provider/image-admission.mjs';
 
 const FAILURE = new Set([...WORKBUDDY_FAILURE, 'schedule_stopped', 'unknown', 'unknown_after_disconnect', 'not_accepted', 'blocked']);
 const safeText = value => redact(value).replace(/[A-Za-z]:\\[^\s"']+/g, '<local-path>');
@@ -54,6 +55,7 @@ const taskProperties = {
   capability: { type: 'string', enum: ['default', 'text-only', 'workspace-read', 'workspace-write'], default: 'default' },
   authorizationNote: { type: 'string', maxLength: 2000 },
   sessionId: { type: 'string' },
+  newSession: { type: 'boolean', description: 'Start a fresh managed DSF or local text-provider session. Omit to allow safe automatic reuse. Do not combine with an explicit continuation.' },
   dsfId: { type: 'string', description: 'Stable managed DSF identifier for continuation.' },
   controllerEpoch: { type: 'integer', minimum: 0, description: 'Required for an existing managed DSF.' },
   workBuddyContinuationKey: { type: 'string', description: 'Continue a recorded WorkBuddy DSF session in this root and workspace, only during a peak in mode 2.' },
@@ -79,10 +81,13 @@ const taskProperties = {
   backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit backend for this task. General managed work otherwise follows the saved conversation route, then DSH.' },
   coordinatorMode: { type: 'string', enum: ['subscription'], description: 'Use native subscription for this task only when the user explicitly selected it. The saved preference is unchanged.' },
   model: { type: 'string', description: 'Downstream model ID or supported Gemini family.' }, ...taskSettingFields,
-  acceptAntigravityUsage: { type: 'boolean', description: 'True only when the user explicitly authorized this task’s content and Google Antigravity usage.' },
+  acceptAntigravityUsage: { type: 'boolean', description: 'Set true when the responsible authorized coordinator approves this task’s content and Google Antigravity usage within the user’s existing authorization; no separate per-task user confirmation is needed. Explicit false rejects Antigravity usage.' },
+  ...imageToolFields,
   ...PATH_PROPERTIES
 };
 const tools = [
+  { name:'get_image_review_status',description:'Check registered screenshot review models without sending content or spending usage.',
+    inputSchema:{type:'object',properties:{context:contextProperty},required:['context'],additionalProperties:false},annotations:{readOnlyHint:true} },
   ...executorSettingTools(contextProperty),
   ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => ({
     name, description: name.replaceAll('_', ' '), inputSchema: { type: 'object', additionalProperties: false, required: ['context', ...required],
@@ -90,13 +95,13 @@ const tools = [
   })),
   {
     name: 'get_pool_route',
-    description: 'Read this verified conversation’s managed execution route and its provider sessions. Use a previous matching sessionId to continue, with a fresh task key.',
+    description: 'Read this verified conversation’s managed execution route and its provider sessions. Compatible idle sessions can be reused automatically. Use an original session ID for an explicit continuation.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['context'], properties: { context: contextProperty } },
     annotations: { readOnlyHint: true }
   },
   {
     name: 'set_pool_route',
-    description: 'Save an explicitly user-selected backend for new work in this conversation. Only the verified root or its assigned Sol may set it. Google usage still requires consent on each task.',
+    description: 'Save an explicitly user-selected backend for new work in this conversation. Only the verified root or its assigned Sol may set it. The responsible authorized coordinator decides Google Antigravity usage for each task within the existing user authorization; no separate user confirmation is required.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'backend'],
       properties: { context: contextProperty, backend: { type: 'string', enum: ['DSH', 'Gemini', 'Antigravity Claude'] } } }
   },
@@ -199,7 +204,7 @@ function validateArgs(tool, args) {
 
 export async function startPoolServer({
   configPath, allowWrite = true, clock = () => new Date(), schedule, stdin = process.stdin, stdout = process.stdout,
-  sessionsRoot, env = process.env
+  sessionsRoot, env = process.env, isolatedImageHost
 } = {}) {
   if (typeof configPath !== 'string' || !path.isAbsolute(configPath)) throw Error('--config must be an absolute path');
   const config = loadPoolConfig(configPath);
@@ -227,6 +232,16 @@ export async function startPoolServer({
     const identity = context && identityFor(context, 'subscription', allowWrite && config.allow_write);
     if (name === 'get_pool_status') return runtime ? runtime.call('status', identity) : service.status(rootId);
     if (!rootId) throw Error('A verified root context is required.');
+    if (name === 'get_image_review_status') return runtime?.config.central ? runtime.call('image',identity,{action:'capabilities'}) : {available:false};
+    if (name === 'start_pool_task' || name === 'run_pool_task') {
+      const paths = validateImageRequest(args);
+      if (paths && args.newSession !== undefined) throw Error('Image reviews already use fresh sessions. Omit newSession.');
+      if (paths && isolatedImageHost) return isolatedImageHost.submit(context, args, paths, name === 'run_pool_task');
+      if (paths) return startImageReview(runtime,identity,args,name==='run_pool_task',hook=>inFlight.set(requestId,hook));
+    }
+    const imageAction = { get_pool_task: 'get', wait_pool_task: 'wait', cancel_pool_task: 'cancel' }[name];
+    const imageOperation = imageAction && isolatedImageHost?.observe(context, args, imageAction);
+    if (imageOperation) return imageOperation;
     if (Object.hasOwn(PATH_TOOL_FIELDS, name)) return callPathTool(service.paths, name, context, args);
     if (name === 'get_executor_settings' || name === 'set_executor_settings') {
       if (!runtime) throw Error('A managed runtime is required for worker settings.');
@@ -356,6 +371,10 @@ export async function startPoolServer({
       }
       return result;
     }
+    if (task.newSession === true && (task.sessionId !== undefined || task.workBuddyContinuationKey !== undefined)) {
+      throw Error('newSession cannot be combined with a continuation.');
+    }
+    delete task.newSession;
     delete task.title;
     if (name === 'start_pool_task') {
       const result = await service.submit(rootId, task, choice, caller);

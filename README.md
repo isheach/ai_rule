@@ -18,7 +18,9 @@
 
 ## 常驻运行时和控制台
 
-[给 AI 的 Windows 安装指南](docs/windows-framework-install.md) 提供从 GitHub 固定提交安装共用 DSH 的命令。可在目标电脑构建 D 托盘、反重力额度读取器和无窗口的后台宿主，创建桌面启动入口，并验证旧版本升级与数据恢复。控制台会断线重连，已确认结束且闲置满七天的执行会话会归档并保留历史。[运行时说明和旧版迁移](docs/dsh-runtime.md)
+[Windows 安装指南](docs/windows-framework-install.md) 可直接交给目标电脑上的 AI。按固定提交在本机从源码构建 D 托盘、额度读取器和无窗口后台，使用自己的 Codex 和后端账号。控制台会断线重连，已确认结束且闲置满七天的执行会话会归档并保留历史。[运行时说明和旧版迁移](docs/dsh-runtime.md)
+
+正式 Windows 安装可按需启用 Antigravity Gemini 和 Antigravity Claude 文字。DSH 首次使用这台电脑自己的官方 CLI 和登录验证，两条文字通道和额度检查通过后才采用独立执行副本。官方更新已经落到本机后，DSH 在空闲时检查并自动接入兼容版。截图审阅依赖另行验证的 Windows 隔离宿主。按需 Google Drive 备份依赖每台机器自己的授权出口和云盘设置，未包含在本发布。[新电脑步骤](docs/windows-framework-install.md#按需启用执行后端) · [截图审阅条件](docs/antigravity-image-review.md#host-requirements)
 
 ## Windows 安装
 

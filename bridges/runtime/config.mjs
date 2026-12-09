@@ -69,7 +69,7 @@ export function loadRuntimeConfig(filename) {
   }
   const central = config.central_codex === undefined ? null : loadCodexProjects(config.central_codex);
   if (central) {
-    central.protectedRoots = [...disjointRoots, central.profile, path.join(central.homeDir, '.agents'),
+    central.protectedRoots = [...disjointRoots, central.profile, path.join(central.homeDir,'.codex-api'),path.join(central.homeDir,'.ai-rule-framework-recovery'), path.join(central.homeDir, '.agents'),
       path.dirname(central.python), ...(recoveryDir ? [recoveryDir] : [])];
     central.readTrust();
   }

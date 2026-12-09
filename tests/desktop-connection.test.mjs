@@ -4,35 +4,67 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { setImmediate as flush } from 'node:timers/promises';
-const sandbox = { window: {}, crypto: webcrypto, AbortSignal };
+const sandbox = { window: {}, crypto: webcrypto, AbortSignal, AbortController };
 vm.runInNewContext(fs.readFileSync(new URL('../bridges/runtime/ui/connection.js', import.meta.url), 'utf8'), sandbox);
 
-function harness({ snapshot, initialTicket, exchange, native = true, credential = () => 'grant' }) {
-  const calls = [], states = [], accepted = [], streams = [], pending = new Map();
-  let seq = 0, now = 0, listener;
-  const timers = { setTimeout(fn, ms) { pending.set(++seq, { fn, due: now + ms }); return seq; }, clearTimeout(id) { pending.delete(id); } };
+function harness({ snapshot = () => 200, exchange = () => 200, initialTicket, native = true,
+  credential = () => 'grant', snapshotBody = () => ({ revision: 0, csrf: 'test' }), autoTicket = true } = {}) {
+  const calls = [], states = [], accepted = [], streams = [], pending = new Map(), hostMessages = [], ticketIds = [];
+  let seq = 0, now = 0, listener, releaseBody, lastSnapshotSignal;
+  const timers = {
+    setTimeout(fn, ms) { const id = ++seq; pending.set(id, { fn, due: now + Math.max(0, ms) }); return id; },
+    clearTimeout(id) { pending.delete(id); }
+  };
   const host = native ? {
     addEventListener(_, handler) { listener = handler; },
     removeEventListener() { listener = undefined; },
     postMessage(msg) {
-      calls.push(msg.split(':')[0]);
-      queueMicrotask(() => listener?.({ data: credential() + ':' + msg.slice(7) + ':' + 'a'.repeat(43) }));
+      hostMessages.push(msg);
+      if (!msg.startsWith('ticket:')) return;
+      calls.push('ticket'); ticketIds.push(msg.slice(7));
+      if (!autoTicket) return;
+      const kind = credential(), id = msg.slice(7);
+      const reply = kind === 'grant' ? 'grant:' + id + ':' + 'a'.repeat(43) : kind + ':' + id;
+      queueMicrotask(() => listener?.({ data: reply }));
     }
   } : null;
   const connection = sandbox.window.createConsoleConnection({
     timers, host, initialTicket, clock: () => now, accept: data => accepted.push(data), status: (state, sec) => states.push([state, sec]),
     async fetcher(url, options) {
       calls.push([url, options.method ?? 'GET']);
-      const status = url === '/api/session' ? exchange() : snapshot();
-      return { ok: status === 200, status, json: async () => ({ revision: 0, csrf: 'test' }) };
+      if (url === '/api/session') {
+        const status = exchange();
+        return { ok: status === 200, status, json: async () => ({ ready: status === 200 }) };
+      }
+      lastSnapshotSignal = options.signal;
+      const status = snapshot();
+      if (status === 'hang-fetch') return new Promise(() => {});
+      if (status === 'hang-body') return { ok: true, status: 200, json: () => new Promise(() => {}) };
+      if (status === 'controlled-body') return { ok: true, status: 200, json: () => new Promise(resolve => { releaseBody = resolve; }) };
+      return { ok: status === 200, status, json: async () => snapshotBody() };
     },
     newStream() { const s = { addEventListener() {}, close() { this.closed = true; } }; streams.push(s); return s; }
   });
+  function earliest() { return [...pending].sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0]; }
   async function next() {
-    const [entry] = [...pending].sort((a, b) => a[1].due - b[1].due); assert.ok(entry, 'expected a retry');
-    pending.delete(entry[0]); now = entry[1].due; entry[1].fn(); await flush();
+    const entry = earliest(); assert.ok(entry, 'expected a retry');
+    pending.delete(entry[0]); now = Math.max(now, entry[1].due); entry[1].fn(); await flush();
   }
-  return { connection, next, calls, states, streams, accepted, pending, poke: () => listener?.({ data: 'reconnect' }) };
+  async function advance(ms) {
+    const end = now + ms;
+    for (let count = 0; count < 100; count++) {
+      const entry = earliest();
+      if (!entry || entry[1].due > end) break;
+      pending.delete(entry[0]); now = Math.max(now, entry[1].due); entry[1].fn(); await flush();
+    }
+    now = Math.max(now, end);
+  }
+  return { connection, next, advance, calls, states, streams, accepted, pending, hostMessages, ticketIds,
+    lastSnapshotSignal: () => lastSnapshotSignal,
+    poke: () => listener?.({ data: 'reconnect' }),
+    probe: () => listener?.({ data: 'probe' }),
+    deliverTicket: (index, action = 'grant', token = 'b'.repeat(43)) => listener?.({ data: action + ':' + ticketIds[index] + (action === 'grant' ? ':' + token : '') }),
+    releaseBody: value => releaseBody?.(value) };
 }
 
 test('an offline launch recovers and a native credential expiry renews once without replaying a command', async () => {
@@ -45,6 +77,7 @@ test('an offline launch recovers and a native credential expiry renews once with
   h.streams[0].onerror(); await h.next(); assert.equal(h.states.at(-1)[0], 'polling');
   assert.ok(h.streams[0].closed); await h.next(); assert.equal(h.streams.length, 2);
   assert.ok(h.calls.every(c => c === 'ticket' || ['/api/snapshot', '/api/session'].includes(c[0])));
+  assert.ok(h.hostMessages.some(message => message.startsWith('data:auth:')));
   h.connection.stop(); assert.equal(h.pending.size, 0);
 });
 
@@ -69,5 +102,81 @@ test('the native panel reports a missing connection record and continues read-on
   credential = 'grant'; await h.next();
   assert.equal(h.accepted.length, 1);
   assert.equal(h.streams.length, 1);
+  h.connection.stop();
+});
+
+test('a response body that never settles is bounded and a later authenticated snapshot advances', async () => {
+  let reads = 0;
+  const h = harness({ snapshot: () => ++reads === 1 ? 'hang-body' : 200,
+    snapshotBody: () => ({ revision: reads, csrf: 'test' }) });
+  h.connection.start(); await h.next();
+  assert.equal(h.accepted.length, 0);
+  assert.equal(h.lastSnapshotSignal().aborted, false);
+  await h.advance(7000);
+  assert.equal(h.lastSnapshotSignal().aborted, true);
+  await h.next();
+  assert.equal(h.accepted.at(-1).revision, 2);
+  assert.equal(h.states.at(-1)[0], 'polling');
+  h.connection.stop();
+});
+
+test('a late body from an abandoned read cannot replace a newer snapshot', async () => {
+  let reads = 0;
+  const h = harness({ snapshot: () => ++reads === 1 ? 'controlled-body' : 200,
+    snapshotBody: () => ({ revision: 5, csrf: 'test' }) });
+  h.connection.start(); await h.next();
+  await h.advance(7000); await h.next();
+  assert.equal(h.accepted.at(-1).revision, 5);
+  h.releaseBody({ revision: 1, csrf: 'test' }); await flush(); await flush();
+  assert.equal(h.accepted.length, 1);
+  assert.equal(h.accepted[0].revision, 5);
+  h.connection.stop();
+});
+
+test('a timed-out ticket request ignores its late native grant and uses only the new request', async () => {
+  let authorized = false;
+  const h = harness({ autoTicket: false, snapshot: () => authorized ? 200 : 401,
+    exchange: () => { authorized = true; return 200; } });
+  h.connection.start(); await h.next();
+  assert.equal(h.ticketIds.length, 1);
+  await h.advance(13000); await h.next();
+  assert.equal(h.ticketIds.length, 2);
+  h.deliverTicket(0); await flush();
+  assert.equal(h.accepted.length, 0);
+  h.deliverTicket(1); await flush(); await flush();
+  assert.equal(h.accepted.length, 1);
+  assert.equal(h.calls.filter(c => c === 'ticket').length, 2);
+  h.connection.stop();
+});
+
+test('a half-open stream does not block polling and an explicit wake replaces it', async () => {
+  let revision = 0;
+  const h = harness({ snapshotBody: () => ({ revision, csrf: 'test' }) });
+  h.connection.start(); await h.next();
+  assert.equal(h.accepted.at(-1).revision, 0);
+  h.streams[0].onopen();
+  // Simulate a stream that stays open without another event. The existing
+  // poll must still deliver a real authenticated revision.
+  revision += 1; await h.next();
+  assert.equal(h.accepted.at(-1).revision, 1);
+  assert.equal(h.streams.length, 1);
+  revision += 1; h.connection.refresh(); await h.next();
+  assert.equal(h.accepted.at(-1).revision, 2);
+  assert.equal(h.streams.length, 2);
+  assert.equal(h.streams[0].closed, true);
+  assert.notEqual(h.streams[1].closed, true);
+  h.connection.stop();
+});
+
+test('native probe receives liveness and failed reads advertise a bounded retry', async () => {
+  let fail = true;
+  const h = harness({ snapshot: () => fail ? 503 : 200 });
+  h.connection.start(); await h.next();
+  assert.equal(h.states.at(-1)[0], 'offline');
+  assert.ok(h.hostMessages.includes('retry:1000'));
+  fail = false; h.probe(); await flush();
+  assert.ok(h.hostMessages.some(message => message.startsWith('state:')));
+  await h.next();
+  assert.equal(h.accepted.length, 1);
   h.connection.stop();
 });

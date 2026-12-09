@@ -70,6 +70,16 @@ node $runtime migrate --config $config --cutover --retire dsh-opencode-go --code
 | 控制权转交 | `transfer_pool_controller` 或 `transfer_sol_dsf_controller` 校验转入方 `targetContext`、`targetSource`、`controllerEpoch` 和新的 `commandId`。只有一个控制者可继续提交或取消。 |
 | 原聊天已退出 | 本机用户可以用 `takeover --config ... --context ... --source subscription\|api --dsf ... --epoch ...` 授予另一个已核验的 Sol 控制权。导入项初次认领使用 epoch `0`。 |
 
+### 自动复用空闲子代理
+
+继续使用原入口并给新任务一个新的 `idempotencyKey`。未指定旧会话时，托管运行时在通过原有授权和路由校验后，优先选择同一已验聊天、同一 Sol 控制者、同一项目和工作目录下的已确认空闲会话。续接还要求协调来源、后端、账号、模型、思考档位和权限范围一致。会话繁忙、已归档、结果不明、上下文过长或缺少匹配证据时，新任务按原路由新开。图片审阅每次使用独立会话。七天归档继续生效。
+
+原明确续跑入口仍可用。同一任务中断后按原 ID 或幂等键查询。需要为新任务单独开会话时，在已刷新工具说明的入口传 `newSession:true`，省略旧会话标识。已经打开并缓存旧工具定义的聊天，省略此字段也能使用运行时的自动复用。DSF 的任务回执使用 `session_reuse` 说明本次选择，并由原生执行回执确认是否真的续接。托管文本 provider 只有能核验同一登录身份时才参加自动选择，原用量和内容授权照常检查。
+
+DSF 最近一次可信输入超过 96,000 tokens，或最近样本之后有超过六项未报告有效输入用量，运行时会新开。较早的托管只读会话可以使用保存完整的任务权限和归属记录。缺少既有写入授权记录时可沿原 ID 显式续跑。文本 provider 依据原生用量控制上下文上限，无法确认原生用量或登录代际时会新开。
+
+已登记的 Windows Antigravity 文字通道支持一项单独的本机登录代际检查，默认关闭。只有已授权的维护者才能在受保护恢复目录启用此项。它只适用于经核验的官方默认登录。认证配置或登录代际变化时按新任务原授权正常新开。同一登录代际上，经原工具权限和协议验证的兼容升级可继续原有七天复用规则。此设置不影响图片和第三方 Claude Code。
+
 托管运行时允许符合原调度和供应商配额的独立任务并行运行。账号的最大并行数可留空，或设为正整数。旧版所有账号均受六条全局限制，旧数据没有区分手填的六和默认的六。升级将旧的六视为原默认值，保留旧数据中实际起约束作用的更小账号上限。升级后明确保存的并行数会按所填值执行。请求按提交次序检查，某个固定账号不可用时继续检查后续任务。崩溃重启后保留原任务回执和已接工作。旧 worker 状态未知且工作区重叠时，后续任务继续等待可核实结果。
 
 Windows 会记录启动事件标识。新版本机 Job 启动器确认原进程组清空后，也可以写下对应任务和运行版本的停止证据。恢复先核对原 DSH 请求、实例和活动锁，仅对能够确认归属的记录做收尾。缺少证据的任务继续等待，旧版本只记录启动时长时也按未核实处理。
@@ -93,21 +103,27 @@ Windows 会记录启动事件标识。新版本机 Job 启动器确认原进程�
 - 界面管理命令走本机 API。重命名、换绑、账号登记与日程切换没有生成式模型调用。登记的新密钥只提交给固定 Windows Broker，在服务身份下加密。当前可登记的 API 供应商为 OpenCode Go。
 - 在已识别的 DSF 行，从「下次接单」选择模式并点本行「应用」。同一 Codex 根对话内的 DSF 共用设置。选择「继承全局」可以取消对话覆盖。右栏「全局默认峰谷」用于设置默认值，也可按 ID 查找其他已保存的根对话。已受理的任务继续按受理时的模式和后端执行。 [峰谷日历](offpeak-schedule.md)
 - 有有效日历时可保存模式 `2` 和 `3`。模式 `2` 在谷时用 DSH，符合条件的峰时新任务需要已为本项目就绪的 WorkBuddy DSF，否则峰时请求会拒绝。模式 `3` 应用原峰谷日历，HY4 预准入回退可以单独授权和配置。界面标注依赖状态。日历仍约束 DSH 的峰前准入、谷时预算及峰时硬停。 [WorkBuddy 项目入口](workbuddy-project-entry.md)
-- 在正式控制台的「Google Antigravity」点「刷新额度」，读取当前已登录的官方 CLI `/usage` 面板。程序在独立的本地终端会话读取已验证分组和窗口，无模型调用。组内 5 小时、每周的剩余百分比和记录时间各自保存。官方给出相对重置时，显示按读取时刻换算的约略时间。读取失败保留原值，手工记录和官方读取分别标注。仍可打开官方 CLI 输入 `/usage` 查看原始面板。 [Antigravity 官方额度说明](https://antigravity.google/docs/cli/commands/usage/)
+- 在正式控制台的「Google Antigravity」点「刷新额度」，通过已登录的官方 CLI 读取已验证分组和窗口。Windows CLI 1.5.22 起使用 `agy usage --json`。读取不启动模型。组内 5 小时、每周额度和记录时间各自保存，未返回或读取失败的数据保留原时间。后台合并同时发生的请求，并在失败后按退避重新读取。登录失效时面板显示登录提示，用户仍可打开官方 CLI 输入 `/usage` 查看原始面板。 [Antigravity 官方额度说明](https://antigravity.google/docs/cli/commands/usage/)
 
 ## Antigravity 项目执行入口
 
-Windows 从源码部署额度刷新时，在启动正式运行时前运行 `scripts\build-antigravity-quota.ps1`。生成的 `dist\AntigravityQuotaPty.exe` 与该版源码放在同一部署目录。运行时以已登录 `agy` 的同一 Windows 用户启动，读取器复用所配置的 CLI 本机代理。独立预览仅能使用示例或手工记录。
+保留 Windows CLI 1.5.21 和更早版本时，`scripts\build-antigravity-quota.ps1` 生成兼容用的 `dist\AntigravityQuotaPty.exe`。运行时使用已登录 `agy` 的同一 Windows 用户，并复用所配置的本机代理。独立预览可使用示例或手工记录。
+
+本机正式 DSH 的文字和额度通道可启用固定、独立的 Windows 官方程序。安装时验证 Authenticode 签名，使用新版或文件物理身份发生变化时按批准摘要核对完整文件。专用子进程关闭自行更新，系统官方 CLI 可按原方式升级。已有回执和额度在固定程序核验失败时保留。图片审阅继续使用自己的原生运行程序和隔离配置。
+
+启用本机自动对接后，原后台仅观察已登记系统 CLI 的文件变化。Google 的更新和安装仍由官方程序负责。检测到替换且任务空闲时，DSH 从正式程序路径复制经过认证的文件到受保护位置。新版必须在原账号、代理、模型和权限下通过 Gemini 与 Claude 的零输入首帧和两组四窗口的官方结构化额度。通过后才采用新副本，旧程序继续服务到切换完成。固定文件丢失或损坏时，优先从现存的已签名同摘要来源恢复。
+
+原调度状态的 `antigravity_program` 给出 DSH 正在使用的版本、候选检查阶段、非敏感失败分类与下次检查时间。重大协议变更、校验不完整、网络故障或登录过期会保留最后可用副本并退避。正式登录失效时仍需在官方入口完成授权。后台资格没有模型生成或自动重提任务。
 
 用运行项目常驻进程的 Windows 用户在官方 `agy` 登录。将 [文本 worker 配置](../bridges/provider/antigravity/ai-rule-worker-text.md) 放在批准项目的 `.agents/agents/ai-rule-worker-text/agent.md`，并在根池 JSON 的 `providers` 中配置 `gemini` 或 `antigravity-claude`。实测 `agy` 1.5.21 的空子目录能由该子目录的 Git 根发现这份配置。`executable` 指向官方 `agy.exe`，`models` 列出该账户获准的模型标识，`model` 选默认值。需要本机代理时，`proxy` 只传给 Antigravity 子进程，回环地址仍直连。独立 Claude Code 使用 `claude`。 [CLI Headless](https://antigravity.google/docs/cli/headless/) [Google 第三方调用说明](https://antigravity.google/docs/faq/)
 
 在经核实的 CLI 版本上，可设 `strictTextOnly: true`，将 `readOnly` 和 `workspaceWrite` 两个工作区能力设为 `false`。单次进程使用官方严格权限，拒绝文件、终端、网页和 MCP 操作。桥在发送正文前验证实际权限、模型、工作目录、Agent 和工具注册表，随后只发任务文本。 [CLI 权限](https://antigravity.google/docs/cli-permissions) [官方设置架构](https://antigravity.google/schemas/v1/settings.json)
 
-用 `node bridges/provider/check-antigravity.mjs --config <绝对根池JSON>` 核对实际账户的目录、代理和文本 worker，命令只读取 `agy models`。项目常驻进程完成原任务后重新加载，`get_pool_status` 的 `local_providers` 显示已加载模型，控制台按渠道显示活动、等待、已完成及待确认的任务。用原任务键查看完整回执。
+首次在新电脑启用时，按 [Windows 安装指南](windows-framework-install.md#按需启用执行后端) 配置本机官方 CLI 和同一 Windows 用户的登录。受保护运行时已启动后，`node bridges/provider/check-antigravity.mjs --config <绝对根池JSON>` 读取它当前实际验证的 CLI 版本、资格阶段和两组额度。选择本机自动对接时，该命令不发模型请求。传统独立安装沿用原 `agy models` 检查。`get_pool_status` 的 `local_providers` 显示登记模型，`antigravity_program` 显示实际采用的版本和检查结果。用原任务键查看完整回执。
 
 用户可以在同一 Codex 对话指定后续任务路线，中途也可以改。默认由 GPT-6.2 Sol Max 派发 OpenCode Go DSF。用户明确选择后，由已验证的根或实际 Sol 调项目 MCP 的 `set_pool_route`，或在控制台的会话行保存。用 `get_pool_route` 查当前选择和该对话的模型会话。普通任务省略 `backend` 时按此选择执行，单项可明确指定 `backend`。已受理的任务与幂等键保留原路线。加载新版项目 MCP 后可使用这两个新工具。 [路径说明](../skills/multi-agent-dispatch/references/dispatch-paths.md)
 
-Gemini 和 Antigravity Claude 沿各账号的原权限执行。用户批准该项内容和 Google 用量后，才可传 `acceptAntigravityUsage: true`。正式纯文本配置只接受提供的文本，不会自动传入 Codex 聊天历史。明确续接时，前一项完成后保持相同后端、模型、目录、权限和 Google 运行身份，用新任务键并传原回执的 `session_id`。已明确选择 Antigravity Claude 时，默认派发路径接受这项选择，已定制的允许列表和临时限制仍有效。独立 Claude Code 使用 `Claude`，对应另一入口。
+Gemini 和 Antigravity Claude 沿各账号的原权限执行。任务内容与实际提交的最小文本须本来允许外发；Google 用量决定可按本机有效 AGENTS 的委托由 Sol 作出，没有该委托时按原门禁取得该项授权；无须逐单再问只适用于已有委托。每次调用仍须显式 `acceptAntigravityUsage: true`，缺省或 false 按原门禁拒绝，不得悄悄改 true。该字段只记录用量决定，不替代内容、附件、账号、预算或路径授权。图片仍须用户按项点名并同意发送指定附件，传 `acceptImageAttachments:true`，且 Google 用量为 true，只发送点名图片。正式纯文本配置只接受提供的文本，不会自动传入 Codex 聊天历史。明确续接时，前一项完成后保持相同后端、模型、目录、权限和 Google 运行身份，用新任务键并传原回执的 `session_id`。已明确选择 Antigravity Claude 时，默认派发路径接受这项选择，已定制的允许列表和临时限制仍有效；它是明确的主/直达/执行后端，不是 API `providerChildren` 的 peer。独立 Claude Code 使用 `Claude`，对应另一入口。决策层级、调用示例与旧聊天接入见已安装的 `multi-agent-dispatch` Skill 的 `references/antigravity-usage.md`。
 
 ## 验证
 
