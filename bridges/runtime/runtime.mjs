@@ -27,6 +27,19 @@ export const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out'
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const POOL = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
 const ANTIGRAVITY_REFRESH_MS = 10 * 60 * 1000;
+const ANTIGRAVITY_MIN_REFRESH_MS = 15_000;
+
+function nextAntigravityQuotaRead(now, samples, saved) {
+  let next = now + ANTIGRAVITY_REFRESH_MS;
+  for (const { group, windows } of samples) {
+    for (const period of Object.keys(windows)) {
+      const reset = saved[group].windows[period].resets_at;
+      if (reset) next = Math.min(next, Date.parse(reset) + 1000);
+    }
+  }
+  return Math.max(now + ANTIGRAVITY_MIN_REFRESH_MS, next);
+}
+
 const AUTO_REUSE_INPUT_TOKEN_LIMIT = 96000;
 const AUTO_REUSE_MISSING_USAGE_LIMIT = 6;
 const AUTO_REUSE_SCOPE_SCHEMA = 1;
@@ -1324,7 +1337,7 @@ export class DshRuntime extends EventEmitter {
       const now = this.clock();
       this.commit(next => { next.antigravity_quotas = mergeAntigravityQuotaReadings(samples, now, next.antigravity_quotas); });
       this.antigravityFailures = 0;
-      this.antigravityNextAttempt = now + ANTIGRAVITY_REFRESH_MS;
+      this.antigravityNextAttempt = nextAntigravityQuotaRead(now, samples, this.state.antigravity_quotas);
       const recorded_at = dates(now);
       const next_attempt_at = this.autoRefreshAntigravity ? dates(this.antigravityNextAttempt) : undefined;
       this.antigravityQuotaStatus = { status: 'ready', checked_at: recorded_at, ...(next_attempt_at ? { next_attempt_at } : {}) };

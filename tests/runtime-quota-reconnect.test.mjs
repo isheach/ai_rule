@@ -9,7 +9,7 @@ import { DshRuntime } from '../bridges/runtime/runtime.mjs';
 import { RuntimeError, RuntimeStore } from '../bridges/runtime/store.mjs';
 import { accessFile, openRuntimeStorage, readRuntimeToken } from '../bridges/runtime/storage.mjs';
 import { loadSchedule } from '../bridges/dsh/schedule.mjs';
-import { parseAntigravityUsageJson } from '../bridges/runtime/antigravity-quota.mjs';
+import { mergeAntigravityQuotaReadings, parseAntigravityUsageJson, recordAntigravityQuota } from '../bridges/runtime/antigravity-quota.mjs';
 import { createAntigravityQuotaReader } from '../bridges/runtime/antigravity-window.mjs';
 
 function fixture(t, { paired = false } = {}) {
@@ -150,6 +150,73 @@ const officialUsage = (now, { gemini = 0.5, claude = 0.5 } = {}) => ({
 const clone = value => JSON.parse(JSON.stringify(value));
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test('the live quota reader follows a window across expiry, a missing next reset, and a new official boundary', async t => {
+  const f = fixture(t);
+  const start = f.now();
+  let attempts = 0;
+  let usage = officialUsage(start);
+  const claude = () => usage.command.data.groups[1].buckets[1];
+  claude().reset_time = new Date(start + 30_000).toISOString();
+  const runtime = f.boot({ autoRefreshAntigravity: true, readAntigravityQuota: async () => {
+    attempts++;
+    return parseAntigravityUsageJson(usage, f.now());
+  } });
+  t.after(() => runtime.close());
+  const refresh = async () => {
+    runtime.pollQuota();
+    assert.equal(runtime.snapshot().antigravity_quota_status.status, 'refreshing');
+    await runtime.refreshAntigravityQuotas();
+    const snapshot = runtime.snapshot();
+    assert.equal(snapshot.antigravity_quota_status.status, 'ready');
+    return snapshot;
+  };
+  const first = await refresh();
+  assert.equal(Date.parse(first.antigravity_quota_status.next_attempt_at), start + 31_000);
+  f.advance(30_999);
+  runtime.pollQuota();
+  assert.equal(attempts, 1);
+  f.advance(1);
+  usage = officialUsage(f.now(), { gemini: 0.37, claude: 0.68 });
+  claude().reset_time = '1970-01-01T00:00:00Z';
+  claude().remaining_fraction = 1;
+  const second = await refresh();
+  const [gemini, thirdParty] = second.antigravity_quotas;
+  assert.equal(gemini.windows.weekly.remaining_percent, 37);
+  assert.equal(gemini.windows.five_hour.remaining_percent, 37);
+  assert.equal(thirdParty.windows.weekly.remaining_percent, 68);
+  const window = thirdParty.windows.five_hour;
+  assert.equal(window.remaining_percent, 100);
+  assert.equal(window.resets_at, null);
+  assert.equal(window.expired, false);
+  assert.equal(window.recorded_at, second.antigravity_quota_status.checked_at);
+  assert.equal(Date.parse(second.antigravity_quota_status.next_attempt_at), f.now() + 600_000);
+  f.advance(599_999);
+  runtime.pollQuota();
+  assert.equal(attempts, 2);
+  f.advance(1);
+  usage = officialUsage(f.now(), { claude: 0.91 });
+  const third = await refresh();
+  assert.equal(third.antigravity_quotas[1].windows.five_hour.resets_at, claude().reset_time);
+  assert.equal(third.antigravity_quotas[1].windows.five_hour.remaining_percent, 91);
+  assert.equal(attempts, 3);
+});
+
+test('a past, equal, absent, or expiring reset preserves the exact official percentage independently of the clock', () => {
+  const now = Date.parse('2026-12-06T12:00:00Z');
+  for (const reset of [null, new Date(now - 1000).toISOString(), new Date(now).toISOString(), new Date(now + 5).toISOString()]) {
+    const usage = officialUsage(now, { gemini: 0.216, claude: 0 });
+    usage.command.data.groups[0].buckets[0].reset_time = reset;
+    const samples = parseAntigravityUsageJson(usage, now);
+    const saved = mergeAntigravityQuotaReadings(samples, now + 5);
+    assert.equal(saved.gemini.windows.weekly.remaining_percent, 21.6);
+    assert.equal(saved.gemini.windows.weekly.resets_at, null);
+    assert.ok(saved.gemini.windows.five_hour.resets_at);
+    assert.equal(saved['claude-gpt'].windows.weekly.remaining_percent, 0);
+  }
+  const elapsed = { weekly: { remaining_percent: 77, resets_at: new Date(now).toISOString() } };
+  assert.throws(() => recordAntigravityQuota('gemini', elapsed, now, {}), { code: 'ANTIGRAVITY_QUOTA_INVALID' });
+});
+
 test('official Antigravity usage JSON maps complete Gemini and Claude groups and rejects partial samples', () => {
   const now = Date.parse('2026-12-06T12:00:00Z');
   const payload = officialUsage(now);
@@ -181,7 +248,6 @@ test('official Antigravity usage JSON maps complete Gemini and Claude groups and
   bad(value => { value.command.data.groups[0].buckets[0].remaining_fraction = '-0.1'; });
   bad(value => { value.command.data.groups[0].buckets[0].reset_time = 'tomorrow'; });
   bad(value => { value.command.data.groups[0].buckets[0].reset_time = '2026-02-30T12:00:00Z'; });
-  bad(value => { value.command.data.groups[0].buckets[0].reset_time = new Date(now - 1000).toISOString(); });
   bad(value => { value.command.data.groups[0].buckets.push(clone(value.command.data.groups[0].buckets[0])); });
   bad(value => { value.command.data.groups[1].buckets[0].id = 'gemini-weekly'; });
   bad(value => { value.command.data.groups.push(clone(value.command.data.groups[0])); });

@@ -126,6 +126,16 @@ test('the unknown signed version qualifies with both strict zero-input witnesses
   assert.deepEqual(local.input, []);
 });
 
+test('a compatible signed update still qualifies when AGY returns an elapsed quota boundary', async () => {
+  const local = fixture({ modifyQuota(value) {
+    const window = value.command.data.groups[1].buckets.find(bucket => bucket.id === '3p-5h');
+    window.remaining_fraction = 1;
+    window.reset_time = '1970-01-01T00:00:00Z';
+  } });
+  assert.deepEqual(await local.qualify(), { version: '1.5.30', compatibilityRegistryHash: registry });
+  assert.deepEqual(local.input, []);
+});
+
 test('an untrusted publisher or wrong digest cannot launch the installed program', async () => {
   const unsigned = fixture({ signed: false });
   await assert.rejects(unsigned.qualify, { code: 'AGY_CANDIDATE_UNTRUSTED' });

@@ -54,9 +54,10 @@ export function recordAntigravityQuota(group, input, now, saved, source = manual
       || !Number.isFinite(window.remaining_percent) || window.remaining_percent < 0 || window.remaining_percent > 100) throw invalid();
     const time = window.resets_at === undefined ? null : Date.parse(window.resets_at);
     if (time !== null && (typeof window.resets_at !== 'string' || !/^\d{4}-\d\d-\d\dT/.test(window.resets_at)
-      || !Number.isFinite(time) || (official ? time < now : time <= now))) throw invalid();
-    windows[period] = { remaining_percent: window.remaining_percent, resets_at: time === null ? null : new Date(time).toISOString(), recorded_at,
-      ...(official ? { source } : {}), ...(window.reset_estimated ? { reset_estimated: true } : {}) };
+      || !Number.isFinite(time) || (!official && time <= now))) throw invalid();
+    const nextReset = time !== null && time > now ? new Date(time).toISOString() : null;
+    windows[period] = { remaining_percent: window.remaining_percent, resets_at: nextReset, recorded_at,
+      ...(official ? { source } : {}), ...(nextReset && window.reset_estimated ? { reset_estimated: true } : {}) };
   }
   const sources = new Set(Object.values(windows).map(window => window.source ?? manualSource));
   return { group, source: sources.size === 1 ? sources.values().next().value : 'mixed', recorded_at, windows };
@@ -99,8 +100,9 @@ export function parseAntigravityUsageJson(value, now = Date.now(), { expectedGro
       const sample = { remaining_percent: Number((fraction * 100).toFixed(6)) };
       if (bucket.reset_time != null) {
         const reset = strictTime(bucket.reset_time);
-        if (reset === null || reset < now) bad();
-        sample.resets_at = new Date(reset).toISOString();
+        if (reset === null) bad();
+        // AGY can report the Unix epoch or a previous boundary alongside a current percentage.
+        if (reset > now) sample.resets_at = new Date(reset).toISOString();
       }
       windows.set(mapping.period, sample);
     }
