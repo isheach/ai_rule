@@ -47,7 +47,7 @@ function gitRun(root, args) {
 }
 
 function makeFixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-opencode-go-install-'));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'dsh-opencode-go-install-'));
   const write = (relative, content) => {
     const filename = path.join(root, relative);
     fs.mkdirSync(path.dirname(filename), { recursive: true });
