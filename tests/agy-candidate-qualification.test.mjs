@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { createAgyCandidateQualifier, verifyGoogleAgyPublisher } from '../bridges/provider/agy-candidate-qualification.mjs';
 
 const executable = 'C:\\host\\verified\\agy.exe';
-const cwd = 'C:\\host\\temporary\\qualification';
+const cwd = path.resolve(path.sep, 'host', 'temporary', 'qualification');
 const digest = 'a'.repeat(64);
 const generation = 'b'.repeat(64);
 const registry = '87c25834bedc27f810079b457e6425c7b4c54e3fc0bacd74ccead610fd82c997';
@@ -42,7 +43,7 @@ function fixture(overrides = {}) {
     publisher: async () => { events.push('publisher'); return overrides.signed ?? true; },
     hash: async () => { events.push('hash'); return overrides.hash ?? digest; },
     scratch: () => {
-      const directory = cwd + '\\' + workspaces++;
+      const directory = path.join(cwd, String(workspaces++));
       events.push('scratch');
       return { cwd: directory, dispose: () => events.push('dispose') };
     },
@@ -71,7 +72,7 @@ function fixture(overrides = {}) {
       assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
       alive = true;
       const ordinal = launches++;
-      assert.equal(options.cwd, cwd + '\\' + ordinal);
+      assert.equal(options.cwd, path.join(cwd, String(ordinal)));
       const label = ordinal === 0 ? 'gemini' : 'claude';
       events.push('start:' + label);
       const child = new EventEmitter();
@@ -102,7 +103,7 @@ function fixture(overrides = {}) {
       assert.equal(program, executable);
       assert.equal(alive, false);
       assert.deepEqual(args, ['usage', '--json']);
-      assert.equal(options.cwd, cwd + '\\2');
+      assert.equal(options.cwd, path.join(cwd, '2'));
       assert.equal(options.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
       events.push('quota');
       const value = usagePayload();
@@ -148,7 +149,7 @@ test('an untrusted publisher or wrong digest cannot launch the installed program
 
 test('changed model, cwd, permission, agent, or registry fails the original strict stream gate', async () => {
   for (const [init, difference] of [
-    [{ model: 'gemini-other' }, 'model'], [{ cwd: 'C:\\unapproved' }, 'working-directory'],
+    [{ model: 'gemini-other' }, 'model'], [{ cwd: path.join(cwd, 'unapproved') }, 'working-directory'],
     [{ permission_mode: 'always-proceed' }, 'permission-mode'], [{ agent: 'other-agent' }, 'agent'],
     [{ tools: ['ask_question', 'read_file'] }, 'tool-registry']
   ]) {
