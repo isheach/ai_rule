@@ -4,7 +4,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { AdmissionCode, PreAdmissionRejection } from '../dsh/routing.mjs';
 import { redact } from '../dsh/core.mjs';
-import { ScheduleMode, schedulePolicySnapshot } from '../dsh/schedule.mjs';
+import { ScheduleMode, managedScheduleSnapshot, schedulePolicySnapshot } from '../dsh/schedule.mjs';
+import { providerError } from '../provider/config.mjs';
 import { preparePoolTask } from '../pool/service.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { QuotaCollector, credentialKey } from './quota.mjs';
@@ -284,18 +285,23 @@ export class DshRuntime extends EventEmitter {
   scheduleModes() {
     const configured = Boolean(this.calendar);
     const workbuddyReady = configured && this.routes.workbuddy;
+    const geminiReady = configured && this.providers?.scheduledGeminiAvailable?.() === true;
     return [
       { mode: ScheduleMode.UNRESTRICTED, selectable: true, ready: true },
       { mode: ScheduleMode.WORKBUDDY_AT_PEAK, selectable: configured, ready: workbuddyReady,
         ...(workbuddyReady ? {} : { reason: configured ? 'workbuddy-unavailable' : 'calendar-unavailable' }) },
       { mode: ScheduleMode.OFFPEAK_ONLY, selectable: configured, ready: configured,
-        fallback_ready: configured && this.routes.hy4, ...(configured ? {} : { reason: 'calendar-unavailable' }) }
+        fallback_ready: configured && this.routes.hy4, ...(configured ? {} : { reason: 'calendar-unavailable' }) },
+      { mode: ScheduleMode.GEMINI_AT_PEAK, selectable: geminiReady, ready: geminiReady,
+        ...(geminiReady ? {} : { reason: configured ? 'gemini-unavailable' : 'calendar-unavailable' }) }
     ];
   }
 
   assertScheduleSelectable(mode) {
     if (!this.scheduleModes().find(option => option.mode === mode)?.selectable) {
-      throw conflict('SCHEDULE_UNAVAILABLE', 'This schedule mode requires a configured calendar.');
+      throw conflict('SCHEDULE_UNAVAILABLE', mode === ScheduleMode.GEMINI_AT_PEAK
+        ? 'Mode 4 requires a configured calendar and an available Gemini strict text profile.'
+        : 'This schedule mode requires a configured calendar.');
     }
   }
 
@@ -303,11 +309,12 @@ export class DshRuntime extends EventEmitter {
     const mode = this.effectiveMode(scope);
     const modes = this.scheduleModes();
     const selected = modes.find(item => item.mode === mode);
-    const window = schedulePolicySnapshot(this.calendar, mode, new Date(this.clock()));
-    const backend = window.new_task_backend === 'workbuddy-dsf' && !selected.ready ? null : window.new_task_backend;
+    const window = managedScheduleSnapshot(this.calendar, mode, this.clock());
+    const backend = ['workbuddy-dsf', 'gemini'].includes(window.new_task_backend) && !selected.ready ? null : window.new_task_backend;
+    const eligible = selected.selectable || (mode === ScheduleMode.GEMINI_AT_PEAK && backend === 'dsh');
     return { ...window, scope, mode, modes, inherited: scope !== 'runtime' && !Object.hasOwn(this.state.schedules, scope),
-      ready: selected.ready, new_task_backend: selected.selectable ? backend : null,
-      configured: Boolean(this.calendar), accept_new_tasks: selected.selectable && window.accept_new_tasks };
+      ready: selected.ready, new_task_backend: eligible ? backend : null,
+      configured: Boolean(this.calendar), accept_new_tasks: eligible && window.accept_new_tasks && backend !== null };
   }
 
   routeChoices() {
@@ -529,9 +536,11 @@ export class DshRuntime extends EventEmitter {
     const session = !requested && !previous && !continuation ? this.sessionBackend(identity.scope, sessionId) : null;
     const preference = (purpose === undefined || purpose === 'general') && !continuation
       ? own(this.state.conversation_routes, identity.scope) : undefined;
-    const selected = requested ?? previous ?? session ?? preference ?? null;
+    const scheduledReplay = provider?.schedule_at_admission?.mode === ScheduleMode.GEMINI_AT_PEAK
+      && (!requested || requested === Backend.DSH);
+    const selected = scheduledReplay ? Backend.DSH : requested ?? previous ?? session ?? preference ?? null;
     const originalPath = provider?.dispatch_path ?? managed?.dispatch_path;
-    const usedOriginal = selected === previous && originalPath && !Object.keys(override).length;
+    const usedOriginal = (scheduledReplay || selected === previous) && originalPath && !Object.keys(override).length;
     const choice = usedOriginal ? dispatchPath(originalPath) : this.taskPath(identity, override, selected);
     const coordinator_mode = managed?.coordinator_mode ?? this.solPreference(identity.scope).coordinator_mode;
     if (!requested && !previous && !session && choice.stopAt !== 'executor') {
@@ -681,6 +690,9 @@ export class DshRuntime extends EventEmitter {
       admission_state: task.status === 'not_accepted' ? 'not_accepted' : 'accepted',
       task_id: task.id, dsf_id: dsf.id, controller_epoch: dsf.controller?.epoch ?? null,
       admitted_controller_epoch: task.controller_epoch ?? null, binding: task.account,
+      ...(task.schedule_mode === ScheduleMode.GEMINI_AT_PEAK ? { schedule_at_admission: {
+        mode: task.schedule_mode, phase: task.schedule_phase ?? 'offpeak', timezone: task.schedule_timezone ?? null
+      } } : {}),
       ...(task.session_reuse ? { session_reuse: task.session_reuse } : {}),
       ...(task.executor_settings && task.backend === 'dsh' ? { executor_settings: task.executor_settings, settings_ref: dsf.id } : {}),
       ...(task.dispatch_caller ? { dispatch_caller: task.dispatch_caller } : {}),
@@ -753,7 +765,7 @@ export class DshRuntime extends EventEmitter {
     if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
     const identity = cleanIdentity(rawIdentity);
     const { dsfId, controllerEpoch, sessionId, newSession, requestedBackend, coordinatorMode, title: suppliedTitle,
-      model, reasoningEffort, settingsRef, ...input } = args;
+      model, reasoningEffort, settingsRef, scheduleMode, acceptAntigravityUsage, ...input } = args;
     if (newSession !== undefined && typeof newSession !== 'boolean') {
       throw new RuntimeError('SESSION_SELECTION_INVALID', 'newSession must be a boolean.', 400);
     }
@@ -764,6 +776,29 @@ export class DshRuntime extends EventEmitter {
     if (requestedBackend !== undefined && requestedBackend !== 'workbuddy-dsf') throw new RuntimeError('BACKEND_INVALID', 'This managed executor route is unavailable.');
     if (input.workBuddyContinuationKey !== undefined) throw conflict('CONTINUATION_UNAVAILABLE', 'Use the stable managed WorkBuddy DSF identifier and controller epoch.');
     const id = dsfId ?? sessionId;
+    const selectedMode = frozenSchedule ?? scheduleMode ?? this.effectiveMode(identity.scope);
+    if (acceptAntigravityUsage !== undefined && typeof acceptAntigravityUsage !== 'boolean') {
+      throw providerError('PROVIDER_INVALID_PARAMS', 'acceptAntigravityUsage must be a boolean.');
+    }
+    const prior = values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === input.idempotencyKey);
+    const previousProvider = !prior && this.recordedProvider(identity.scope, input.idempotencyKey);
+    if (scheduleMode !== undefined && !prior && !previousProvider) this.assertScheduleSelectable(scheduleMode);
+    const admissionTime = this.clock();
+    const schedule = previousProvider?.schedule_at_admission
+      ?? (!prior && !requestedBackend && !id && controllerEpoch === undefined && frozenSchedule === undefined
+        ? this.peakGeminiSchedule(selectedMode, admissionTime) : null);
+    if (schedule && (!requestedBackend && !id && controllerEpoch === undefined)) {
+      const providerChoice = previousProvider?.dispatch_path && !Object.keys(pathFields(args)).length
+        ? dispatchPath(previousProvider.dispatch_path) : choice;
+      if (!previousProvider) this.assertNativeSource(identity, input.idempotencyKey, providerChoice, coordinatorMode);
+      const request = { ...input, ...selection, title: suppliedTitle, newSession, acceptAntigravityUsage, backend: 'gemini', dispatchPath: providerChoice };
+      this.assertScheduledGemini(request, providerChoice, Boolean(previousProvider));
+      const caller = coordinatedCaller ?? (rawIdentity.hostContext ? authorizeDispatchCaller(providerChoice, rawIdentity.hostContext) : null);
+      return this.startProvider(rawIdentity, request, caller, undefined, identity.source, schedule);
+    }
+    if (!prior && acceptAntigravityUsage !== undefined && selectedMode !== ScheduleMode.GEMINI_AT_PEAK) {
+      throw providerError('PROVIDER_INVALID_PARAMS', 'Pass Antigravity consent only for an Antigravity task or mode 4.');
+    }
     const grant = this.taskWorkspace(rawIdentity, input.cwd);
     const prepared = preparePoolTask({ workspaceRoot: grant.root, allowWrite: grant.allowWrite },
       { ...input, cwd: grant.cwd }, identity.scope);
@@ -773,7 +808,6 @@ export class DshRuntime extends EventEmitter {
     if (newSession === true && (dsfId !== undefined || sessionId !== undefined || controllerEpoch !== undefined)) {
       throw conflict('SESSION_SELECTION_CONFLICT', 'newSession cannot be combined with an explicit DSF or session identifier.');
     }
-    const prior = values(this.state.tasks).find(task => task.scope === identity.scope && task.idempotency_key === prepared.key);
     const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash, ...(explicit ? [selection] : []),
       ...(newSession === true ? [{ newSession: true }] : [])]);
     if (prior) {
@@ -808,7 +842,10 @@ export class DshRuntime extends EventEmitter {
       dsf.name = title ?? defaultDsfName(dsf.id);
       dsf.name_source = title ? 'task' : 'default';
     }
-    const mode = frozenSchedule ?? this.effectiveMode(identity.scope);
+    const previousMode = id && selectedMode === ScheduleMode.GEMINI_AT_PEAK
+      ? values(this.state.tasks).findLast(task => task.dsf_id === dsf.id)?.schedule_mode : undefined;
+    const mode = previousMode ?? selectedMode;
+    const window = mode === ScheduleMode.GEMINI_AT_PEAK ? schedulePolicySnapshot(this.calendar, mode, admissionTime) : null;
     const task = { id: randomUUID(), dsf_id: dsf.id, scope: identity.scope, request_hash: requestHash,
       idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued', coordinator_mode: identity.source,
       ...(title ? { title } : {}),
@@ -816,8 +853,9 @@ export class DshRuntime extends EventEmitter {
       cwd: dsf.cwd, permission_mode: prepared.task.permissionMode, account: null,
       ...(this.workspacePolicy ? { workspace_root: grant.root } : {}),
       ...(caller ? { dispatch_caller: caller } : {}),
-      schedule_mode: mode, dispatch_path: choice, accepted_at: dates(this.clock()), started_at: null, usage: [] };
-    task.backend = this.backendFor(task, dsf);
+      schedule_mode: mode, dispatch_path: choice, accepted_at: dates(admissionTime), started_at: null, usage: [],
+      ...(window ? { schedule_phase: window.phase, schedule_timezone: window.timezone } : {}) };
+    task.backend = this.backendFor(task, dsf, admissionTime);
     if (!id && task.backend === 'dsh') {
       const scope = autoReuseScope(prepared.task, prepared.options.taskCapability, grant.root);
       if (newSession === true) {
@@ -833,7 +871,7 @@ export class DshRuntime extends EventEmitter {
           task.dsf_id = dsf.id;
           task.controller_epoch = dsf.controller.epoch;
           task.cwd = dsf.cwd;
-          task.backend = this.backendFor(task, dsf);
+          task.backend = this.backendFor(task, dsf, admissionTime);
           task.session_reuse = { mode: 'automatic', reused: true, reason: 'matching_idle_dsf' };
         } else {
           dsf.auto_reuse_scope = scope;
@@ -905,7 +943,30 @@ export class DshRuntime extends EventEmitter {
     return Boolean(config && (!config.configured_model || GEMINI_CATALOG.includes(config.configured_model)));
   }
 
-  startProvider(rawIdentity, request, caller, acceptedSettings, coordinationSource = rawIdentity.source) {
+  peakGeminiSchedule(mode, admissionTime = this.clock()) {
+    if (mode !== ScheduleMode.GEMINI_AT_PEAK) return null;
+    if (!this.calendar) throw conflict('SCHEDULE_UNAVAILABLE', 'Mode 4 requires a configured peak calendar.');
+    const window = managedScheduleSnapshot(this.calendar, mode, admissionTime);
+    return window.phase === 'peak' ? { mode, phase: window.phase, timezone: window.timezone } : null;
+  }
+
+  assertScheduledGemini(request, choice, replay = false) {
+    assertAgentAllowed(choice, 'gemini');
+    if (request.permissionMode !== 'read-only' || request.capability !== 'text-only'
+      || request.imageAttachments !== undefined || request.acceptImageAttachments !== undefined
+      || ['writes', 'writeScopes', 'commands'].some(key => request[key] !== undefined
+        && (!Array.isArray(request[key]) || request[key].length !== 0))) {
+      throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'Mode 4 peak work requires a read-only, text-only task using supplied text. Submit workspace or tool work during an eligible DSF window.');
+    }
+    if (request.acceptAntigravityUsage !== true) {
+      throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'For this new mode 4 peak task, the authorized coordinator must approve sharing its text and pass acceptAntigravityUsage:true.');
+    }
+    if (!replay && this.providers?.scheduledGeminiAvailable?.() !== true) {
+      throw providerError('PROVIDER_NOT_CONFIGURED', 'Mode 4 peak work requires the configured Gemini strict text profile. Check the local Gemini readiness or submit during an eligible DSF window.');
+    }
+  }
+
+  startProvider(rawIdentity, request, caller, acceptedSettings, coordinationSource = rawIdentity.source, scheduleAtAdmission) {
     const identity = cleanIdentity(rawIdentity);
     const grant = this.taskWorkspace(rawIdentity, request.cwd);
     if (request.permissionMode === 'workspace-write' && !grant.allowWrite) {
@@ -913,6 +974,7 @@ export class DshRuntime extends EventEmitter {
     }
     this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
     const options = this.workspacePolicy ? { workspaceRoot: grant.root, textWorkspace: this.workspaceRoot, allowWrite: grant.allowWrite } : {};
+    if (scheduleAtAdmission) options.scheduleAtAdmission = scheduleAtAdmission;
     if (rawIdentity.hostContext && ['subscription', 'api'].includes(coordinationSource)) {
       options.sessionReuse = { source: coordinationSource, controllerSessionId: identity.session_id, workspaceRoot: grant.root,
         isArchived: key => Boolean(sessionArchive(this.state, key)), accountKeyForLaunch: this.providerAccountKey };
@@ -943,7 +1005,7 @@ export class DshRuntime extends EventEmitter {
     return dsf;
   }
 
-  backendFor(task, dsf) {
+  backendFor(task, dsf, time = this.clock()) {
     if (task.requested_backend === 'workbuddy-dsf') {
       if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'workbuddy-dsf');
       if (!this.routes.workbuddy || (dsf.backend && dsf.backend !== 'workbuddy-dsf')) throw conflict('WORKBUDDY_NOT_CONFIGURED', 'The selected WorkBuddy DSF route is unavailable for this DSF.');
@@ -951,9 +1013,9 @@ export class DshRuntime extends EventEmitter {
     }
     const mode = task.schedule_mode;
     if (mode !== 1 && !this.calendar) throw conflict('SCHEDULE_UNAVAILABLE', 'This schedule requires a configured calendar.');
-    const window = schedulePolicySnapshot(this.calendar, mode, new Date(this.clock()));
+    const window = schedulePolicySnapshot(this.calendar, mode, time);
     const gate = !window.accept_new_tasks || (window.enabled && window.reject_if_budget_exceeds_window
-      && this.clock() + task.input.timeoutMs + 60000 >= Date.parse(window.hard_stop_at));
+      && time + task.input.timeoutMs + 60000 >= Date.parse(window.hard_stop_at));
     if (mode === 2 && window.phase === 'peak' && (!dsf.backend || dsf.backend === 'workbuddy-dsf')) {
       if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'workbuddy-dsf');
       if (!this.routes.workbuddy) throw conflict('WORKBUDDY_NOT_CONFIGURED', 'The WorkBuddy DSF peak adapter is unavailable.');
@@ -1263,7 +1325,7 @@ export class DshRuntime extends EventEmitter {
       } else if (raw.type === 'set-schedule') {
         const scoped = raw.scope !== 'runtime';
         if ((scoped && !this.knownScope(checkId(raw.scope)))
-          || (!([1, 2, 3].includes(raw.mode)) && !(scoped && raw.mode === null))) {
+          || (!(Object.values(ScheduleMode).includes(raw.mode)) && !(scoped && raw.mode === null))) {
           throw new RuntimeError('SCOPE_INVALID', 'Select an available scope and mode.');
         }
         if (raw.mode === null) delete next.schedules[raw.scope];

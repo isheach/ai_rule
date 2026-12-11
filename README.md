@@ -10,9 +10,9 @@
 | 允许代理 `allowedAgents` | 全部 | 按任务需要限制下游代理 |
 | Sol 协调来源 | Codex 订阅 | 订阅、受保护 OpenAI Responses API |
 | 一般任务后端 `backend` | DSH/OpenCode Go DSF | DSH、WorkBuddy DSF、Gemini、Claude，以及原有订阅 A 与 HY4 入口 |
-| DSH 峰谷 | 1 无峰谷 | 1 无峰谷、2 实际峰时用 WorkBuddy DSF、3 原峰谷 |
+| DSH 峰谷 | 1 无峰谷 | 1 无峰谷、2 峰时 WorkBuddy DSF、3 原峰谷、4 峰时 Gemini 谷时 DSF |
 
-“本会话以后到 Sol 为止”适用于后续新任务。“仅本次”使用单项覆盖。已受理任务沿用原路径、所有者、后端和回执。配置 Gemini 或 Claude 后，每项使用该执行者的任务显式选 `backend: "Gemini"` 或 `backend: "Claude"`。两者分别使用本机 Google Antigravity `agy` 或 Anthropic Claude Code `claude`，各自保留执行回执和会话。DSH 峰谷只作用于 DSH 路由。 [会话指令](docs/session-modes.md) · [字段、MCP 和 CLI 示例](skills/multi-agent-dispatch/references/dispatch-paths.md)
+“本会话以后到 Sol 为止”适用于后续新任务。“仅本次”使用单项覆盖。已受理任务沿用原路径、所有者、后端和回执。配置 Gemini 或 Claude 后，可以明确指定各自的官方 CLI。模式 4 在中央 DSH 的实际峰段接收已授权的 Gemini 纯文本任务，在谷时沿用 DSF 门禁。使用模式 4 需要峰谷日历和严格文本 Gemini 配置。 [会话指令](docs/session-modes.md) · [字段、MCP 和 CLI 示例](skills/multi-agent-dispatch/references/dispatch-paths.md)
 
 路径允许时，主机操作/验收、写作、绘图及图像生成与识别交 GPT-6.1 Terra Max，使用与 Sol 相同的已选来源。Sol 仅在路径允许时调 Terra 或 GPT-6 Luna Max 协作。订阅 Sol 到达截止层后使用宿主实际授权的工具。API Sol 到达截止层时只接受明确的只读文本任务。API 仅在明确选择和授权后使用。
 
@@ -61,7 +61,7 @@ Sol、Terra 与 Luna API 共用同一 Windows 项目、broker 和每小时配额
 | 设置截止层或用官方 CLI 接入 Gemini、Claude | [调度路径与官方 CLI](skills/multi-agent-dispatch/references/dispatch-paths.md) |
 | 复用既有 WorkBuddy 安装、账户及项目授权 | [WorkBuddy DSF 项目入口](docs/workbuddy-project-entry.md) |
 | 启用官方 CodeBuddy ACP 的 HY4 | [CodeBuddy ACP](docs/codebuddy-acp.md) |
-| DSH 谷时治理及模式 2 实际峰时的 WorkBuddy 交接 | [峰谷调度](docs/offpeak-schedule.md) |
+| DSH 峰谷、WorkBuddy 交接及峰时 Gemini 纯文本 | [峰谷调度](docs/offpeak-schedule.md) |
 | 模式 3 中明确授权的 DSH → HY4 预准入回退 | [HY4 回退](docs/hy4-fallback.md) |
 | Terra 专家任务（主机操作/验收、写作、绘图/图像） | [Terra 受保护入口](docs/terra-api.md) |
 

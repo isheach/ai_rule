@@ -26,7 +26,7 @@
 | 允许代理 `allowedAgents` | 全部 | `dsh`、`workbuddy-dsf`、`hy4`、`gemini`、`claude`、`terra`、`luna` 的子集 |
 | Sol 协调来源 `coordinator_mode` | `subscription` | 订阅、受保护 Responses API |
 | 原有执行模式 `session_mode` | `DSH`（GPT-6.2 Sol Max → OpenCode Go DSF） | A、DSH、WorkBuddy DSF、HY4 |
-| DSH 峰谷 `scheduleMode` | 1 | 1 无峰谷、2 峰时 WorkBuddy DSF、3 原峰谷 |
+| DSH 峰谷 `scheduleMode` | 1 | 1 无峰谷、2 峰时 WorkBuddy DSF、3 原峰谷、4 峰时 Gemini 谷时 DSF（中央运行时） |
 
 - “只用 Astra”令 Astra 自行完成。“Astra → Sol，到 Sol 为止”由 GPT-6.2 Sol Max 自行执行、验收或回答，截止层禁止本次任务派发 DSF、Gemini、Claude 及 Terra/Luna 协作。用户直接进入 Sol 时也可到 Sol 为止。截止适用于新派发，已有任务继续按原路径、所有者与回执运行。
 - `entryStructure` 决定从哪里进入，`stopAt` 决定最深可达层。`dispatchVia: "entry"` 允许 Astra 将已显式选择的 DSF、Gemini 或 Claude 作为直属执行者。用户从 Sol 进入时由 Sol 派发。`allowedAgents` 限制可调用对象。选定直派执行者、Gemini 或 Claude 时在任务中显式传相应的 `backend`。路由冲突、截止拒绝和指定入口不可用时按原选择报告受阻。
@@ -74,6 +74,7 @@
 - 每项工作由一个实际协调者负责。受理后固定协调来源、执行后端及归属。已有任务和继续、修复、监守沿用原执行者。断连或受理不明时先按原 ID 和幂等键查原记录。禁止自动重提、迁移、改源或改用其他模型来处理失败。
 - DSH 模式 2 的实际峰时，按允许列表和已选日历为合格的新 DSH 任务预留一次 WorkBuddy DSF 交接。峰前门禁和谷时预算拒绝直接报告。明确续跑时使用原后端的已有会话与所支持的继续入口。
 - DSH 模式 3 的 HY4 回退按本机明确授权启用。只有路径允许 HY4、新请求存在合格的结构化未受理证据、HY4 能力匹配且已验证时，才可预准入尝试一次。显式 Gemini、Antigravity Claude 和普通 Claude Code 使用各自官方 CLI 和自己的回执与会话。DSH 峰谷仅作用于 DSH 路由。
+- 已选模式 4 的中央 DSH 新一般任务在实际峰时走 Gemini 纯文本入口，谷时按原门禁走 DSF。常规显式 `backend:"DSH"` 和省略 `backend` 均进入日历调度。峰时必须为 `text-only`、`read-only` 且只交获准外发的文本，由获准的 Sol 按现有委托显式传 `acceptAntigravityUsage:true`。原任务、明确续跑和其他显式后端沿用原路径。按 [峰谷调度](docs/offpeak-schedule.md) 用控制台或已登记的 MCP/CLI 选择本会话或全局默认。
 
 ## 授权、计费与验收
 

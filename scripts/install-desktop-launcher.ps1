@@ -14,6 +14,7 @@ if (![IO.File]::Exists($config)) { throw 'The runtime configuration does not exi
 $repo = Split-Path -Parent $PSScriptRoot
 $executable = Join-Path $repo 'dist\DSH Console.exe'
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw 'Run build-windows-framework.ps1 before creating this shortcut.' }
+& (Join-Path $PSScriptRoot 'verify-console-assets.ps1') -ConsoleExecutable $executable
 $directory = Split-Path -Parent $executable
 $lnk = [IO.Path]::GetFullPath($ShortcutPath)
 if (!(Test-Path -LiteralPath (Split-Path -Parent $lnk) -PathType Container)) { throw 'The shortcut directory does not exist.' }

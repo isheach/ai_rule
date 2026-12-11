@@ -39,17 +39,20 @@ DSH 是全新会话一般任务的默认执行层，由 GPT-6.2 Sol Max 协调�
 
 ## `scheduleMode` 如何作用
 
-日程作用于到达 DSH 执行层的任务。模式 2 的峰时交接需要路径允许 WorkBuddy DSF，模式 3 的预准入回退需要路径允许 HY4。Gemini 和 Claude 使用显式指定的各自 CLI 入口。
+日程作用于到达 DSH 执行层的任务。模式 2 的峰时交接需要路径允许 WorkBuddy DSF，模式 3 的预准入回退需要路径允许 HY4。模式 4 的峰时派发需要路径允许 Gemini。显式选择的 Gemini 和 Claude 使用各自官方 CLI 入口。
 
 | 选项 | 谷时 | 峰前十分钟 | 实际峰时 |
 |---|---|---|---|
 | 1 无峰谷 | DSH | DSH | DSH |
 | 2 峰时 WorkBuddy DSF | 预算通过后用 DSH | 报告门禁拒绝 | 新的独立任务使用 [一次性交接](workbuddy-peak.md) |
 | 3 原峰谷 | 预算通过后用 DSH | DSH 门禁，可按 [授权的 HY4 预准入策略](hy4.md#dsh-预准入回退) | DSH 门禁，可按同一预准入策略 |
+| 4 峰时 Gemini、谷时 DSF | 预算通过后用 DSH | DSH 门禁 | 已授权的 Gemini 纯文本 |
 
-模式 2 和 3 使用注册或内置日历。内置峰时是工作日 UTC+8 09:00–12:00、14:00–18:00。DSH 谷时按任务预算加 60 秒检查。模式 2 的预算拒绝保持原状态，模式 3 按同一 HY4 规则判断是否有符合条件的预准入拒绝。在运行中遇峰时由 DSH 所有者应用硬停，`schedule_stopped` 是原任务终态。
+模式 2、3 和 4 使用注册或内置日历。内置峰时是工作日 UTC+8 09:00–12:00、14:00–18:00。DSH 谷时按任务预算加 60 秒检查。模式 2 的预算拒绝保持原状态，模式 3 按同一 HY4 规则判断是否有符合条件的预准入拒绝。在运行中遇峰时由 DSH 所有者应用硬停，`schedule_stopped` 是原任务终态。模式 4 已受理的 Gemini 沿原回执完成。
 
 - “关闭峰谷”选择 1，“开启峰谷”或“按原峰谷”选择 3。旧布尔选项 `false` 和 `true` 对应 1 和 3。每次只传当前 schema 支持的一种参数。
 - 根池用 `set_pool_schedule` 持久化已验证根的 `scheduleMode`，用 `get_pool_status` 查有效状态。API 路径用 `set_sol_schedule` 与 `get_sol_schedule` 操作所配根池。传统根池将更新应用于同根的运行中 DSH。常驻运行时按已受理时的日程完成原任务。
+- 模式 4 只在中央运行时和已配置的严格文本 Gemini 入口可用时可选。普通 `backend:"DSH"` 和省略后端的请求均按日历调度。峰时用 `capability:"text-only"`、`permissionMode:"read-only"`，不带文件、命令、写权限或图片。获准的 Sol 按现有用量委托和内容外发权限传 `acceptAntigravityUsage:true`。受保护 Sol 保留原 API 计费授权。工具工作按合格谷时提交。
+- D 控制台的会话行点「峰谷」选模式 4 后「保存」。顶栏「全局峰谷」为继承全局的会话设默认。若旧 MCP 尚未加载新枚举，可用控制台，或从当前聊天的登记配置运行 `bridges/pool/exec.mjs --config <配置路径>`，从标准输入传 `{"action":"set-schedule","scheduleMode":4}`，用 `{"action":"status"}` 读回。
 - 传统入口把选择保存在会话，提交传 `scheduleMode`，用 `set_dsh_task_schedule` 和原 `taskId` 更新该会话仍在运行的任务。用 `get_dsh_schedule_status` 查看活动或预览指定模式。旧提交参数是 `scheduleEnabled`，更新参数是 `enabled`。
 - 独立 ACP 组合入口的 DSH 派发要求显式配置日历，使用原峰谷准入。独立传统 DSH 服务按已加载工具执行，其本身没有 HY4 适配器。

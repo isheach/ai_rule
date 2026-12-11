@@ -6,8 +6,9 @@
   const present = value => value !== null && value !== undefined && value !== '';
   const number = value => typeof value === 'number' && Number.isFinite(value);
   const formatNumber = value => number(value) ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) : '未提供';
-  const modeNames = { 1: '模式 1 · 无峰谷', 2: '模式 2 · 峰时 WorkBuddy', 3: '模式 3 · 原峰谷' };
-  const headerModeNames = { 1: '无峰谷', 2: '峰时 WorkBuddy', 3: '原峰谷' };
+  const modeNames = { 1: '模式 1 · 无峰谷', 2: '模式 2 · 峰时 WorkBuddy', 3: '模式 3 · 原峰谷', 4: '模式 4 · 峰时 Gemini，谷时 DSF' };
+  const scheduleModes = Object.keys(modeNames).map(Number);
+  const headerModeNames = { 1: '无峰谷', 2: '峰时 WorkBuddy', 3: '原峰谷', 4: '峰时 Gemini' };
   const stateNames = { active: '活动', running: '运行中', tools: '执行工具', starting: '启动中', idle: '闲置', archived: '已归档', unknown: '待确认', 'unknown-live': '待确认', unknown_after_disconnect: '待确认', queued: '排队中', wait_quota: '等待额度', stopping: '停止中', stopped: '已停止', completed: '已完成', cancelled: '已取消', timed_out: '已超时', failed: '失败', refused: '已拒绝', not_accepted: '未受理', schedule_stopped: '峰谷停止' };
   const backendNames = { dsh: 'OpenCode Go DSF', gemini: 'Gemini', 'antigravity-claude': 'Antigravity Claude', claude: 'Claude Code', 'workbuddy-dsf': 'WorkBuddy DSF', hy4: 'HY4' };
   const compactBackendNames = { dsh: 'DSF', 'antigravity-claude': '反重力 Claude', 'workbuddy-dsf': 'WorkBuddy' };
@@ -21,7 +22,8 @@
   };
   const phaseNames = { unrestricted: '无峰谷限制', peak: '峰时', prepeak: '峰前', offpeak: '谷时' };
   const reasonNames = {
-    'calendar-unavailable': '峰谷日历未配置，模式 2 和 3 暂不可用。',
+    'calendar-unavailable': '配置峰谷日历后可启用分时模式。',
+    'gemini-unavailable': '模式 4 需要可用的 Gemini 纯文本执行入口。',
     'workbuddy-unavailable': '谷时按日历用 DSH。峰时需要接入支持本项目权限的 WorkBuddy 执行入口。',
     'hy4-unavailable': 'HY4 预准入回退需要单独授权和配置。'
   };
@@ -340,7 +342,7 @@
   }
   function scheduleValue(schedule) {
     if (schedule?.inherited) return 'inherit';
-    return [1, 2, 3].includes(schedule?.mode) ? String(schedule.mode) : '';
+    return scheduleModes.includes(schedule?.mode) ? String(schedule.mode) : '';
   }
   function renderSchedule(container, schedule, key, name, unavailable = '服务未提供峰谷设置。') {
     if (!schedule) { updateMarkup(container, `<p class="field-note">${escape(unavailable)}</p>`); return; }
@@ -350,9 +352,9 @@
     const modes = Array.isArray(schedule.modes) ? schedule.modes : [];
     const defaultMode = schedules.get('runtime')?.mode;
     const inherited = !global && typeof schedule.inherited === 'boolean'
-      ? `<option value="inherit">继承全局${[1, 2, 3].includes(defaultMode) ? `（模式 ${defaultMode}）` : ''}</option>` : '';
+      ? `<option value="inherit">继承全局${scheduleModes.includes(defaultMode) ? `（模式 ${defaultMode}）` : ''}</option>` : '';
     const placeholder = current ? '' : '<option value="" disabled>当前模式未提供</option>';
-    const options = placeholder + inherited + [1, 2, 3].map(mode => {
+    const options = placeholder + inherited + scheduleModes.map(mode => {
       const info = modes.find(item => Number(item.mode) === mode);
       const disabled = (info?.selectable ?? info?.ready) !== true;
       const suffix = !info ? ' · 状态未提供' : disabled ? ' · 未就绪'
@@ -427,7 +429,7 @@
       const schedule = schedules.get(scope);
       if (!schedule) return null;
       const current = scheduleValue(schedule);
-      const options = [1, 2, 3].map(mode => {
+      const options = scheduleModes.map(mode => {
         const info = schedule.modes?.find(entry => Number(entry.mode) === mode);
         const disabled = (info?.selectable ?? info?.ready) !== true;
         const note = info?.reason && reasonNames[info.reason];
@@ -456,6 +458,7 @@
       action: 'set-sol-coordinator-mode', label: '保存' };
   }
   function globalModeLabel(mode) {
+    if (mode === 4) return '全局 · 峰时 Gemini，谷时 DSF';
     return `全局 · ${mode === 1 ? '无峰谷' : mode === 2 ? '峰时 WorkBuddy' : mode === 3 ? '原峰谷' : '沿用设置'}`;
   }
   function renderSessionControls(row, item) {
@@ -900,7 +903,7 @@
     sessions = new Map(items.map(item => [String(item.id), item]));
     schedules = new Map((Array.isArray(snapshot.schedules) ? snapshot.schedules : []).map(item => [item.scope, item]));
     const globalSchedule = schedules.get('runtime');
-    const globalMode = [1, 2, 3].includes(globalSchedule?.mode) ? globalSchedule.mode : null;
+    const globalMode = scheduleModes.includes(globalSchedule?.mode) ? globalSchedule.mode : null;
     const globalModeText = globalMode ? headerModeNames[globalMode] : '未提供';
     if (refs.headerScheduleMode) refs.headerScheduleMode.textContent = globalModeText;
     refs.headerSettings.dataset.mode = globalMode ? String(globalMode) : '';
@@ -1283,7 +1286,7 @@
     if (action === 'set-schedule') {
       const select = button.parentElement.querySelector('select');
       const mode = select?.value === 'inherit' ? null : Number(select?.value);
-      if ((mode !== null && ![1, 2, 3].includes(mode)) || select?.selectedOptions[0]?.disabled) return;
+      if ((mode !== null && !scheduleModes.includes(mode)) || select?.selectedOptions[0]?.disabled) return;
       if (await command('set-schedule', { scope, mode })) {
         for (const [key, draft] of scheduleSelections) if (draft.scope === scope) scheduleSelections.delete(key);
         render();

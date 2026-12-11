@@ -5,25 +5,33 @@ import fs from 'node:fs';
 const OFFSET=8*60*60*1000;
 const MINUTE=60000;
 const WEEKDAY=new Set([1,2,3,4,5]);
-export const ScheduleMode = Object.freeze({ UNRESTRICTED: 1, WORKBUDDY_AT_PEAK: 2, OFFPEAK_ONLY: 3 });
+export const ScheduleMode = Object.freeze({ UNRESTRICTED: 1, WORKBUDDY_AT_PEAK: 2, OFFPEAK_ONLY: 3, GEMINI_AT_PEAK: 4 });
 
 export function normalizeScheduleMode(value) {
   if (value === false) return ScheduleMode.UNRESTRICTED;
   if (value === true) return ScheduleMode.OFFPEAK_ONLY;
   if (Object.values(ScheduleMode).includes(value)) return value;
-  throw Error('scheduleMode must be 1, 2 or 3.');
+  throw Error('scheduleMode must be 1, 2, 3 or 4.');
 }
 
-export function selectScheduleMode(mode, enabled, fallback = ScheduleMode.UNRESTRICTED) {
+export function selectScheduleMode(mode, enabled, fallback = ScheduleMode.UNRESTRICTED, managed = false) {
   if (enabled !== undefined && typeof enabled !== 'boolean') throw Error('enabled must be a boolean.');
-  if (mode !== undefined && typeof mode !== 'number') throw Error('scheduleMode must be 1, 2 or 3.');
+  if (mode !== undefined && typeof mode !== 'number') throw Error('scheduleMode must be an integer.');
   if (mode !== undefined && enabled !== undefined) throw Error('Supply either a schedule mode or the legacy Boolean.');
-  return normalizeScheduleMode(mode ?? enabled ?? fallback);
+  const selected = normalizeScheduleMode(mode ?? enabled ?? fallback);
+  if (selected === ScheduleMode.GEMINI_AT_PEAK && !managed) throw Error('Mode 4 requires the managed runtime.');
+  return selected;
 }
 
 export const scheduleModeProperty = {
-  type: 'integer', enum: Object.values(ScheduleMode),
+  type: 'integer', enum: [ScheduleMode.UNRESTRICTED, ScheduleMode.WORKBUDDY_AT_PEAK, ScheduleMode.OFFPEAK_ONLY],
   description: 'Mode 1 uses DSH without a calendar. Mode 2 uses DSH in the valley and offers new WorkBuddy DSF work during actual peaks. Mode 3 applies the DSH calendar and permits an explicitly authorized pre-admission HY4 route where configured.'
+};
+
+export const managedScheduleModeProperty = {
+  ...scheduleModeProperty,
+  enum: Object.values(ScheduleMode),
+  description: scheduleModeProperty.description + ' Managed mode 4 selects Gemini during actual peaks and DSH in the valley.'
 };
 
 export function schedulePolicySnapshot(calendar, mode, date) {
@@ -31,6 +39,17 @@ export function schedulePolicySnapshot(calendar, mode, date) {
   let backend = snapshot.accept_new_tasks ? 'dsh' : null;
   if (mode === ScheduleMode.WORKBUDDY_AT_PEAK && snapshot.phase === 'peak') backend = 'workbuddy-dsf';
   return { ...snapshot, mode, new_task_backend: backend };
+}
+
+// DSH admissions keep their calendar gates. Mode 4 optionally admits a
+// separate, strictly text-only provider during an actual peak.
+export function managedScheduleSnapshot(calendar, mode, date) {
+  const snapshot = schedulePolicySnapshot(calendar, mode, date);
+  if (mode !== ScheduleMode.GEMINI_AT_PEAK) return snapshot;
+  if (snapshot.phase === 'peak') {
+    return { ...snapshot, accept_new_tasks: true, new_task_backend: 'gemini', hard_stop_at: null };
+  }
+  return calendar ? snapshot : { ...snapshot, accept_new_tasks: false, new_task_backend: null };
 }
 
 export const OFFPEAK_DEFAULT=Object.freeze({

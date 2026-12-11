@@ -256,6 +256,11 @@ export class ProviderTasks extends EventEmitter {
     }));
   }
 
+  scheduledGeminiAvailable() {
+    const gemini = this.config.gemini;
+    return gemini?.enabled === true && gemini.strictTextOnly === true && fs.existsSync(gemini.executable);
+  }
+
   directory(scope, create = false) {
     validateScope(scope);
     const directory = path.join(this.stateDir, `root-${sha256(scope)}`);
@@ -333,7 +338,7 @@ export class ProviderTasks extends EventEmitter {
   }
 
   start(scope, input, caller, { workspaceRoot = this.workspaceRoot, textWorkspace, allowWrite = this.allowWrite,
-    resolveWorkerSettings, sessionReuse } = {}) {
+    resolveWorkerSettings, sessionReuse, scheduleAtAdmission } = {}) {
     rejectUntilImageProviderVerified(input);
     const directory = this.directory(scope, true);
     const { title: suppliedTitle, model, reasoningEffort, settingsRef, ...request } = input ?? {};
@@ -401,6 +406,7 @@ export class ProviderTasks extends EventEmitter {
       if (currentProof && (!previous || previous.reuse_proof === currentProof)) reuseProof = currentProof;
       record = { schema: 1, fingerprint, scope, execution_identity: identity, authorization_hash: authorizationHash, task_id: taskId,
       idempotency_key: task.idempotencyKey, backend: task.backend, status: 'running', admission_state: 'accepted',
+      ...(scheduleAtAdmission ? { schedule_at_admission: scheduleAtAdmission } : {}),
       ...(title ? { title } : {}),
       ...(usesAntigravity(task.backend) ? { provider: 'google-antigravity', transport: 'agy-cli' } : {}),
       ...(task.acceptAntigravityUsage === true ? { antigravity_usage_consent: true } : {}),

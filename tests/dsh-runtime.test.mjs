@@ -1205,6 +1205,135 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
   assert.deepEqual([newRecord.cwd, newRecord.worker_cwd], [otherWorkspace, textWorkspace]);
   assert.equal((await peer.call('get_pool_status', { context: otherContextRef })).provider_sessions.find(row => row.backend === 'antigravity-claude').name, '新项目文本任务');
   assert.equal(responses.length, 4);
+
+  await t.test('mode 4 admits once through the central MCP and console across exact calendar boundaries', async () => {
+    let clock = Date.parse('2026-12-11T00:47:00Z');
+    daemon.runtime.clock = () => clock;
+    const panel = await desktopLogin(new URL((await legacyClient.call('console')).url));
+    const apply = async (scope, mode) => {
+      const { csrf, revision } = await panel.snapshot();
+      const reply = await panel.post('/api/command', { id: randomUUID(), expected_revision: revision, type: 'set-schedule', scope, mode },
+        { cookie: panel.cookie, 'x-dsh-csrf': csrf });
+      assert.equal(reply.status, 200, await reply.text());
+    };
+    const status = async () => (await peer.call('get_pool_status', { context: otherContextRef })).schedule;
+    const submit = (key, more = {}, method = 'start_pool_task') => peer.call(method, { context: otherContextRef,
+      ...task(otherWorkspace, key, { capability: 'text-only', newSession: true, ...more }) });
+    const observe = key => peer.call('wait_pool_task', { context: otherContextRef, idempotencyKey: key, waitMs: 3000 });
+    async function cli(input) {
+      const child = spawn(process.execPath, [file('../bridges/pool/exec.mjs'), '--config', f.poolFile],
+        { env: { ...process.env, CODEX_HOME: codexHome, CODEX_THREAD_ID: anotherSol }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const closed = once(child, 'close');
+      let output = '', errors = '';
+      child.stdout.setEncoding('utf8').on('data', data => { output += data; });
+      child.stderr.setEncoding('utf8').on('data', data => { errors += data; });
+      child.stdin.end(JSON.stringify(input));
+      const [code] = await closed;
+      assert.equal(code, 0, errors || output);
+      return JSON.parse(output);
+    }
+    const option = (await peer.list()).find(tool => tool.name === 'set_pool_schedule').inputSchema.properties.scheduleMode;
+    assert.deepEqual(option.enum, [1, 2, 3, 4]);
+    await apply('runtime', 4);
+    assert.deepEqual([(await status()).mode, (await status()).inherited, (await status()).new_task_backend], [4, true, 'dsh']);
+    await peer.call('set_pool_schedule', { context: otherContextRef, scheduleMode: 1 });
+    assert.deepEqual([(await status()).mode, (await status()).inherited], [1, false]);
+    await apply(anotherRoot, null);
+    assert.equal((await status()).mode, 4);
+    assert.equal((await cli({ action: 'set-schedule', scheduleMode: 4 })).schedule.inherited, false);
+    assert.equal((await cli({ action: 'status' })).schedule.mode, 4);
+    await apply(anotherRoot, null);
+    const valley = await submit('mode4-valley', { acceptAntigravityUsage: true });
+    assert.deepEqual([valley.backend, valley.schedule_at_admission.phase, valley.executor_settings.reasoning_effort], ['dsh', 'offpeak', 'high']);
+    await eventually(() => f.active.has(valley.task_id));
+    f.active.get(valley.task_id).finish('completed');
+    assert.equal((await observe('mode4-valley')).status, 'completed');
+    clock = Date.parse('2026-12-11T00:50:00Z');
+    assert.equal((await status()).phase, 'prepeak');
+    await assert.rejects(submit('mode4-prepeak', { acceptAntigravityUsage: true }), /calendar blocks/i);
+    clock = Date.parse('2026-12-11T01:00:00Z');
+    assert.deepEqual([(await status()).new_task_backend, (await status()).hard_stop_at], ['gemini', null]);
+    const callsBefore = daemon.runtime.providers.records(daemon.runtime.providers.directory(anotherRoot), anotherRoot).length;
+    await assert.rejects(submit('mode4-provider-no-consent'), /authorized coordinator/i);
+    await assert.rejects(submit('mode4-provider-no-tools', { capability: 'workspace-read', acceptAntigravityUsage: true }), /read-only, text-only/i);
+    await assert.rejects(submit('mode4-provider-no-image', { acceptAntigravityUsage: true, acceptImageAttachments: true,
+      imageAttachments: [{ relativePath: 'sample.png' }] }), /read-only Antigravity session/i);
+    const anotherRootContext = contextFor(anotherRoot);
+    const mode4Hold = 'mode4-dsh-only';
+    await peer.call('hold_dispatch_path', { context: anotherRootContext, holdId: mode4Hold, allowedAgents: ['dsh'] });
+    await assert.rejects(submit('mode4-provider-allowlist', { acceptAntigravityUsage: true }), /does not allow gemini/i);
+    await peer.call('release_dispatch_path', { context: anotherRootContext, holdId: mode4Hold });
+    assert.equal(daemon.runtime.providers.records(daemon.runtime.providers.directory(anotherRoot), anotherRoot).length, callsBefore);
+    const availability = daemon.runtime.providers.scheduledGeminiAvailable;
+    daemon.runtime.providers.scheduledGeminiAvailable = () => false;
+    try {
+      assert.equal((await status()).modes.find(row => row.mode === 4).selectable, false);
+      await assert.rejects(submit('mode4-unavailable-provider', { acceptAntigravityUsage: true }), /configured Gemini strict text profile/i);
+    } finally { daemon.runtime.providers.scheduledGeminiAvailable = availability; }
+    const automatic = { acceptAntigravityUsage: true, prompt: 'fixture:resume' };
+    const peak = await submit('mode4-explicit-dsh', { ...automatic, backend: 'DSH' }, 'run_pool_task');
+    const implicit = await submit('mode4-implicit', automatic, 'run_pool_task');
+    for (const receipt of [peak, implicit]) {
+      assert.deepEqual([receipt.status, receipt.backend, receipt.schedule_at_admission.phase, receipt.returned_model],
+        ['completed', 'gemini', 'peak', geminiModel]);
+      assert.deepEqual(receipt.tool_requests, {});
+    }
+    assert.equal((await submit('mode4-valley', { acceptAntigravityUsage: true })).task_id, valley.task_id);
+    const pinned = await submit('mode4-pinned-claude', { ...automatic, backend: 'Antigravity Claude' }, 'run_pool_task');
+    assert.equal(pinned.backend, 'antigravity-claude');
+    assert.equal(pinned.schedule_at_admission, undefined);
+    const held = { ...automatic, prompt: 'fixture:hold' };
+    const running = await submit('mode4-running-across-boundary', held);
+    assert.equal(running.backend, 'gemini');
+    const continuation = await peer.call('start_pool_task', { context, ...task(f.workspace, 'mode4-old-dsf-continues', {
+      backend: 'DSH', dsfId: dsf.dsf_id, controllerEpoch: dsf.controller_epoch
+    }) });
+    assert.equal(continuation.dsf_id, dsf.dsf_id);
+    await eventually(() => f.active.has(continuation.task_id));
+    f.active.get(continuation.task_id).finish('completed');
+    clock = Date.parse('2026-12-11T04:00:00Z');
+    assert.equal((await status()).phase, 'offpeak');
+    assert.equal((await submit('mode4-running-across-boundary', held)).task_id, running.task_id);
+    fs.writeFileSync(path.join(textWorkspace, `${geminiModel}.release`), '');
+    assert.equal((await observe('mode4-running-across-boundary')).status, 'completed');
+    assert.equal((await submit('mode4-explicit-dsh', { ...automatic, backend: 'DSH' })).task_id, peak.task_id);
+    assert.equal((await submit('mode4-implicit', automatic)).task_id, implicit.task_id);
+
+    await peer.stop();
+    await daemon.close();
+    daemon = await startDaemon({ ...config, workspaceRoot: textWorkspace, central }, { broker: f.broker, worker: f.worker, solBroker, sessionsRoot });
+    daemon.runtime.clock = () => clock;
+    peer = await connect();
+    assert.equal((await status()).mode, 4);
+    assert.equal((await submit('mode4-explicit-dsh', { ...automatic, backend: 'DSH' })).task_id, peak.task_id);
+    const weekend = Date.parse('2026-12-12T02:00:00Z');
+    clock = weekend;
+    assert.equal((await status()).new_task_backend, 'dsh');
+    clock = Date.parse('2026-12-11T06:00:00Z');
+    assert.equal((await status()).new_task_backend, 'gemini');
+    clock = Date.parse('2026-12-11T10:00:00Z');
+    assert.equal((await status()).new_task_backend, 'dsh');
+
+    const protectedMode4 = await mcp(t, file('../bridges/sol/server.mjs'), solFile, { CODEX_HOME: codexHome });
+    await peer.call('set_pool_route', { context: rootContext, backend: 'DSH' });
+    const set = (await protectedMode4.list()).find(tool => tool.name === 'set_sol_schedule').inputSchema.properties.scheduleMode;
+    assert.deepEqual(set.enum, [1, 2, 3, 4]);
+    await protectedMode4.call('set_sol_schedule', { context: solContext, scheduleMode: 4 });
+    clock = Date.parse('2026-12-11T01:00:00Z');
+    assert.equal((await protectedMode4.call('get_sol_schedule', { context: solContext })).new_task_backend, 'gemini');
+    const work = { context: solContext, backend: 'DSH', idempotencyKey: 'api-mode4-peak', goal: 'Read supplied text',
+      acceptance: 'Confirm the original protected child receipt', cwd: f.workspace, permissionMode: 'read-only', capability: 'text-only', acceptSolCharges: true };
+    const count = responses.length;
+    await assert.rejects(protectedMode4.call('start_sol_coordination', work), /authorized coordinator/i);
+    assert.equal(responses.length, count);
+    const completed = await protectedMode4.call('run_sol_coordination', { ...work, acceptAntigravityUsage: true });
+    assert.equal(completed.status, 'completed', completed.message);
+    assert.deepEqual([completed.executor_backend, completed.steps[0].receipt.backend, completed.steps[0].receipt.schedule_at_admission.mode],
+      ['gemini', 'gemini', 4]);
+    assert.equal(completed.steps[0].receipt.dispatch_caller.evidence, 'protected_response');
+    assert.equal(responses.length, count + 2);
+    await protectedMode4.stop();
+  });
   await peer.stop();
 });
 

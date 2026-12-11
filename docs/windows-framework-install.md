@@ -35,7 +35,7 @@
    & (Join-Path $repo 'scripts\build-windows-framework.ps1')
    ```
 
-   构建成功后，`dist` 中会生成 `DSH Console.exe`、`AntigravityQuotaPty.exe` 和 `DshRuntimeTaskHost.exe`。脚本使用固定版本并校验 SHA-256 的 WebView2 SDK。离线时可传 `-WebViewPackage` 指向同版 NuGet 包。保留稳定目录的源码及相邻的 `dist`，从同一目录启动和升级。
+   构建成功后，`dist` 中会生成 `DSH Console.exe`、`AntigravityQuotaPty.exe` 和 `DshRuntimeTaskHost.exe`。脚本使用固定版本并校验 SHA-256 的 WebView2 SDK。离线时可传 `-WebViewPackage` 指向同版 NuGet 包。构建及创建快捷方式时都会核对原生托盘的四份内嵌界面文件与同一源码一致，也可手动运行 `scripts/verify-console-assets.ps1` 复查。保留稳定目录的源码及相邻的 `dist`，从同一目录启动和升级。
 
 2. 准备本机配置。以下使用默认 Codex profile 和只读根池。先从真实 Codex 宿主核对 `$codexProfile`，再从已安装的 DSH 核对 `$dshEntry`。非 npm 全局安装可把 `$dshEntry` 改成实际 JavaScript 入口。运行资料和恢复检查点放在程序、获准项目及 Codex 应用缓存外。脚本使用独占创建，已有配置应改走升级步骤。
 
@@ -163,7 +163,7 @@ $agyArgs = @{
 ## 原位升级和连接资料缺失
 
 1. 用 `probe` 核对原 PID、活动、排队、未知任务和窗口归属。只有获得维护授权且任务状态确认结束后才停原登记任务。保全原配置、可验证的凭据和账本配对、最近保护检查点，以及原 Git 修订。保全副本留在当前用户的私有目录。
-2. 原位升级保持登记指向同一个程序路径、运行时 JSON、状态目录和端口。在已有无窗口宿主的版本中，用 `& "$repo\scripts\stop-runtime-task.ps1" -RuntimeConfig $runtimeConfig -ExpectedPid $原认证PID` 请求优雅退出，可先加 `-VerifyOnly`。若原任务还直接启动旧 Node，核实动作和任务已空闲后，只停止该原计划任务。等待原 PID 退出及任务回到「就绪」。用托盘菜单退出面板，以便重建它的 EXE。核对源码无本地改动，获取目标提交，在同一稳定目录检出并重新运行 `build-windows-framework.ps1`。需要增加 `recovery_dir` 的旧安装沿用真实原账本和原连接文件。
+2. 原位升级保持登记指向同一个程序路径、运行时 JSON、状态目录和端口。在已有无窗口宿主的版本中，用 `& "$repo\scripts\stop-runtime-task.ps1" -RuntimeConfig $runtimeConfig -ExpectedPid $原认证PID` 请求优雅退出，可先加 `-VerifyOnly`。若原任务还直接启动旧 Node，核实动作和任务已空闲后，只停止该原计划任务。等待原 PID 退出及任务回到「就绪」。保存面板里需要保留的编辑，从系统托盘 D 图标选「退出面板」，以便重建它的 EXE。核对源码无本地改动，获取目标提交，在同一稳定目录检出并重新运行 `build-windows-framework.ps1`。需要增加 `recovery_dir` 的旧安装沿用真实原账本和原连接文件。
 3. 以同一配置重跑 `install-runtime.ps1 -RuntimeConfig $runtimeConfig` 和 `install-desktop-launcher.ps1 -RuntimeConfig $runtimeConfig`，打开原 D 启动器并用 `probe` 验证。升级沿用现有账本，不传 `-Initialize`。原计划任务直接运行本目录的旧 Node 时，安装器会在它停止后保留任务身份并升级为无窗口启动。任务动作指向不同的版本化目录时，按该部署已有的受控切换方式处理。传统根池和自定义旧实例按 [原迁移流程](dsh-runtime.md#迁移与切换) 先预览、导入、核对原 ID，再切换入口。
 4. 报 `RUNTIME_RECOVERY_REQUIRED` 时，保留仍监听的服务。确认现有原 `local-client.json` 和 `state.json` 是否成对，或是否存在与该配置匹配且校验有效的 `runtime-checkpoint.json`。有效检查点可补回丢失的工作文件，保留原身份，没有有效配对时保留现有材料并回报。由用户明确决定是否在新安装范围使用新账本。提供方独立回执可用原有项目身份查看，已保全的旧回执应留在原目录。
 5. 更新程序或移动配置后，已载入的 Codex MCP 进程可能继续使用旧连接资料。先在原根对话核实，使用宿主支持的重新加载入口。若宿主只提供全局 MCP 刷新，应等其他聊天的工具调用完成并得到维护授权。新建正常连接时沿用原聊天身份、原任务编号及原后端。
@@ -173,6 +173,7 @@ $agyArgs = @{
 ## 交付给用户的只读验收
 
 - 记录 Git 完整 SHA、目标端口、原调度登记、监听 PID 及 `probe` 的认证结果。确认进程启动和额度读取不会增加可见窗口，重复打开快捷方式只唤回同一个 D 面板。还未启动时，`probe` 会报连接错误，可据此检查计划任务。查看新账本和缓存外检查点是否存在且权限独立，只汇报状态。
+- 用实际桌面快捷方式打开 D 托盘，在顶栏「全局峰谷」和已有会话的「峰谷」中查看「模式 4 · 峰时 Gemini，谷时 DSF」。没有配置严格文本 Gemini 时选项显示未就绪，默认仍是模式 1。验收检查原生窗口及 EXE 内嵌资源。用 `node tests/desktop-tray.windows.mjs --mode4-only` 可在带 WebView 调试器的本机孤立环境验证原生面板保存和读回。 [模式 4 的启用条件](offpeak-schedule.md#模式-4-的设置与提交)
 - 按实际注册运行 `pool/cli.mjs context --config <池配置>` 和 `sol/cli.mjs context --config <Sol 配置>`，让宿主为当前真实对话签发上下文。用其执行 `get_pool_status`、`get_sol_coordinator_mode` 及同范围的 `get_pool_task`。签发值及旧回执正文只在本地使用。用 `codex mcp get` 对照实际入口，检查托盘连接到同一端口。若要在 PowerShell 中解析含中文路径的 CLI JSON，先将 `[Console]::OutputEncoding` 与 `$OutputEncoding` 设置为 UTF-8。
 - `probe` 的 `session_retention` 应显示 `idle_hours: 168`、`interval_ms: 60000` 和 `last_check`。后台启动时检查一次，之后每分钟检查。全部任务确认结束且自末次实际活动满七天的执行会话从面板活动列表移至「已归档」，DSF 释放执行账号绑定。可在已归档页恢复，仍以原任务编号查询。结果待确认或有活动锁的会话会保留；Codex 根聊天和提供方回执也保留。归档计数以实际读数为准。
 - OpenCode Go 显示滚动窗口、本周和本月的已用比例。反重力按官方分组显示剩余比例。以带时间戳的成功在线读取为准。离线测试不会验证目标机账户或登录。

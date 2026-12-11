@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
@@ -14,6 +15,10 @@ namespace AiRule.DshDesktop
             bool probe = Array.IndexOf(args, "--probe") >= 0;
             try
             {
+                if (args.Length == 3 && args[0] == "--probe" && args[1] == "--verify-ui-assets") {
+                    VerifyUiAssets(args[2]);
+                    return 0;
+                }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 bool tray = false, preview = false, startRuntime = false;
@@ -62,6 +67,16 @@ namespace AiRule.DshDesktop
                 if (probe) Console.Error.WriteLine(error.Message);
                 else MessageBox.Show(error.Message, "DSH 运行控制台", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
+            }
+        }
+
+        private static void VerifyUiAssets(string directory)
+        {
+            if (!Path.IsPathRooted(directory)) throw new ArgumentException("Use an absolute UI source directory.");
+            foreach (string name in new[] { "index.html", "styles.css", "connection.js", "app.js" }) {
+                string file = Path.Combine(directory, name);
+                if (!WebViewDependencies.Bytes("ui." + name).SequenceEqual(File.ReadAllBytes(file)))
+                    throw new InvalidDataException("Windows tray UI asset differs: " + name);
             }
         }
 

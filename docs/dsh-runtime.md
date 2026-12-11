@@ -101,8 +101,8 @@ Windows 会记录启动事件标识。新版本机 Job 启动器确认原进程�
 - 后台约每分钟取一次 5 小时、周、月窗口，采集与界面独立。派发与模型调用检查有效快照，失败退避并显示状态。窗口用量和重置来自官方 API。百分比是额度用量，账号卡片另有本机已记录的 token 总量。若上游返回余额扣费，运行时阻止该额度池的后续推理，等用户确认修复并验证凭据。 [OpenCode Go Usage](https://opencode.ai/docs/console/go/#usage-endpoint)
 - 会话累计、当前任务与账号累计分别展示 input、output、cache read/write 和命中率。OpenAI 协议中总输入已计入缓存读取。`usage.opencode.tokens` 中的独立缓存项按官方口径合成总输入。output 已包含 reasoning 时保留原 output；缺失字段显示“未提供”。控制台区分有记录的请求数量与完整用量。 [OpenCode Cost](https://opencode.ai/docs/console/api/inference#cost)
 - 界面管理命令走本机 API。重命名、换绑、账号登记与日程切换没有生成式模型调用。登记的新密钥只提交给固定 Windows Broker，在服务身份下加密。当前可登记的 API 供应商为 OpenCode Go。
-- 在已识别的 DSF 行，从「下次接单」选择模式并点本行「应用」。同一 Codex 根对话内的 DSF 共用设置。选择「继承全局」可以取消对话覆盖。右栏「全局默认峰谷」用于设置默认值，也可按 ID 查找其他已保存的根对话。已受理的任务继续按受理时的模式和后端执行。 [峰谷日历](offpeak-schedule.md)
-- 有有效日历时可保存模式 `2` 和 `3`。模式 `2` 在谷时用 DSH，符合条件的峰时新任务需要已为本项目就绪的 WorkBuddy DSF，否则峰时请求会拒绝。模式 `3` 应用原峰谷日历，HY4 预准入回退可以单独授权和配置。界面标注依赖状态。日历仍约束 DSH 的峰前准入、谷时预算及峰时硬停。 [WorkBuddy 项目入口](workbuddy-project-entry.md)
+- 在「会话」对应行打开「峰谷」，选择模式后点「保存」。同一 Codex 根对话内的执行会话共用设置，选择「继承全局」可取消对话覆盖。顶栏「全局峰谷」用于设置默认值，也可按 ID 查找其他已保存的根对话。已受理任务沿用原后端和受理时的模式。 [峰谷日历](offpeak-schedule.md)
+- 有有效日历时可保存模式 `2` 和 `3`。模式 `2` 的峰时新任务需要就绪的 WorkBuddy DSF。模式 `3` 的 HY4 预准入回退可另行授权和配置。严格文本 Gemini 配置可用时还可选择模式 `4`，它让获准的新纯文本 DSH 任务在实际峰段走 Gemini。日历仍约束谷时 DSF 的峰前准入、任务预算及峰时硬停。 [WorkBuddy 项目入口](workbuddy-project-entry.md)
 - 在正式控制台的「Google Antigravity」点「刷新额度」，通过已登录的官方 CLI 读取已验证分组和窗口。Windows CLI 1.5.22 起使用 `agy usage --json`。读取不启动模型。组内 5 小时、每周额度和记录时间各自保存，未返回或读取失败的数据保留原时间。后台合并同时发生的请求，并在失败后按退避重新读取。登录失效时面板显示登录提示，用户仍可打开官方 CLI 输入 `/usage` 查看原始面板。 [Antigravity 官方额度说明](https://antigravity.google/docs/cli/commands/usage/)
 
 ## Antigravity 项目执行入口

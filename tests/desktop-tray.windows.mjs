@@ -20,17 +20,25 @@ const workspace = path.join(root, 'project'), state = path.join(root, 'state');
 fs.mkdirSync(workspace); fs.mkdirSync(state);
 const runtimePath = path.join(root, 'runtime.json'), pool = path.join(root, 'pool.json');
 const inspectBrowser = !process.argv.includes('--without-inspector');
-const [binary] = process.argv.slice(2).filter(arg => arg !== '--without-inspector');
-const exe = binary ? path.resolve(binary) : file('../dist/DSH Console.exe'), probe = path.join(root, 'probe.exe');
+const mode4Only = process.argv.includes('--mode4-only');
+const [binary] = process.argv.slice(2).filter(arg => !['--without-inspector', '--mode4-only'].includes(arg));
+if (mode4Only && !inspectBrowser) throw Error('Mode 4 requires the isolated native WebView inspector.');
+const candidate = binary ? path.resolve(binary) : file('../dist/DSH Console.exe');
+const panelPackage = path.join(root, 'panel-release');
+const exe = path.join(panelPackage, 'dist', 'DSH Console.exe'), probe = path.join(root, 'probe.exe');
 const key = randomBytes(32).toString('base64url');
 const runtime = new EventEmitter();
 let ticks = 0, geminiState = 'running', archived = true, recoveryEvidence = null;
 const scope = '00000000-0000-4000-8000-000000000001';
+const schedules = new Map([['runtime',1]]);
+const scheduleOptions = [1,2,3,4].map(mode => ({mode, selectable: true, ready: true}));
+const scheduleFor = key => ({scope: key, mode: schedules.get(key) ?? schedules.get('runtime'), modes: scheduleOptions,
+  phase: 'offpeak', ready: true, inherited: key !== 'runtime' && !schedules.has(key)});
 const worker = (id, name, state, backend) => ({ id, name, state, backend, schedule_scope: scope, tasks: [] });
 const archiveFixture = { ...worker('old-dsf', '已结束七天', 'archived', 'dsh'), archive: {
   key: 'dsh:old-dsf', at: '2026-11-08T10:00:00Z', last_activity_at: '2026-11-01T10:00:00Z' } };
 runtime.snapshot = () => ({ revision: ticks, active_count: geminiState === 'running' ? 2 : 1, queued_count: 1, unknown_count: 1,
-  accounts: [], schedules: [], dsfs: [worker('dsf-one', '市场数据', 'running', 'dsh'),
+  accounts: [], schedules: mode4Only ? ['runtime',scope].map(scheduleFor) : [], dsfs: [worker('dsf-one', '市场数据', 'running', 'dsh'),
     worker('dsf-two', '队列', 'wait_quota', 'dsh'), worker('dsf-three', '核对', 'unknown-live', 'dsh'),
     ...(archived ? [] : [worker('old-dsf', '已结束七天', 'idle', 'dsh')])],
   archived_sessions: archived ? [archiveFixture] : [],
@@ -38,6 +46,15 @@ runtime.snapshot = () => ({ revision: ticks, active_count: geminiState === 'runn
   provider_sessions: [{ ...worker('gemini-one', '文字修订', geminiState, 'gemini'), kind: 'provider', model: 'Neon',
     tasks: [{ title: '交叉校读', id: 'proof-task' }] }, { ...worker('claude-one', '图表', 'idle', 'antigravity-claude'), kind: 'provider' }] });
 runtime.command = command => {
+  if (mode4Only) {
+    assert.equal(command.type, 'set-schedule');
+    assert.equal(command.mode, 4);
+    assert.ok(['runtime',scope].includes(command.scope));
+    assert.equal(schedules.get(command.scope) ?? null, command.scope === 'runtime' ? 1 : null);
+    schedules.set(command.scope, command.mode);
+    ticks++;
+    return { command_id: command.id };
+  }
   assert.equal(command.type, 'restore-session');
   assert.equal(command.session_key, 'dsh:old-dsf');
   assert.ok(archived);
@@ -123,6 +140,40 @@ async function checkFilters(port) {
   const click = name => evaluate("document.querySelector('[data-session-state="+name+"]').click()");
   const value = (id,text,event) => evaluate("(()=>{const e=document.getElementById("+JSON.stringify(id)+");e.value="+JSON.stringify(text)+";e.dispatchEvent(new Event("+JSON.stringify(event)+"));})()");
   try {
+    if (mode4Only) {
+      await evaluate("document.getElementById('header-settings').click()");
+      const option = await evaluate(`document.querySelector('#default-schedule option[value="4"]')?.textContent`);
+      assert.equal(option, '模式 4 · 峰时 Gemini，谷时 DSF');
+      await evaluate(`(() => {
+        const select = document.querySelector('#default-schedule select');
+        select.value = '4';
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('#default-schedule [data-action="set-schedule"]').click();
+      })()`);
+      await until('isolated native global save', () => schedules.get('runtime') === 4);
+      const globalDeadline = Date.now() + 5000;
+      while (Date.now() < globalDeadline && await evaluate("document.getElementById('header-settings').dataset.mode") !== '4') await delay(80);
+      assert.equal(await evaluate("document.getElementById('header-schedule-mode').textContent"), '峰时 Gemini');
+      await evaluate("document.getElementById('close-schedule').click()");
+      await evaluate(`(() => {
+        const row = document.querySelector('[data-session="dsf-one"]');
+        const more = row.querySelector('[data-row-more]');
+        if (!more.hidden) more.click();
+        row.querySelector('[data-setting="schedule"]').click();
+      })()`);
+      const conversationOption = await evaluate(`document.querySelector('#setting-popover input[value="4"]')?.parentElement.textContent`);
+      assert.equal(conversationOption, option);
+      await evaluate(`(() => {
+        document.querySelector('#setting-popover input[value="4"]').click();
+        document.querySelector('#setting-popover [data-editor-apply]').click();
+      })()`);
+      await until('isolated native chat save', () => schedules.get(scope) === 4);
+      const chatDeadline = Date.now() + 5000;
+      const label = "[data-session=\"dsf-one\"] [data-setting=\"schedule\"]";
+      while (Date.now() < chatDeadline && !(await evaluate(`document.querySelector(${JSON.stringify(label)}).getAttribute('aria-label')`))?.includes('模式 4')) await delay(80);
+      assert.match(await evaluate(`document.querySelector(${JSON.stringify(label)}).getAttribute('aria-label')`), /模式 4/);
+      return;
+    }
     assert.equal((await evaluate(visible)).length,5);
     await click('waiting'); assert.deepEqual(await evaluate(visible),['dsf-two']);
     await click('attention'); assert.deepEqual(await evaluate(visible),['dsf-three']);
@@ -298,7 +349,10 @@ async function nativeRecovery(port) {
     if (socket.readyState === WebSocket.OPEN) socket.close();
   }
 }
-try {
+async function exerciseTray() {
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  fs.copyFileSync(candidate, exe);
+  fs.cpSync(file('../bridges'), path.join(panelPackage, 'bridges'), { recursive: true });
   const compiler = path.join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
   execFileSync(compiler,['/nologo','/codepage:65001','/out:'+probe,file('desktop-window-probe.cs')],{windowsHide:true});
   if (inspectBrowser) {
@@ -314,6 +368,13 @@ try {
   primary=launch(['--tray','--config',runtimePath]);primaryExit=once(primary,'exit');
   await until('hidden panel login',()=>log.exchanges===1 && log.streams===1,35000);
   const [initial]=windows();assert.ok(initial);firstHandle=initial[0];assert.equal(initial[1],0);
+  if (mode4Only) {
+    await checkFilters(port);
+    assert.equal(log.mutations, 2);
+    assert.equal(windows()[0][1], 0);
+    console.log(JSON.stringify({ realWinFormsWebView: true, isolated: true, hidden: true, globalMode4Save: true, conversationMode4Save: true, commands: log.mutations }));
+    return;
+  }
   await again();
   await until('first open restores on a monitor',visibleOnMonitor);
   await Promise.all([again(),again(),again()]);
@@ -356,6 +417,9 @@ try {
     recoveredOffscreenBounds:true,restoredMinimizedBounds:true,expiredSessionRenewed:true,recoveredAfterOutage:true,sameWindow:true,simulationKeptRunning:true,
     explicitExitKeptRuntime:true,filtersSearchAndLiveCounts:inspectBrowser,archivedViewAndRestore:inspectBrowser,
     nativeRecovery:recoveryEvidence,...log}));
+}
+try {
+  await exerciseTray();
 } finally {
   clearInterval(pulse);
   if(primary?.exitCode===null){

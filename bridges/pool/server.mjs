@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadPoolConfig, PoolService } from './service.mjs';
 import { resolveContext } from './context.mjs';
-import { loadSchedule, scheduleModeProperty, selectScheduleMode } from '../dsh/schedule.mjs';
+import { loadSchedule, managedScheduleModeProperty, scheduleModeProperty, selectScheduleMode } from '../dsh/schedule.mjs';
 import { DSH_SCOPE_DESCRIPTION, PreAdmissionRejection, RoutingConflictError } from '../dsh/routing.mjs';
 import { redact } from '../dsh/core.mjs';
 import { workBuddyDispatchTools, WORKBUDDY_FAILURE } from '../workbuddy/dispatch.mjs';
@@ -51,6 +51,7 @@ const taskProperties = {
   cwd: { type: 'string' },
   idempotencyKey: { type: 'string' },
   timeoutMs: DSH_TIMEOUT_MS,
+  scheduleMode: { ...managedScheduleModeProperty, description: 'Override the calendar mode for this managed DSH request only. Does not change the conversation preference.' },
   permissionMode: { type: 'string', enum: ['read-only', 'workspace-write'], description: 'Ordinary DSH work defaults to workspace-write when locally permitted. Set read-only to restrict a task.' },
   capability: { type: 'string', enum: ['default', 'text-only', 'workspace-read', 'workspace-write'], default: 'default' },
   authorizationNote: { type: 'string', maxLength: 2000 },
@@ -129,7 +130,7 @@ const tools = [
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['context'],
       oneOf: [{ required: ['enabled'] }, { required: ['scheduleMode'] }],
-      properties: { context: contextProperty, enabled: { type: 'boolean' }, scheduleMode: scheduleModeProperty }
+      properties: { context: contextProperty, enabled: { type: 'boolean' }, scheduleMode: managedScheduleModeProperty }
     },
     annotations: { readOnlyHint: false }
   },
@@ -212,6 +213,12 @@ export async function startPoolServer({
   const service = new PoolService({ config, schedule: selectedSchedule, allowWriteCli: allowWrite, clock, sessionsRoot });
   const runtimeConnection = config.runtime_config ? new AbortController() : null;
   const runtime = runtimeConnection ? new RuntimeClient(config.runtime_config, { signal: runtimeConnection.signal }) : null;
+  const advertisedTools = runtime ? tools : tools.filter(tool => !tool.name.endsWith('_sol_coordinator_mode')).map(tool => {
+    const { scheduleMode, ...properties } = tool.inputSchema.properties;
+    if (!scheduleMode) return tool;
+    if (tool.name === 'set_pool_schedule') properties.scheduleMode = scheduleModeProperty;
+    return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+  });
   if (runtime?.config.sol && !runtime.config.sol.managedSourceSelection) service.paths.legacyStateDir = runtime.config.sol.stateDir;
   let initialized = false, shuttingDown = false, input = '';
   const inFlight = new Map();
@@ -223,7 +230,7 @@ export async function startPoolServer({
 
   async function call(name, args, requestId) {
     if (shuttingDown) throw Error('pool server is shutting down; no new work is admitted');
-    const tool = tools.find(item => item.name === name);
+    const tool = advertisedTools.find(item => item.name === name);
     if (!tool) throw Error(`Unknown tool: ${name}`);
     validateArgs(tool, args);
     const admission = ['start_pool_task', 'run_pool_task', 'claim_workbuddy_dsf_dispatch', 'set_pool_route', 'set_sol_coordinator_mode', 'set_executor_settings'].includes(name);
@@ -271,7 +278,7 @@ export async function startPoolServer({
     }
     if (name === 'set_pool_schedule') {
       if (args.scheduleMode === undefined && args.enabled === undefined) throw Error('scheduleMode or enabled is required.');
-      const mode = selectScheduleMode(args.scheduleMode, args.enabled);
+      const mode = selectScheduleMode(args.scheduleMode, args.enabled, undefined, Boolean(runtime));
       return runtime ? runtime.call('setSchedule', identity, { mode }) : service.setSchedule(rootId, mode);
     }
     if (name === 'transfer_pool_controller') {
@@ -334,6 +341,7 @@ export async function startPoolServer({
       if (!plan.executor) throw new DispatchPathError('DISPATCH_PATH_AGENT_DENIED', `This call path terminates at ${choice.stopAt}. The root pool does not launch a child.`);
       if (LOCAL_PROVIDERS.includes(plan.executor.backend)) {
         caller = authorizeDispatchCaller(choice, context);
+        if (task.scheduleMode !== undefined) throw Error('A per-task schedule applies to the managed DSH entry.');
         if (task.dsfId !== undefined || task.controllerEpoch !== undefined || task.workBuddyContinuationKey !== undefined) {
           throw new DispatchPathError('DISPATCH_PROVIDER_SESSION', 'Local CLI workers resume only with their own sessionId.');
         }
@@ -354,6 +362,7 @@ export async function startPoolServer({
       // Terra and an explicitly selected WorkBuddy backend are handed to the
       // host's real entries; they are never silently run as DSH.
       if (plan.layer === 'specialist' || (plan.executor.backend !== 'dsh' && !(runtime && plan.executor.backend === 'workbuddy-dsf'))) {
+        if (task.scheduleMode !== undefined) throw Error('A per-task schedule applies to the managed DSH entry.');
         const selected = task.coordinatorMode === undefined && route?.coordinator_mode === 'api'
           ? coordinatorEntry(resolveDispatch({ source: 'api', ...choice, purpose, backend }), route.coordinator_server_name) : plan;
         return hostHandoff(selected);
@@ -361,13 +370,21 @@ export async function startPoolServer({
       caller = authorizeDispatchCaller(choice, context);
       if (runtime && plan.executor.backend === 'workbuddy-dsf') task.requestedBackend = 'workbuddy-dsf';
     }
-    if (task.acceptAntigravityUsage !== undefined) throw Error('acceptAntigravityUsage applies only to an Antigravity task.');
+    if (task.acceptAntigravityUsage !== undefined && (!runtime || task.requestedBackend)) {
+      throw Error('acceptAntigravityUsage applies only to an Antigravity task or managed mode 4.');
+    }
     if (runtime) {
       let result = await runtime.call('submit', identity, { ...task, ...override });
-      if (name === 'start_pool_task' || result.replayed) return result;
+      if (name === 'start_pool_task' || result.replayed || result.deduplicated) return result;
+      const scheduledGemini = result.backend === 'gemini';
+      const handle = { idempotencyKey: task.idempotencyKey, taskId: result.task_id };
+      const observe = (action, input) => scheduledGemini
+        ? runtime.call('provider', identity, { action, input })
+        : runtime.call(action, identity, input);
+      if (scheduledGemini) inFlight.set(requestId, { cancel: () => observe('cancel', handle) });
       const deadline = Date.now() + (task.timeoutMs ?? DSH_TIMEOUT_MS.default) + 5000;
       while ((LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline && !shuttingDown) {
-        result = await runtime.call('wait', identity, { taskId: result.task_id, waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) });
+        result = await observe('wait', { ...handle, waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) });
       }
       return result;
     }
@@ -420,7 +437,7 @@ export async function startPoolServer({
     if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
     if (!initialized) return sendError(id, -32002, 'Initialize the MCP connection first.');
     if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: {
-      tools: runtime ? tools : tools.filter(tool => !tool.name.endsWith('_sol_coordinator_mode'))
+      tools: advertisedTools
     } });
     if (method !== 'tools/call') return sendError(id, -32601, 'Method not supported.');
     try {

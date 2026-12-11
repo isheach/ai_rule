@@ -2,7 +2,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redact } from '../dsh/core.mjs';
 import { DSH_SCOPE_DESCRIPTION } from '../dsh/routing.mjs';
-import { scheduleModeProperty } from '../dsh/schedule.mjs';
+import { managedScheduleModeProperty, scheduleModeProperty } from '../dsh/schedule.mjs';
 import { resolveContext } from '../pool/context.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, preferRun, validateWaitMs, waitForExisting } from '../task-lifecycle.mjs';
 import { COORDINATOR_MODES, EXECUTION_BACKENDS, EXECUTION_PERMISSIONS, loadSolConfig, object, discardLegacyEnvironment, SERVICE } from './config.mjs';
@@ -83,6 +83,9 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
   const responses = new ResponsesClient({ config, callBroker });
   const service = new SolService({ config, responses, clock, dispatch });
   const runtime = config.pool.runtime_config ? new RuntimeClient(config.pool.runtime_config) : null;
+  const tools = runtime ? TOOLS.map(item => item.name === 'set_sol_schedule' ? {
+    ...item, inputSchema: { ...item.inputSchema, properties: { ...item.inputSchema.properties, scheduleMode: managedScheduleModeProperty } }
+  } : item) : TOOLS;
   const nativeSessions = sessionsRoot ?? runtime?.config.central?.sessionsRoot;
   const managedPreferences = config.managedSourceSelection;
   const runs = new Map();
@@ -95,7 +98,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
 
   async function call(name, args, id) {
     if (closing) throw Error('The coordinator is shutting down.');
-    const selected = TOOLS.find(tool => tool.name === name);
+    const selected = tools.find(tool => tool.name === name);
     if (!selected) throw Error('Unknown Sol coordinator tool.');
     validate(selected, args);
     const inspectCaller = ['start_sol_coordination', 'run_sol_coordination', 'set_executor_settings'].includes(name);
@@ -202,7 +205,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     }
     if (method === 'ping') return reply(id, {});
     if (!initialized) return error(id, -32002, 'Initialize the MCP connection first.');
-    if (method === 'tools/list') return reply(id, { tools: TOOLS });
+    if (method === 'tools/list') return reply(id, { tools });
     if (method !== 'tools/call') return error(id, -32601, 'Unsupported MCP method.');
     try {
       const result = await call(params.name, params.arguments ?? {}, id);

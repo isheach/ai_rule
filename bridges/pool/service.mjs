@@ -714,6 +714,7 @@ export class PoolService {
   }
 
   setSchedule(rootId, mode) {
+    if (mode === ScheduleMode.GEMINI_AT_PEAK) throw Error('Mode 4 requires the managed runtime.');
     this.pool.setSchedule(rootId, mode);
     const root = this.roots.get(rootId);
     if (root) for (const { manager } of root.workers.values()) manager.refreshSchedule();

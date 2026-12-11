@@ -42,6 +42,7 @@ try {
     }
     & $compiler @options
     if ($LASTEXITCODE) { throw 'The Windows tray console did not build.' }
+    & (Join-Path $PSScriptRoot 'verify-console-assets.ps1') -ConsoleExecutable $tempExe
     [IO.File]::Copy($tempExe,$exe,$true)
     Write-Output $exe
 } finally {

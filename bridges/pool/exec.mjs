@@ -31,17 +31,26 @@ try {
   let input;
   try { input = JSON.parse(raw); } catch { fail('request JSON invalid'); }
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('request must be an object');
-  if (!['run', 'get', 'wait', 'cancel', 'set-schedule'].includes(input.action)) fail('action must be run/get/wait/cancel/set-schedule');
+  if (!['run', 'get', 'wait', 'cancel', 'status', 'set-schedule'].includes(input.action)) fail('action must be run/get/wait/cancel/status/set-schedule');
   const runtime = config.runtime_config ? new RuntimeClient(config.runtime_config) : null;
   const actor = { scope: resolved.rootChatId, session_id: resolved.childId, source: 'subscription', allow_write: !argv.includes('--read-only') && config.allow_write };
+  if (runtime) actor.context_ref = issueContext({ config }).context_ref;
   if (!runtime) service = new PoolService({ config, schedule: loadSchedule(config.schedule_config),
     allowWriteCli: actor.allow_write, clock: () => new Date() });
   const locator = input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : { taskId: input.taskId };
   if (runtime && input.dsfId) locator.dsfId = input.dsfId;
   if (runtime && input.controllerEpoch !== undefined) locator.controllerEpoch = input.controllerEpoch;
-  if (input.action !== 'set-schedule' && !locator.idempotencyKey && !locator.taskId) fail('idempotencyKey or taskId required');
+  if (!['status', 'set-schedule'].includes(input.action) && !locator.idempotencyKey && !locator.taskId) fail('idempotencyKey or taskId required');
+  const observe = async (action, query, backend) => {
+    if (backend !== 'gemini') {
+      try { return await runtime.call(action, actor, query); }
+      catch (error) { if (backend || error.code !== 'TASK_NOT_FOUND') throw error; }
+    }
+    return runtime.call('provider', actor, { action, input: query });
+  };
   let result;
   if (input.action === 'run') {
+    if (input.backend !== undefined && input.backend !== 'DSH') fail('Use the pooled MCP to explicitly choose another backend.');
     const task = {
       prompt: input.prompt, cwd: input.cwd, idempotencyKey: input.idempotencyKey,
       timeoutMs: input.timeoutMs ?? DSH_TIMEOUT_MS.default,
@@ -54,29 +63,36 @@ try {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.workBuddyContinuationKey !== undefined ? { workBuddyContinuationKey: input.workBuddyContinuationKey } : {})
     };
-    const reference = issueContext({ config }).context_ref;
     if (!runtime) {
+      if (input.scheduleMode !== undefined || input.acceptAntigravityUsage !== undefined) fail('Use the managed runtime for per-task scheduling and Antigravity consent.');
+      const reference = issueContext({ config }).context_ref;
       const context = resolveContext({ config, reference, inspectCaller: true });
       const choice = service.paths.resolve(context.rootId, {}, context.childId);
       result = await service.run(resolved.rootChatId, task, null, choice, authorizeDispatchCaller(choice, context));
     } else {
-      actor.context_ref = reference;
+      for (const key of ['scheduleMode', 'acceptAntigravityUsage', 'title', 'dsfId', 'controllerEpoch',
+        'model', 'reasoningEffort', 'settingsRef', 'newSession']) {
+        if (input[key] !== undefined) task[key] = input[key];
+      }
+      if (input.imageAttachments !== undefined || input.acceptImageAttachments !== undefined) fail('Use the dedicated MCP image route for explicitly approved images.');
       result = await runtime.call('submit', actor, task);
       const deadline = Date.now() + task.timeoutMs + 5000;
-      while ((LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline) {
-        result = await runtime.call('wait', actor, { taskId: result.task_id, waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) });
+      while (!result.replayed && (LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline) {
+        result = await observe('wait', { taskId: result.task_id, waitMs: Math.min(WAIT_MS.maximum, Math.max(0, deadline - Date.now())) }, result.backend);
       }
     }
+  } else if (input.action === 'status') {
+    result = runtime ? await runtime.call('status', actor, null) : service.status(resolved.rootChatId);
   } else if (input.action === 'set-schedule') {
     if (input.scheduleMode === undefined && input.enabled === undefined) fail('scheduleMode or enabled is required');
-    const mode = selectScheduleMode(input.scheduleMode, input.enabled);
+    const mode = selectScheduleMode(input.scheduleMode, input.enabled, undefined, Boolean(runtime));
     result = runtime ? await runtime.call('setSchedule', actor, { mode }) : service.setSchedule(resolved.rootChatId, mode);
   } else if (input.action === 'get') {
-    result = runtime ? await runtime.call('get', actor, locator) : service.get(resolved.rootChatId, locator);
+    result = runtime ? await observe('get', locator) : service.get(resolved.rootChatId, locator);
   } else if (input.action === 'wait') {
-    result = runtime ? await runtime.call('wait', actor, { ...locator, waitMs: input.waitMs }) : await service.wait(resolved.rootChatId, locator, input.waitMs ?? undefined);
+    result = runtime ? await observe('wait', { ...locator, waitMs: input.waitMs }) : await service.wait(resolved.rootChatId, locator, input.waitMs ?? undefined);
   } else {
-    result = runtime ? await runtime.call('cancel', actor, locator) : await service.cancel(resolved.rootChatId, locator);
+    result = runtime ? await observe('cancel', locator) : await service.cancel(resolved.rootChatId, locator);
   }
   const receipt = result.receipt ?? null;
   process.stdout.write(JSON.stringify({
@@ -84,13 +100,15 @@ try {
     ...(result.dsf_id ? { dsf_id: result.dsf_id, controller_epoch: result.controller_epoch,
       admitted_controller_epoch: result.admitted_controller_epoch } : {}),
     ...(result.dispatch_caller ? { dispatch_caller: result.dispatch_caller } : {}),
-    receipt_path: receipt?.receipt_path ?? null, answer: receipt?.answer ?? result.workbuddy_dispatch?.answer ?? null,
+    receipt_path: receipt?.receipt_path ?? null, answer: receipt?.answer ?? result.answer ?? result.workbuddy_dispatch?.answer ?? null,
+    ...(result.schedule_at_admission ? { schedule_at_admission: result.schedule_at_admission } : {}),
     ...(result.workbuddy_dispatch ? { admission_state: result.admission_state, workbuddy_dispatch: result.workbuddy_dispatch } : {}),
-    ...(input.action === 'set-schedule' ? { schedule: result.schedule } : {})
+    ...(['status', 'set-schedule'].includes(input.action) ? { schedule: result.schedule } : {})
   }) + '\n');
   await service?.close();
-  process.exit(input.action === 'run' && result.status !== 'completed' ? 2 : 0);
+  process.exitCode = input.action === 'run' && result.status !== 'completed' ? 2 : 0;
 } catch (error) {
   try { await service?.close(); } catch {}
-  fail(error.message);
+  console.error(JSON.stringify({ error: redact(error.message), ...(error.code ? { error_code: error.code } : {}) }));
+  process.exitCode = 1;
 }

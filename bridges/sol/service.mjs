@@ -446,9 +446,16 @@ export class SolService {
       error_code: 'WORKBUDDY_NOT_CONFIGURED', message: 'The local authorized WorkBuddy DSF adapter is unavailable.' };
     if (this.active.size >= 3) throw Error('This sol-coordinator process is already coordinating three tasks.');
     const schedule = handoff.backend === 'DSH' ? this.schedule(rootId) : null;
+    const scheduledGemini = !selfOnly && schedule && input.dsfId === undefined && input.sessionId === undefined
+      ? this.runtime?.peakGeminiSchedule(schedule.mode) : null;
+    let executorPlan = plan;
+    if (scheduledGemini) {
+      this.runtime.assertScheduledGemini(handoff, choice);
+      executorPlan = coordinatorEntry(resolveDispatch({ source, purpose, backend: 'Gemini', ...choice }), this.config.mcpServerName);
+    }
     const frozenSettings = {};
     if (this.config.managedSourceSelection && this.runtime?.workerSettings) {
-      const executor = plan?.executor?.backend;
+      const executor = executorPlan?.executor?.backend;
       if (executor === 'dsh') {
         const existing = input.dsfId && this.runtime.state.dsfs[input.dsfId];
         const original = existing ? existing.executor_settings ?? { model: ROUTE.model, reasoning_effort: ROUTE.reasoningEffort } : undefined;
@@ -464,9 +471,11 @@ export class SolService {
       schema: 1, root_id: rootId, idempotency_key: key, task_id: crypto.randomUUID(), fingerprint: hash,
       ...(Object.keys(frozenSettings).length ? { worker_settings: frozenSettings } : {}),
       coordinator_mode: CoordinatorMode.API, requested_backend: handoff.backend, executor_backend: null, schedule_at_start: schedule?.mode ?? null,
+      ...(scheduledGemini ? { schedule_at_admission: scheduledGemini } : {}),
       dispatch_path: choice,
       purpose, model: this.config.openai.model, reasoning_effort: this.config.openai.reasoning_effort, permission_mode: handoff.permissionMode,
-      dispatch: plan ? { source: plan.source, layer: plan.layer, coordinator: plan.coordinator, executor: withExecutorSettings(plan, frozenSettings).executor } : null,
+      dispatch: executorPlan ? { source: executorPlan.source, layer: executorPlan.layer, coordinator: executorPlan.coordinator,
+        executor: withExecutorSettings(executorPlan, frozenSettings).executor } : null,
       status: 'running', phase: 'planning', started_at: now(), finished_at: null, timeout_ms: timeoutMs,
       responses: [], steps: [], peer_results: [], usage: safeUsage([]), usage_unknown: false, api_in_flight: false, token_threshold_exceeded: false
     };
@@ -759,7 +768,8 @@ export class SolService {
 
   async _delegate(active, call) {
     const { rootId, handoff, record, signal, deadline } = active;
-    const backend = { DSH: 'dsh', 'WorkBuddy DSF': 'workbuddy-dsf', Gemini: 'gemini', Claude: 'claude', 'Antigravity Claude': 'antigravity-claude' }[handoff.backend];
+    const backend = record.schedule_at_admission ? 'gemini'
+      : { DSH: 'dsh', 'WorkBuddy DSF': 'workbuddy-dsf', Gemini: 'gemini', Claude: 'claude', 'Antigravity Claude': 'antigravity-claude' }[handoff.backend];
     assertAgentAllowed(active.choice, backend);
     object(call.args, ['plan', 'instructions'], 'delegate_work arguments');
     const plan = boundedText(call.args.plan, true, 4000, 'plan');
@@ -865,7 +875,7 @@ export class SolService {
     const frozen = (active.parent?.record.worker_settings ?? record.worker_settings)?.[backend];
     const source = active.parent?.record.coordinator_mode ?? record.coordinator_mode ?? identity?.source;
     const submitted = this.runtime?.startProvider && identity
-      ? this.runtime.startProvider(identity, request, caller, frozen, source)
+      ? this.runtime.startProvider(identity, request, caller, frozen, source, record.schedule_at_admission)
       : this.providers.start(rootId, request, caller);
     const query = { idempotencyKey: task.idempotencyKey, taskId: submitted.task_id };
     step.executed_via = { service: 'ProviderTasks', method: 'start', backend, task_id: submitted.task_id };

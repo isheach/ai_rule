@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { discoverDsh, redact, ROUTE, TaskManager } from '../dsh/core.mjs';
 import { resolveSettings } from '../model-settings.mjs';
 import { AdmissionCode, PreAdmissionRejection, RoutingCoordinator } from '../dsh/routing.mjs';
+import { ScheduleMode } from '../dsh/schedule.mjs';
 import { loadManifest } from '../hy4/manifest.mjs';
 import { Hy4AcpManager } from '../hy4/acp.mjs';
 import { WorkBuddyConnection } from '../sol/workbuddy.mjs';
@@ -228,8 +229,9 @@ export class RuntimeWorker {
     let manager;
     let stop;
     try {
+      const mode = task.schedule_mode === ScheduleMode.GEMINI_AT_PEAK ? ScheduleMode.OFFPEAK_ONLY : task.schedule_mode;
       manager = new TaskManager({ cli, runtime, instance: instanceFor(dsf.id), allowWrite: this.config.pool.allow_write,
-        schedule: this.config.calendar, scheduleModeForRoot: () => task.schedule_mode,
+        schedule: this.config.calendar, scheduleModeForRoot: () => mode,
         onState: (state, receipt) => {
           // The child was already spawned. If persisting this projection fails,
           // the durable reservation stays pinned until the confirmed close.
@@ -238,7 +240,7 @@ export class RuntimeWorker {
       const { capability, writes, writeScopes, commands, workBuddyContinuationKey, ...input } = task.input;
       const note = !dsf.harness_session_id && dsf.checkpoint?.kind === 'legacy_receipt' && dsf.checkpoint.note;
       if (note) input.prompt = `[Local checkpoint from the legacy receipt. Review existing workspace evidence.]\n${note.slice(0, 3000)}\n\n${input.prompt}`.slice(0, 59000);
-      const started = await manager.start({ ...input, idempotencyKey: task.id, scheduleMode: task.schedule_mode,
+      const started = await manager.start({ ...input, idempotencyKey: task.id, scheduleMode: mode,
         ...(dsf.harness_session_id ? { sessionId: dsf.harness_session_id } : {}) },
       { writes, writeScopes, commands, managedRun: { task_id: task.id, run_epoch: task.run_epoch } });
       if (!started?.task_id) throw rejected(AdmissionCode.SCHEDULE_GATE);
