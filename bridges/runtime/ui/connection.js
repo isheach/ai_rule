@@ -1,11 +1,12 @@
-// Keeps one live stream per panel. Only session exchange and read operations are retried.
+// Use finite authenticated snapshots so long-lived panels never build up a streaming response.
 (() => {
   'use strict';
   window.createConsoleConnection = function ({ accept, status, host, initialTicket, fetcher = window.fetch.bind(window),
-    newStream = () => new EventSource('/api/events'), timers = window, clock = Date.now }) {
+    timers = window, hidden = () => Boolean(window.document?.hidden) }) {
     const bodyTimeout = 7000, ticketTimeout = 13000;
-    let running = false, reading = false, wake = false, locked = false, timer = null, stream = null;
-    let generation = 0, syncSeq = 0, activeSync = 0, failures = 0, streamFailures = 0, streamAfter = 0, streamReady = false;
+    const visibleInterval = 5000, hiddenInterval = 60000;
+    let running = false, reading = false, wake = false, locked = false, timer = null;
+    let generation = 0, syncSeq = 0, activeSync = 0, failures = 0;
     let pendingTicket = null, ticket = initialTicket;
     let lastState = 'offline', lastRevision = -1, lastCsrf = null;
 
@@ -42,45 +43,19 @@
       })();
       return deadline(work, bodyTimeout, controller);
     }
-    function dropStream() {
-      const old = stream; stream = null; streamReady = false;
-      if (old) { old.onopen = old.onerror = null; old.close(); }
-    }
     function acceptValidated(data) {
-      if (!data || typeof data !== 'object' || !Number.isSafeInteger(data.revision)) return false;
-      const csrf = typeof data.csrf === 'string' && data.csrf ? data.csrf : null;
-      const newSession = Boolean(csrf && csrf !== lastCsrf);
+      const { csrf, revision } = data;
+      const newSession = csrf !== lastCsrf;
       // A late response from the previous attempt must not replace a newer
       // snapshot. A fresh authenticated session may legitimately reset versions.
-      if (!newSession && lastRevision >= 0 && data.revision < lastRevision) return false;
+      if (!newSession && lastRevision >= 0 && revision < lastRevision) return false;
       accept(data);
-      if (csrf) lastCsrf = csrf;
-      lastRevision = data.revision;
+      lastCsrf = csrf;
+      lastRevision = revision;
       // Only an authenticated snapshot (one carrying the session CSRF value)
       // is proof for the native layer that local data reached the document.
-      emit('data:' + (csrf ? 'auth' : 'stream') + ':' + data.revision);
+      emit('data:auth:' + revision);
       return true;
-    }
-    function connectStream() {
-      if (stream || clock() < streamAfter) return;
-      const current = newStream();
-      stream = current;
-      current.onopen = () => {
-        if (stream !== current) return;
-        streamReady = true; streamFailures = 0; report('live');
-      };
-      current.addEventListener('snapshot', event => {
-        if (stream !== current) return;
-        try {
-          const data = JSON.parse(event.data);
-          acceptValidated(data);
-        } catch { current.onerror(); }
-      });
-      current.onerror = () => {
-        if (stream !== current) return;
-        dropStream(); streamAfter = clock() + pause(streamFailures++);
-        report('checking'); refresh();
-      };
     }
     function requestTicket() {
       if (!host) return Promise.resolve(null);
@@ -119,7 +94,6 @@
         let result = await fetchBody('/api/snapshot', {}, true);
         if (!running || attempt !== activeSync || current !== generation) return;
         if (result.response.status === 401) {
-          dropStream();
           if (!host) { locked = true; report('locked'); return; }
           report('renewing');
           const credential = await requestTicket();
@@ -130,15 +104,15 @@
         if (!running || attempt !== activeSync || current !== generation) return;
         if (!result.response.ok) throw Error('Snapshot unavailable');
         const data = result.data;
-        if (!Number.isSafeInteger(data?.revision) || !data.csrf) throw Error('Invalid snapshot');
+        if (!Number.isSafeInteger(data?.revision) || typeof data.csrf !== 'string' || !data.csrf) throw Error('Invalid snapshot');
         const fresh = acceptValidated(data);
         failures = 0;
-        connectStream();
-        if (fresh || (lastState !== 'live' && lastState !== 'polling')) report(streamReady ? 'live' : 'polling');
-        later(streamReady ? 30000 : 5000);
+        if (fresh || lastState !== 'polling') report('polling');
+        // Avoid downloading a large task history every few seconds while minimized.
+        // The native restore and browser visibility handlers both call refresh().
+        later(hidden() ? hiddenInterval : visibleInterval);
       } catch (error) {
         if (!running || attempt !== activeSync || current !== generation) return;
-        dropStream();
         const ms = pause(failures++);
         report(error.recovery ? 'recovery' : 'offline', Math.ceil(ms / 1000));
         emit('retry:' + ms);
@@ -152,9 +126,6 @@
     }
     function refresh() {
       if (!running || locked) return;
-      // An explicit wake (restore, visibility, native reconnect) replaces a
-      // possibly half-open stream. Polling still owns data freshness.
-      if (streamReady) { dropStream(); streamAfter = 0; }
       if (reading) { wake = true; return; }
       later(0);
     }
@@ -174,15 +145,14 @@
         if (running) return;
         running = true; locked = false; failures = 0; wake = false;
         reading = false; activeSync = ++syncSeq;
-        streamFailures = 0; streamAfter = 0; streamReady = false;
         host?.addEventListener('message', onHost);
         refresh();
       },
       refresh,
-      expired() { if (running && !locked) { generation++; dropStream(); report('checking'); refresh(); } },
+      expired() { if (running && !locked) { generation++; report('checking'); refresh(); } },
       stop() {
         running = false; generation++; reading = false; wake = false; activeSync = ++syncSeq;
-        clearTimer(); dropStream();
+        clearTimer();
         host?.removeEventListener('message', onHost);
         const pending = pendingTicket; pendingTicket = null; pending?.finish(null);
       }
