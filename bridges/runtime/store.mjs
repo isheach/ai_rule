@@ -56,7 +56,13 @@ export function validateRuntimeState(value) {
     || ['accounts', 'dsfs', 'tasks', 'commands', 'schedules', 'imports'].some(key =>
       !value[key] || typeof value[key] !== 'object' || Array.isArray(value[key]))) throw Error('Invalid runtime state');
   loadConversationRoutes(value);
-  for (const key of ['provider_session_names', 'coordinator_scopes', 'model_settings','route_intents']) {
+  // saveExplicitRoute creates this optional map on first use. Reconstructing
+  // an untouched checkpoint must not add fields or change the file hash.
+  if (value.route_intents !== undefined && (!value.route_intents ||
+      typeof value.route_intents !== 'object' || Array.isArray(value.route_intents))) {
+    throw Error('Invalid route intents');
+  }
+  for (const key of ['provider_session_names', 'coordinator_scopes', 'model_settings']) {
     value[key] ??= {};
     if (typeof value[key] !== 'object' || Array.isArray(value[key])) throw Error('Invalid runtime state');
   }

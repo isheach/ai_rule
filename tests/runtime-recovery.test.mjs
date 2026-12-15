@@ -139,6 +139,20 @@ test('explicit first installation initializes one protected pair and preserves i
   } finally { await daemon.close(); }
 });
 
+test('recovering a fresh installation preserves both files byte for byte before a route is chosen', async t => {
+  const f = await fixture(t);
+  await initializeProtectedRuntime(f.config);
+  const files = [f.clientFile, f.stateFile];
+  const original = files.map(file => fs.readFileSync(file));
+  for (const file of files) fs.renameSync(file, file + '.before');
+  const daemon = await f.start();
+  try {
+    for (const [i, file] of files.entries()) {
+      assert.ok(fs.readFileSync(file).equals(original[i]), path.basename(file) + ' changed during recovery');
+    }
+  } finally { await daemon.close(); }
+});
+
 test('the installer leaves both folders untouched if the port is occupied or old storage is incomplete', async t => {
   const f = await fixture(t);
   const listener = await loopback();
