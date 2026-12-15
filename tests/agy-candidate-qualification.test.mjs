@@ -79,14 +79,17 @@ function fixture(overrides = {}) {
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       child.stdin = new Writable({ write(chunk, encoding, done) { input.push(chunk.toString()); done(); } });
-      const finish = () => {
+      const finish = (exitSignal = null) => {
         if (!alive) return;
         alive = false;
         events.push('exit:' + label);
-        child.emit('close', overrides.exitCode ?? 0, null);
+        child.emit('close', exitSignal ? null : overrides.exitCode ?? 0, exitSignal);
       };
-      child.kill = () => { finish(); return true; };
-      child.stdin.once('finish', finish);
+      child.kill = () => { finish('SIGTERM'); return true; };
+      child.stdin.once('finish', () => {
+        if (overrides.slowFirstExit && ordinal === 0) setTimeout(finish, 1500);
+        else finish();
+      });
       queueMicrotask(() => {
         if (overrides.noInit) { finish(); return; }
         const model = args[args.indexOf('--model') + 1];
@@ -134,6 +137,12 @@ test('a compatible signed update still qualifies when AGY returns an elapsed quo
     window.reset_time = '1970-01-01T00:00:00Z';
   } });
   assert.deepEqual(await local.qualify(), { version: '1.5.30', compatibilityRegistryHash: registry });
+  assert.deepEqual(local.input, []);
+});
+
+test('valid strict init permits a slow natural exit after EOF without sending a prompt', async () => {
+  const local = fixture({ slowFirstExit: true });
+  assert.equal((await local.qualify()).version, '1.5.30');
   assert.deepEqual(local.input, []);
 });
 

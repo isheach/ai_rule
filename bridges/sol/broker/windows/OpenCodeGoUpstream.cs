@@ -5,9 +5,16 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using Microsoft.Win32;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+
+#if OPENCODE_PHYSICAL
+[assembly: System.Reflection.AssemblyDescription("AiRule.OpenCodeGo.Physical.v1")]
+#endif
 
 namespace AiRule.Sol.Windows
 {
@@ -18,6 +25,74 @@ namespace AiRule.Sol.Windows
         private const int UsageTimeoutMs = 15000;
         private readonly int inferenceTimeoutMs;
         private readonly HttpClient http;
+
+        // Windows NCF_PHYSICAL distinguishes hardware from virtual Ethernet.
+        internal static bool PhysicalAdapter(int flags, NetworkInterfaceType kind)
+        {
+            return (flags & 4) != 0 && (kind == NetworkInterfaceType.Wireless80211 ||
+                kind == NetworkInterfaceType.Ethernet || kind == NetworkInterfaceType.GigabitEthernet ||
+                kind == NetworkInterfaceType.FastEthernetFx || kind == NetworkInterfaceType.FastEthernetT);
+        }
+
+        private static IPAddress[] PhysicalSources()
+        {
+            var hardware = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            const string networkClass = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+            using (var root = Registry.LocalMachine.OpenSubKey(networkClass))
+            {
+                if (root == null) return new IPAddress[0];
+                foreach (string name in root.GetSubKeyNames())
+                {
+                    if (name.Length != 4 || !name.All(Char.IsDigit)) continue;
+                    using (var adapter = root.OpenSubKey(name))
+                    {
+                        if (adapter == null) continue;
+                        var id = adapter.GetValue("NetCfgInstanceId") as string;
+                        var flags = adapter.GetValue("Characteristics");
+                        if (id != null && flags is int) hardware[id] = (int)flags;
+                    }
+                }
+            }
+            var sources = new List<IPAddress>();
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                int flags;
+                if (adapter.OperationalStatus != OperationalStatus.Up ||
+                    !hardware.TryGetValue(adapter.Id, out flags) ||
+                    !PhysicalAdapter(flags, adapter.NetworkInterfaceType)) continue;
+                var info = adapter.GetIPProperties();
+                foreach (var local in info.UnicastAddresses)
+                {
+                    var ip = local.Address;
+                    if (local.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred ||
+                        IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal ||
+                        !info.GatewayAddresses.Any(g => g.Address.AddressFamily == ip.AddressFamily)) continue;
+                    sources.Add(ip);
+                }
+            }
+            return sources.ToArray();
+        }
+
+        internal static IPEndPoint ChooseSource(IPAddress[] sources, AddressFamily family, int retry)
+        {
+            // Only a local bind failure may advance to another candidate.
+            var selected = sources.Where(a => a.AddressFamily == family).Skip(retry).FirstOrDefault();
+            if (selected == null) throw new SocketException((int)SocketError.AddressNotAvailable);
+            return new IPEndPoint(selected, 0);
+        }
+
+        internal static void ConfigureGoRoute(Uri endpoint)
+        {
+            if (endpoint != UsageEndpoint && endpoint != ChatEndpoint) throw new ArgumentException("Not a Go endpoint.");
+#if OPENCODE_PHYSICAL
+            // Refresh on every request for DHCP changes and expired ServicePoints.
+            // This affects only opencode.ai:443 in the credential service process.
+            var sources = PhysicalSources();
+            if (sources.Length == 0) throw new SocketException((int)SocketError.AddressNotAvailable);
+            ServicePointManager.FindServicePoint(endpoint, null).BindIPEndPointDelegate =
+                (service, remote, retry) => ChooseSource(sources, remote.AddressFamily, retry);
+#endif
+        }
 
         internal OpenCodeGoUpstream(HttpMessageHandler handler, int inferenceTimeoutMs = Protocol.GoInferenceTimeoutMs)
         {
@@ -63,6 +138,7 @@ namespace AiRule.Sol.Windows
                     message.Headers.ConnectionClose = true;
                     message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Encoding.ASCII.GetString(key));
                     message.Headers.UserAgent.ParseAdd("ai-rule-dsh-runtime/1");
+                    ConfigureGoRoute(UsageEndpoint);
                     started = true;
                     using (var response = await http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
                     using (timeout.Token.Register(response.Dispose))
@@ -118,6 +194,7 @@ namespace AiRule.Sol.Windows
                     message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Encoding.ASCII.GetString(key));
                     message.Headers.Add("x-opencode-session", sessionId);
                     message.Headers.UserAgent.ParseAdd("ai-rule-dsh-runtime/1");
+                    ConfigureGoRoute(ChatEndpoint);
                     started = true;
                     using (var response = await http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
                     using (timeout.Token.Register(response.Dispose))

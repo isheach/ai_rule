@@ -5,9 +5,10 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { assertAgentAllowed } from '../dispatch/path.mjs';
+import { attemptReceipt, continuationAttempt, declaredInability } from '../dispatch/attempts.mjs';
 import { sha256, taskFingerprint } from '../hy4/policy.mjs';
 import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
-import { bindAgyProgramPin, normalizeProviderTask, prepareLaunch, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, usesAntigravity, validateProviderConfig } from './config.mjs';
+import { bindAgyProgramPin, forwardsTextModel, normalizeProviderTask, prepareLaunch, providerPermissions, PROVIDER_SESSION_ID, providerError, SAFE_PROVIDER_KEY, usesAntigravity, validateProviderConfig } from './config.mjs';
 import { LOCAL_PROVIDERS } from '../dispatch/policy.mjs';
 import { ProviderStream, sanitizeProviderText } from './protocol.mjs';
 import { cleanTaskTitle, taskTitle } from '../task-title.mjs';
@@ -113,7 +114,7 @@ function publicReceipt(record, owner) {
     receipt.error_code = 'PROVIDER_OUTCOME_UNKNOWN';
     receipt.message = 'This process does not own the live provider child. Inspect the original receipt without resubmitting.';
   }
-  return { ...receipt, owner, model: receipt.returned_model,
+  return { ...receipt, ...attemptReceipt(receipt), owner, model: receipt.returned_model,
     final: terminal.has(receipt.status) ? { reason: { kind: receipt.status, code: receipt.error_code, message: receipt.message } } : null };
 }
 
@@ -250,7 +251,8 @@ export class ProviderTasks extends EventEmitter {
   configuredProviders() {
     return Object.entries(this.config).filter(([, config]) => config.enabled).map(([backend, config]) => ({
       backend, transport: usesAntigravity(backend) ? 'agy-cli' : 'claude-cli',
-      ...(config.model ? { configured_model: config.model } : {}), ...(config.models ? { allowed_models: config.models } : {}),
+      ...(config.model ? { configured_model: config.model } : {}),
+      ...(forwardsTextModel(backend, config) ? { model_selection: 'provider' } : config.models ? { allowed_models: config.models } : {}),
       ...(config.version ? { configured_cli_version: config.version } : {}),
       ...(usesAntigravity(backend) ? { local_proxy_configured: Boolean(config.proxy), usage_consent_required: backend === 'antigravity-claude' || config.requireUsageConsent === true } : {})
     }));
@@ -302,17 +304,25 @@ export class ProviderTasks extends EventEmitter {
     return { ...publicReceipt(record, this.active.has(record.task_id)), replayed: true };
   }
 
+  sessionHistory(directory, scope, task) {
+    return this.records(directory, scope).filter(record => record.backend === task.backend
+      && (record.session_id === task.sessionId || record.requested_session_id === task.sessionId))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || (b.attempt_number ?? 1) - (a.attempt_number ?? 1));
+  }
+
   previous(directory, scope, task) {
-    if (!task.sessionId) return null;
-    const previous = this.records(directory, scope).filter(record => record.backend === task.backend
-      && (record.session_id === task.sessionId || record.requested_session_id === task.sessionId) && record.status !== 'not_accepted')
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+    if (!task.sessionId) return { previous: null, attempt: {} };
+    const history = this.sessionHistory(directory, scope, task);
+    if (history.some(row => ['running', 'unknown_after_disconnect'].includes(row.status))) {
+      reject('PROVIDER_SESSION_BUSY', 'The previous provider task outcome is unresolved. Query its original receipt.');
+    }
+    // A rejected continuation counts as an attempt, but cannot attest a native session.
+    const previous = history.find(row => row.status !== 'not_accepted');
     if (!previous || previous.session_id !== task.sessionId || previous.cwd !== task.cwd || previous.permission_mode !== task.permissionMode
       || previous.capability !== task.capability) {
       reject('PROVIDER_SESSION_SCOPE_MISMATCH', 'The requested provider session has no matching prior receipt in this workspace and permission scope.');
     }
-    if (['running', 'unknown_after_disconnect'].includes(previous.status)) reject('PROVIDER_SESSION_BUSY', 'The previous provider task outcome is unresolved. Query its original receipt.');
-    return previous;
+    return { previous, attempt: continuationAttempt(history[0]) };
   }
 
   claimIdleSession(directory, scope, task, taskId, { proof, model, isArchived }) {
@@ -338,7 +348,7 @@ export class ProviderTasks extends EventEmitter {
   }
 
   start(scope, input, caller, { workspaceRoot = this.workspaceRoot, textWorkspace, allowWrite = this.allowWrite,
-    resolveWorkerSettings, sessionReuse, scheduleAtAdmission } = {}) {
+    resolveWorkerSettings, sessionReuse, scheduleAtAdmission, checkWorkspaceGrant, hostWriteRules } = {}) {
     rejectUntilImageProviderVerified(input);
     const directory = this.directory(scope, true);
     const { title: suppliedTitle, model, reasoningEffort, settingsRef, ...request } = input ?? {};
@@ -347,25 +357,36 @@ export class ProviderTasks extends EventEmitter {
     }
     if (!resolveWorkerSettings && model !== undefined) request.model = model;
     const strict = this.config[input?.backend]?.strictTextOnly;
-    const defaultCapability = input?.capability === undefined || input.capability === 'default';
-    const task = normalizeProviderTask(strict && defaultCapability ? { ...request, capability: 'text-only' } : request, workspaceRoot);
+    const old = validKey(request.idempotencyKey) ? readRecord(directory, keyFile(request.idempotencyKey), scope) : null;
+    // An explicit continuation inherits its original access even if project defaults changed.
+    if (typeof request.sessionId === 'string' && PROVIDER_SESSION_ID.test(request.sessionId)
+      && request.permissionMode === undefined && [undefined, 'default'].includes(request.capability)
+      && !['writes', 'writeScopes', 'commands'].some(key => request[key]?.length)) {
+      const prior = this.sessionHistory(directory, scope, request).find(row => row.session_id === request.sessionId && row.status !== 'not_accepted');
+      if (prior) {
+        request.permissionMode = prior.permission_mode;
+        request.capability = prior.capability;
+      }
+    }
+    const permissions = providerPermissions(request, this.config[request.backend], allowWrite, old?.permission_mode);
+    const task = normalizeProviderTask({ ...request, ...permissions }, workspaceRoot);
     const title = taskTitle(suppliedTitle, task.prompt);
     const fingerprint = sha256(JSON.stringify({ task: taskFingerprint(task), model: model ?? null,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(settingsRef === undefined ? {} : { settingsRef }),
       ...(task.acceptAntigravityUsage === true ? { acceptAntigravityUsage: true } : {}),
       ...(task.newSession === true ? { newSession: true } : {}),
       parentIdempotencyKey: task.parentIdempotencyKey ?? null, dispatchPath: task.dispatchPath ?? null }));
-    const old = readRecord(directory, keyFile(task.idempotencyKey), scope);
     if (old) return this.existing(old, fingerprint);
     if (this.closing) reject('PROVIDER_BRIDGE_CLOSED', 'The provider bridge is closing.');
     if (task.dispatchPath) assertAgentAllowed(task.dispatchPath, task.backend);
+    if (task.permissionMode === 'workspace-write') checkWorkspaceGrant?.(task);
     const authorizationHash = sha256(JSON.stringify([task.writes, task.writeScopes, task.commands]));
     const taskId = randomUUID();
-    let lock, previous, launch, record, workerTask, proofForCurrentLaunch, reuseProof;
+    let lock, previous, attempt, launch, record, workerTask, proofForCurrentLaunch, reuseProof;
     let autoReused = false;
     try {
       lock = lockSession(directory, task, taskId);
-      previous = this.previous(directory, scope, task);
+      ({ previous, attempt } = this.previous(directory, scope, task));
       if (textWorkspace && (!strict || !usesAntigravity(task.backend) || task.capability !== 'text-only')) {
         reject('PROVIDER_SCOPE_UNSUPPORTED', 'The central runtime uses the strict text-only Antigravity profile.');
       }
@@ -378,6 +399,7 @@ export class ProviderTasks extends EventEmitter {
       const pair = resolveWorkerSettings?.({ model, reasoningEffort, settingsRef }, previous?.configured_model);
       const selectedModel = pair?.model ?? task.model ?? (task.backend === 'gemini' ? previous?.configured_model : undefined);
       workerTask = { ...task, cwd: workerCwd, ...(selectedModel ? { model: selectedModel } : {}) };
+      if (task.backend === 'claude' && task.permissionMode === 'workspace-write' && hostWriteRules) workerTask.hostWriteRules = hostWriteRules;
       const configuration = bindAgyProgramPin(task.backend, this.config[task.backend], this.antigravityProgramPin);
       const launchRoot = workerCwd === textWorkspace ? textWorkspace : workspaceRoot;
       launch = prepareLaunch(workerTask, configuration, launchRoot, allowWrite, this.versionCache);
@@ -405,6 +427,7 @@ export class ProviderTasks extends EventEmitter {
       }
       if (currentProof && (!previous || previous.reuse_proof === currentProof)) reuseProof = currentProof;
       record = { schema: 1, fingerprint, scope, execution_identity: identity, authorization_hash: authorizationHash, task_id: taskId,
+      ...attempt,
       idempotency_key: task.idempotencyKey, backend: task.backend, status: 'running', admission_state: 'accepted',
       ...(scheduleAtAdmission ? { schedule_at_admission: scheduleAtAdmission } : {}),
       ...(title ? { title } : {}),
@@ -450,7 +473,10 @@ export class ProviderTasks extends EventEmitter {
         catch { this.stop(entry, 'unknown_after_disconnect', 'PROVIDER_RECEIPT_UNREADABLE'); }
         this.changed(record);
       },
-      onScopeMismatch: () => this.stop(entry, entry.inputSent ? 'unknown_after_disconnect' : 'not_accepted', 'PROVIDER_SCOPE_MISMATCH'),
+      onScopeMismatch: field => {
+        record.scope_mismatch_field = field;
+        this.stop(entry, entry.inputSent ? 'unknown_after_disconnect' : 'not_accepted', 'PROVIDER_SCOPE_MISMATCH');
+      },
       onReady: () => {
         if (launch.permissionMode === 'strict') record.native_tool_permission = 'strict';
         if (usesAntigravity(task.backend)) sendPrompt();
@@ -499,7 +525,7 @@ export class ProviderTasks extends EventEmitter {
     }
     Object.assign(record, outcome, { exit_code: exitCode, signal, ended_at: now(),
       admission_state: outcome.status === 'unknown_after_disconnect' ? 'unknown' : outcome.status === 'not_accepted' ? 'not_accepted' : 'accepted' });
-    if (outcome.status === 'completed' && entry.inputSent && entry.reuseProof
+    if (outcome.status === 'completed' && !declaredInability(record) && entry.inputSent && entry.reuseProof
       && entry.proofForCurrentLaunch() === entry.reuseProof) record.reuse_proof = entry.reuseProof;
     clearTimeout(entry.deadline);
     clearTimeout(entry.escalation);

@@ -27,6 +27,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'EnableTerraApi')][switch]$EnableTerraApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableLunaApi')][switch]$EnableLunaApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableOpenCodeGo')][switch]$EnableOpenCodeGo,
+    [Parameter(ParameterSetName = 'EnableOpenCodeGo')][ValidateSet('Physical','System')][string]$OpenCodeRoute,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
     [Parameter(ParameterSetName = 'EnableTerraApi')]
     [ValidateRange(1, 1000)][int]$RequestsPerHour,
@@ -173,6 +174,7 @@ if ($Install -or $EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo) {
             else { $parameters = @{ EnableTerraApi = $true } }
             if ($quotaRequested) { $parameters.RequestsPerHour = $RequestsPerHour }
             if ($AllowBriefRestart) { $parameters.AllowBriefRestart = $true }
+            if ($OpenCodeRoute) { $parameters.OpenCodeRoute = $OpenCodeRoute }
             & (Join-Path $stage 'install.ps1') @parameters
         }
     }

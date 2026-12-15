@@ -5,6 +5,7 @@ param(
     [switch]$EnableTerraApi,
     [switch]$EnableLunaApi,
     [switch]$EnableOpenCodeGo,
+    [ValidateSet('Physical','System')][string]$OpenCodeRoute,
     [ValidateRange(1, 1000)][int]$RequestsPerHour,
     [switch]$AllowBriefRestart,
     [switch]$Apply,
@@ -25,6 +26,7 @@ if (@(@($EnableTerraApi, $EnableLunaApi, $EnableOpenCodeGo) | Where-Object { $_ 
     throw 'Enable one broker role per upgrade. Other roles keep their existing settings.'
 }
 $upgradeRequested = $EnableTerraApi -or $EnableLunaApi -or $EnableOpenCodeGo
+if ($OpenCodeRoute -and -not $EnableOpenCodeGo) { throw '-OpenCodeRoute requires -EnableOpenCodeGo.' }
 if ($quotaRequested -and -not ($EnableTerraApi -or $EnableLunaApi)) {
     throw '-RequestsPerHour is accepted only with -EnableTerraApi or -EnableLunaApi for the installed broker.'
 }
@@ -66,6 +68,7 @@ if ($upgradeRequested) {
     $roleKey = if ($opencodeGo) { 'opencode-go' } else { $role.ToLowerInvariant() }
     $operation = if ($opencodeGo) { 'EnableOpenCodeGo' } else { 'Enable{0}Api' -f $role }
     $enableArgument = '-' + $operation
+    if ($OpenCodeRoute) { $enableArgument += ' -OpenCodeRoute ' + $OpenCodeRoute }
     $policyFieldName = if ($opencodeGo) { $null } else { 'allow_{0}_api' -f $roleKey }
     if ($SolCoordinatorConfig -or $SolWorkspaceRoot -or $SolModel -or $SolReasoningEffort -or $DshEntry -or $CodexHome -or
         $ProjectId -or $OrganizationId) {
@@ -73,6 +76,7 @@ if ($upgradeRequested) {
     }
     $previewArguments = @("${roleKey}-plan", '--revision', $ExpectedRevision, '--git', $git, '--program-files', $programs)
     if ($quotaRequested) { $previewArguments += @('--requests-per-hour', [string]$RequestsPerHour) }
+    if ($OpenCodeRoute) { $previewArguments += @('--opencode-route', $OpenCodeRoute.ToLowerInvariant()) }
     $previewOutput = & $node $helper @previewArguments
     if ($LASTEXITCODE -ne 0) { throw 'The fixed-revision broker upgrade preview could not be verified.' }
     try { $sourcePlan = ($previewOutput -join "`n") | ConvertFrom-Json }
@@ -226,8 +230,11 @@ if ($upgradeRequested) {
     if ($installed -and $quotaRequested -and $null -ne $installedRequestsPerHour -and $RequestsPerHour -lt $installedRequestsPerHour) {
         throw ("The requested hourly quota {0} is below the installed quota {1}. This operation only raises the bound. Nothing was changed." -f $RequestsPerHour, $installedRequestsPerHour)
     }
+    $currentRoute = if ($opencodeGo -and $installed) {
+        if ([Diagnostics.FileVersionInfo]::GetVersionInfo($brokerExe).Comments -ceq 'AiRule.OpenCodeGo.Physical.v1') { 'Physical' } else { 'System' }
+    }
     $needsChange = if ($opencodeGo -and $installed) {
-        -not $roleAlreadyEnabled
+        (-not $roleAlreadyEnabled) -or ($OpenCodeRoute -and $OpenCodeRoute -ne $currentRoute)
     } elseif ($null -ne $roleAlreadyEnabled -and $null -ne $quotaChange) {
         (-not $roleAlreadyEnabled) -or $quotaChange
     }
@@ -255,6 +262,7 @@ if ($upgradeRequested) {
     $applyCommandBriefRestart = ('& {0} -ExpectedRevision {1} {2}{3} -AllowBriefRestart -Apply' -f $quotedEntry, $ExpectedRevision, $enableArgument, $quotaArgument)
     $preview = [ordered]@{
         operation = $operation
+        opencode_route = if ($opencodeGo) { @{ current = $currentRoute; requested = $sourcePlan.status.opencode_route } }
         expected_revision = $sourcePlan.status.revision
         source_bundle_sha256 = $sourcePlan.status.source_bundle_sha256
         source_files = $sourcePlan.status.source_files
@@ -326,6 +334,7 @@ if ($upgradeRequested) {
         $elevationArguments = @("${roleKey}-elevation", '--revision', $ExpectedRevision, '--git', $git,
             '--program-files', $programs, '--bundle-path', $bundle)
         if ($AllowBriefRestart) { $elevationArguments += '--allow-brief-restart' }
+        if ($OpenCodeRoute) { $elevationArguments += @('--opencode-route', $OpenCodeRoute.ToLowerInvariant()) }
         if ($quotaRequested) { $elevationArguments += @('--requests-per-hour', [string]$RequestsPerHour) }
         $encoded = & $node $helper @elevationArguments
         if ($LASTEXITCODE -ne 0 -or $encoded -notmatch '\A[A-Za-z0-9+/]+={0,2}\z') {

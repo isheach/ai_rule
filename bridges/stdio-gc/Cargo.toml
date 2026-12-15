@@ -1,0 +1,18 @@
+[package]
+name = "dsh-stdio"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"
+lto = "thin"
+
+[[bin]]
+name = "dsh-stdio"
+path = "main.rs"

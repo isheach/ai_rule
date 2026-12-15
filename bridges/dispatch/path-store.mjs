@@ -2,10 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { ensureContextDir } from '../pool/context.mjs';
-import { DEFAULT_PATH, DispatchPathError, dispatchPath, pathFields, PATH_PROPERTIES, samePath } from './path.mjs';
+import { directPath, DEFAULT_PATH, DispatchPathError, dispatchPath, pathFields, PATH_PROPERTIES, samePath } from './path.mjs';
 
 const keyPattern = /^[A-Za-z0-9_.:-]{1,100}$/;
 const hash = key => createHash('sha256').update(key).digest('hex');
+
+// Keep a new entry/stop/dispatcher choice independent of the agent list.
+// Existing records without this marker retain their frozen allowlist.
+function updatedPath(saved, legacy, input) {
+  const path = dispatchPath(input, saved?.path ?? legacy ?? (input.dispatchVia || input.allowedAgents ? directPath() : DEFAULT_PATH));
+  const inherit = !Object.hasOwn(input, 'allowedAgents') && (saved ? saved.inheritsDefaultAgents === true : !legacy);
+  return { path, ...(inherit ? { inheritsDefaultAgents: true } : {}) };
+}
 
 export class DispatchPaths {
   constructor(poolConfig, legacyStateDir = poolConfig.legacy_sol_state_dir) {
@@ -51,6 +59,7 @@ export class DispatchPaths {
     const hold = this.read(root, 'path-hold');
     const legacy = saved ? null : this.legacyEntry(root);
     return { dispatch_path: hold?.path ?? saved?.path ?? legacy ?? DEFAULT_PATH,
+      ...((hold ?? saved)?.inheritsDefaultAgents === true ? { inherits_default_agents: true } : {}),
       path_source: hold ? 'one_task_hold' : saved || legacy ? 'session' : 'default', hold_id: hold?.holdId ?? null };
   }
 
@@ -71,8 +80,11 @@ export class DispatchPaths {
 
   resolve(root, input = {}, session = root) {
     const state = this.get(root);
-    const effective = dispatchPath(input, state.dispatch_path);
-    if (!samePath(effective, state.dispatch_path) && (state.hold_id || session !== root)) {
+    const requested = input.backend || input.dsfId || input.sessionId;
+    const implicit = state.path_source === 'default';
+    const base = implicit && requested ? directPath(session!==root || input.source==='api') : state.dispatch_path;
+    const effective = dispatchPath(input, base);
+    if (!samePath(effective, base) && (state.hold_id || session !== root)) {
       throw new DispatchPathError('DISPATCH_PATH_OVERRIDE_DENIED', 'Only the verified root may override a call path before a native handoff is held.');
     }
     return effective;
@@ -96,10 +108,10 @@ export class DispatchPaths {
   set(root, session, input) {
     this.requireRoot(root, session);
     return this.mutate(root, () => {
-      const base = this.read(root, 'path-setting')?.path ?? this.legacyEntry(root) ?? DEFAULT_PATH;
+      const saved = this.read(root, 'path-setting');
       const update = pathFields(input);
       if (!Object.keys(update).length) throw new DispatchPathError('DISPATCH_PATH_INVALID', 'Provide at least one dispatch path setting.');
-      this.write(root, 'path-setting', { path: dispatchPath(update, base) });
+      this.write(root, 'path-setting', updatedPath(saved, saved ? null : this.legacyEntry(root), update));
       return this.get(root);
     });
   }
@@ -111,12 +123,13 @@ export class DispatchPaths {
     }
     return this.mutate(root, () => {
       const existing = this.read(root, 'path-hold');
-      const base = existing?.path ?? this.read(root, 'path-setting')?.path ?? this.legacyEntry(root) ?? DEFAULT_PATH;
-      const choice = dispatchPath(input, base);
-      if (existing && (existing.holdId !== holdId || !samePath(choice, existing.path))) {
+      const saved = existing ?? this.read(root, 'path-setting');
+      const choice = updatedPath(saved, saved ? null : this.legacyEntry(root), input);
+      if (existing && (existing.holdId !== holdId || !samePath(choice.path, existing.path)
+        || choice.inheritsDefaultAgents !== existing.inheritsDefaultAgents)) {
         throw new DispatchPathError('DISPATCH_PATH_HOLD_ACTIVE', 'Release the original native handoff hold before adding another.');
       }
-      if (!existing) this.write(root, 'path-hold', { holdId, path: choice }, true);
+      if (!existing) this.write(root, 'path-hold', { holdId, ...choice }, true);
       return this.get(root);
     });
   }

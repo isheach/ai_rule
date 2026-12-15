@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { writePrivate, writePrivateJson } from '../runtime/store.mjs';
 import { PROVIDER_SESSION_ID, providerError } from './config.mjs';
 import { validFindings } from './vision-review.mjs';
+import { validGeneratedImage } from './image-generation.mjs';
 
 const hex = /^[a-f0-9]{64}$/;
 const receiptFile = /^[a-f0-9]{64}\.json$/;
@@ -42,16 +43,30 @@ function openKey(directory) {
 function read(file) {
   try {
     const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size > 2048) throw unavailable();
+    if (!stat.isFile() || stat.size > 4096) throw unavailable();
     const state = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (state.schema !== 1 || !PROVIDER_SESSION_ID.test(state.id) || !hex.test(state.fingerprint) || !hex.test(state.owner) ||
         !['pool', 'sol'].includes(state.entry) || !['gemini', 'antigravity-claude'].includes(state.backend) ||
         !['accepted', 'not_accepted', 'unknown'].includes(state.admission) || !statuses.has(state.status) || typeof state.sent !== 'boolean' ||
-        !Number.isSafeInteger(state.count) || state.count < 1 || state.count > 4) throw unavailable();
+        (state.generate!==undefined && (state.generate!==true || state.backend!=='gemini' || state.entry!=='pool')) ||
+        (state.generate && state.status==='completed' && !state.safe?.generated_image) ||
+        !Number.isSafeInteger(state.count) || state.count < (state.generate||state.sourceJob===true?0:1) || state.count > 4) throw unavailable();
     if (state.safe) for (const [key, value] of Object.entries(state.safe)) {
+      if (state.generate && state.sent) {
+        if(key==='reference_handoff' && ['matched','unconfirmed','omitted','mismatch','none'].includes(value))continue;
+        if(state.safe.error_code==='PROVIDER_IMAGE_GENERATION_FAILED') {
+          if(key==='reason_source' && ['tool_event','model_report','none'].includes(value))continue;
+          if(key==='generation_reason' && ['rate_limit','content_policy','reference_path','input_size','authentication','permission',
+            'timeout','network','service_unavailable','invalid_request','not_reported'].includes(value))continue;
+        }
+      }
+      if (state.generate && state.sent && state.status==='completed' && key==='generated_image' && validGeneratedImage(value)) continue;
       if (key === 'findings' && validFindings(value, state.count)) continue;
-      if (!['verdict', 'model', 'effort', 'actual_model', 'error_code','model_evidence','selected_model'].includes(key) ||
-          (value !== null && (typeof value !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(value)))) throw unavailable();
+      if (key === 'close_warning' && typeof value==='string' && /^(close_timeout|close_disconnected|worker_stopped|exit_-?\d{1,10})$/.test(value)) continue;
+      if (key === 'attachment_sizes' && typeof value === 'string' && value.split('.').length === state.count &&
+        value.split('.').every(s => /^[1-9]\d{0,3}x[1-9]\d{0,3}(?:-resized)?$/.test(s))) continue;
+      if (!['verdict', 'model', 'effort', 'actual_model', 'error_code','model_evidence','selected_model','failure_stage','setup_reason'].includes(key) ||
+          (value !== null && (typeof value !== 'string' || !/^[a-zA-Z0-9_.:-]{1,120}$/.test(value)))) throw unavailable();
     }
     return { ...state, file };
   } catch (error) {
@@ -91,6 +106,7 @@ export function createIsolatedImageStore(directory) {
       const { sent, status, admission, safe } = { ...task, ...patch };
       try {
         const value = { schema: 1, id, owner, fingerprint, entry, backend, count, sent, status, admission,
+          ...(task.generate ? {generate:true} : {}), ...(task.sourceJob ? {sourceJob:true} : {}),
           ...(safe ? { safe } : {}) };
         // Transient Windows file locks can delay a replacement. Retry only
         // local atomic persistence, never a provider call or an initial claim.

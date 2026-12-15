@@ -56,7 +56,7 @@ export function validateRuntimeState(value) {
     || ['accounts', 'dsfs', 'tasks', 'commands', 'schedules', 'imports'].some(key =>
       !value[key] || typeof value[key] !== 'object' || Array.isArray(value[key]))) throw Error('Invalid runtime state');
   loadConversationRoutes(value);
-  for (const key of ['provider_session_names', 'coordinator_scopes', 'model_settings']) {
+  for (const key of ['provider_session_names', 'coordinator_scopes', 'model_settings','route_intents']) {
     value[key] ??= {};
     if (typeof value[key] !== 'object' || Array.isArray(value[key])) throw Error('Invalid runtime state');
   }

@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
@@ -28,6 +30,30 @@ namespace AiRule.Sol.Windows
 
         internal static int Main(string[] args)
         {
+#if OPENCODE_PHYSICAL
+            if (args.Length == 1 && args[0] == "probe-go-route")
+            {
+                // Explicit transport smoke test. No account, authorization or task.
+                var endpoint = new Uri("https://opencode.ai/inference/go/v1/usage");
+                var other = ServicePointManager.FindServicePoint(new Uri("https://www.google.com/"), null);
+                var original = other.BindIPEndPointDelegate;
+                using (var client = new HttpClient(OpenCodeGoUpstream.CreateHandler()))
+                {
+                    client.Timeout = TimeSpan.FromSeconds(10);
+                    OpenCodeGoUpstream.ConfigureGoRoute(endpoint);
+                    var point = ServicePointManager.FindServicePoint(endpoint, null);
+                    var binding = point.BindIPEndPointDelegate;
+                    IPEndPoint bound = null;
+                    point.BindIPEndPointDelegate = (sp, remote, retry) => bound = binding(sp, remote, retry);
+                    using (var result = client.GetAsync(endpoint).GetAwaiter().GetResult())
+                    {
+                        Check(bound != null && original == other.BindIPEndPointDelegate, "Go source not selected or unrelated destination changed");
+                        Console.WriteLine("source={0} status={1} unrelatedRouteUnchanged=true", bound.Address, (int)result.StatusCode);
+                        return result.StatusCode == HttpStatusCode.Unauthorized ? 0 : 1;
+                    }
+                }
+            }
+#endif
             if (args.Length == 1 && args[0] == "ci-enroll")
             {
                 if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") return 2;
@@ -62,6 +88,7 @@ namespace AiRule.Sol.Windows
             try
             {
                 TestPolicy();
+                TestGoRouting();
                 TestTerraPolicy();
                 TestLunaPolicy(args[1]);
                 TestLegacyLunaMonitor();
@@ -80,6 +107,20 @@ namespace AiRule.Sol.Windows
         private static void Check(bool value, string message)
         {
             if (!value) throw new InvalidOperationException(message);
+        }
+
+        private static void TestGoRouting()
+        {
+            Check(OpenCodeGoUpstream.PhysicalAdapter(132, NetworkInterfaceType.Wireless80211), "Physical WLAN missing");
+            Check(OpenCodeGoUpstream.PhysicalAdapter(4, NetworkInterfaceType.Ethernet), "Physical LAN missing");
+            Check(!OpenCodeGoUpstream.PhysicalAdapter(1, NetworkInterfaceType.Ethernet), "Virtual Ethernet accepted");
+            Check(!OpenCodeGoUpstream.PhysicalAdapter(4, NetworkInterfaceType.Tunnel), "Tunnel accepted");
+            var ips = new[] { IPAddress.IPv6Loopback, IPAddress.Parse("192.0.2.5") };
+            Check(OpenCodeGoUpstream.ChooseSource(ips, AddressFamily.InterNetwork, 0).Address.Equals(ips[1]), "Wrong address family");
+            try { OpenCodeGoUpstream.ChooseSource(ips, AddressFamily.InterNetwork, 1); throw new Exception("Unexpected bind fallback"); }
+            catch (SocketException) { }
+            try { OpenCodeGoUpstream.ConfigureGoRoute(new Uri("https://www.google.com/")); throw new Exception("Unexpected non-Go binding"); }
+            catch (ArgumentException) { }
         }
 
         private static void TestJobReceipt(string directory)

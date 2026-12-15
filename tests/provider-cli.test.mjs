@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ProviderTasks, validateProviderConfig } from '../bridges/provider/tasks.mjs';
+import { providerPermissions, validateProviderAdmission } from '../bridges/provider/config.mjs';
+import { ProviderStream } from '../bridges/provider/protocol.mjs';
 import { dispatchPath } from '../bridges/dispatch/path.mjs';
 import { sha256 } from '../bridges/hy4/policy.mjs';
 
@@ -55,6 +58,109 @@ test('provider configuration is opt-in and checks the native CLI name and explic
   assert.throws(() => validateProviderConfig({ gemini: { executable: 'gemini' } }), /native agy/);
   assert.throws(() => validateProviderConfig({ claude: { args: ['--any'] } }), /only enabled/);
   assert.throws(() => validateProviderConfig({ claude: { capabilities: { commands: true } } }), /workspaceWrite/);
+});
+
+test('new provider work inherits eligible writes, explicit text stays read-only, and replay keeps the original mode', () => {
+  const config = validateProviderConfig({ claude: { capabilities: { workspaceWrite: true } } }).claude;
+  const task = { backend: 'claude' };
+  assert.deepEqual(providerPermissions(task, config, true), workspaceWrite);
+  assert.equal(providerPermissions(task, config, true, 'read-only').permissionMode, 'read-only');
+  assert.deepEqual(providerPermissions({ ...task, capability: 'workspace-write' }, config, true), workspaceWrite);
+  assert.equal(providerPermissions({ ...task, capability: 'text-only' }, config, true).permissionMode, 'read-only');
+  assert.equal(providerPermissions(task, config, false).permissionMode, 'read-only');
+  const strict = { ...config, strictTextOnly: true, requireUsageConsent: true };
+  const writeTask = { backend: 'gemini', commands: [], acceptAntigravityUsage: true, ...workspaceWrite };
+  assert.equal(providerPermissions({ backend: 'gemini', capability: 'default' }, strict, true).capability, 'text-only');
+  assert.deepEqual(providerPermissions({ backend: 'gemini', commands: ['npm test'] }, strict, true), workspaceWrite);
+  assert.throws(() => validateProviderAdmission(writeTask, strict, true), { code: 'PROVIDER_SCOPE_UNSUPPORTED' });
+});
+
+test('provider retry history counts rejected continuations but uses an accepted session to prove identity', t => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'provider-attempt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tasks = new ProviderTasks({ stateDir: dir, config: {}, workspaceRoot: dir });
+  const directory = tasks.directory(scope, true);
+  const session = 'a0000000-0000-4000-8000-000000000000';
+  const request = { backend: 'gemini', cwd: dir, capability: 'text-only', permissionMode: 'read-only', sessionId: session };
+  const original = 'b0000000-0000-4000-8000-000000000001';
+  const write = (n, status, session_id) => {
+    const key = 'attempt-' + n;
+    fs.writeFileSync(path.join(directory, 'task-' + sha256(key) + '.json'), JSON.stringify({ schema: 1, scope, idempotency_key: key,
+      task_id: original.slice(0, -1) + n, requested_session_id: n === 1 ? null : session, session_id,
+      backend: 'gemini', cwd: dir, capability: 'text-only', permission_mode: 'read-only', status,
+      created_at: new Date(n * 1000).toISOString(), attempt_number: n, original_task_id: original }));
+  };
+  write(1, 'failed', session);
+  assert.throws(() => tasks.start(scope, { backend: 'gemini', cwd: dir, sessionId: session, prompt: 'continue',
+    idempotencyKey: 'inherit-session-access' }), { code: 'PROVIDER_NOT_CONFIGURED' });
+  write(2, 'not_accepted', null);
+  const { previous, attempt } = tasks.previous(directory, scope, request);
+  assert.equal(previous.task_id, original);
+  assert.deepEqual(attempt, { attempt_number: 3, original_task_id: original });
+  write(3, 'not_accepted', null);
+  assert.throws(() => tasks.previous(directory, scope, request), { code: 'EXECUTOR_INTERVENTION_REQUIRED' });
+});
+
+test('a native tool registry mismatch identifies the field before the task prompt is released', () => {
+  const fields = [];
+  const stream = new ProviderStream({ backend: 'gemini', cwd: process.cwd() },
+    { tools: ['read_file'], model: 'gemini-fixture', agent: 'agent' },
+    { onScopeMismatch: field => fields.push(field), onReady: () => assert.fail('sent prompt'), onSession: () => assert.fail('accepted session') });
+  stream.gemini({ event: 'init', init: { cwd: process.cwd(), tools: ['unexpected'], model: 'gemini-fixture', agent: 'agent' } });
+  assert.deepEqual(fields, ['tool_registry']);
+});
+
+test('Gemini and both Claude text routes deliver answers despite catalog changes and incidental diagnostics', () => {
+  const session = 'a0000000-0000-4000-8000-000000000013';
+  for (const backend of ['gemini', 'antigravity-claude', 'claude']) {
+    const agy = backend !== 'claude';
+    const task = { backend, capability: 'text-only', cwd: process.cwd() };
+    const launch = { agent: 'text-worker', model: 'chosen', permissionMode: agy ? 'strict' : undefined, tools: agy ? ['ask_question'] : [] };
+    const fields = [];
+    let ready = 0;
+    const stream = new ProviderStream(task, launch, { onReady: () => ready++, onSession() {}, onScopeMismatch: field => fields.push(field) });
+    const init = { cwd: task.cwd, model: launch.model, agent: launch.agent, permission_mode: 'strict', tools: ['extra_builtin'] };
+    if (agy) stream.gemini({ event: 'init', init, conversation_id: session });
+    else stream.claude({ type: 'system', subtype: 'init', ...init, session_id: session, permissionMode: 'dontAsk' });
+    assert.equal(ready, 1);
+    stream.diagnostic('An optional integration reports: permission denied.');
+    if (agy) stream.gemini({ event: 'result', result: { status: 'SUCCESS', response: 'answer', conversation_id: session } });
+    else stream.claude({ type: 'result', subtype: 'success', is_error: false, result: 'answer', session_id: session });
+    const receipt = stream.finish(0, null);
+    assert.deepEqual([receipt.status, receipt.answer, receipt.permission_denials], ['completed', 'answer', 0]);
+    assert.deepEqual(fields, []);
+    stream.tool('extra_builtin');
+    assert.deepEqual(fields, ['tool_event']);
+  }
+});
+
+test('a clean exit with blank text is a reportable failure, not a completed answer', () => {
+  const session = 'a0000000-0000-4000-8000-000000000012';
+  const task = { backend: 'gemini', capability: 'text-only', cwd: process.cwd() };
+  const stream = new ProviderStream(task, { permissionMode: 'strict', tools: [], model: 'chosen', agent: 'worker' },
+    { onReady() {}, onSession() {}, onScopeMismatch: assert.fail });
+  stream.gemini({ event: 'init', conversation_id: session,
+    init: { cwd: task.cwd, permission_mode: 'strict', agent: 'worker', model: 'chosen', tools: [] } });
+  stream.gemini({ event: 'result', result: { status: 'SUCCESS', response: '  ', conversation_id: session } });
+  const outcome = stream.finish(0, null);
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.error_code, 'PROVIDER_EMPTY_RESPONSE');
+});
+
+test('Claude write hook enforces nested host read-only paths even when the parent scope permits edits', t => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'provider-hook-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const readonly = path.join(dir, 'readonly');
+  fs.mkdirSync(readonly);
+  const grant = { cwd: dir, commands: [], writes: [], writeScopes: [{ path: dir, operations: ['create'] }],
+    hostWriteRules: [[{ path: dir, write: true }, { path: readonly, write: false }]] };
+  for (const [folder, expected] of [[dir, undefined], [readonly, 'deny']]) {
+    const event = { cwd: dir, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: path.join(folder, 'file.txt'), content: 'ok' } };
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../bridges/provider/claude-scope-hook.mjs', import.meta.url))],
+      { input: JSON.stringify(event), encoding: 'utf8', env: { ...process.env, AI_RULE_CLAUDE_SCOPE: JSON.stringify(grant) } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).hookSpecificOutput?.permissionDecision, expected);
+  }
 });
 
 test('Antigravity runs the native workspace profile, recovers and resumes the exact conversation with usage deltas', { skip }, async t => {

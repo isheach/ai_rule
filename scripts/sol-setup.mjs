@@ -226,10 +226,14 @@ export function prepareElevation(sources, options) {
   let switches;
   const upgrades = [options.enableTerraApi, options.enableLunaApi, options.enableOpenCodeGo].filter(Boolean).length;
   if (upgrades > 1) throw Error('Enable one broker role per upgrade.');
+  if (options.openCodeRoute !== undefined && (!options.enableOpenCodeGo || !['physical','system'].includes(options.openCodeRoute))) {
+    throw Error('Invalid OpenCode route or action.');
+  }
   if (options.enableOpenCodeGo) {
     if (options.action || options.setKey || options.requestsPerHour !== undefined) throw Error('OpenCode Go broker support is a separate elevation action and does not change quotas.');
     args = { BundlePath: options.bundlePath, BundleSha256: hash(bundle) };
-    switches = `-EnableOpenCodeGo${options.allowBriefRestart === true ? ' -AllowBriefRestart' : ''}`;
+    const route = options.openCodeRoute ? ' -OpenCodeRoute ' + options.openCodeRoute : '';
+    switches = `-EnableOpenCodeGo${route}${options.allowBriefRestart === true ? ' -AllowBriefRestart' : ''}`;
   } else if (options.enableTerraApi || options.enableLunaApi) {
     if (options.action || options.setKey) throw Error('An API role upgrade is a separate elevation action.');
     args = { BundlePath: options.bundlePath, BundleSha256: hash(bundle) };
@@ -277,7 +281,8 @@ const options = {
   ...Object.fromEntries(['revision', 'git', 'codex-home', 'config', 'workspace', 'model', 'effort', 'dsh-entry',
     'fingerprint', 'bundle-path', 'client-sid', 'project', 'organization', 'action', 'program-files', 'requests-per-hour']
     .map(name => [name, { type: 'string' }])),
-  'allow-brief-restart': { type: 'boolean' }
+  'allow-brief-restart': { type: 'boolean' },
+  'opencode-route': { type: 'string' }
 };
 
 async function main(args) {
@@ -288,6 +293,10 @@ async function main(args) {
   const { values: opts, positionals: [mode, ...extra] } = parseArgs({ args, options, allowPositionals: true });
   const install = /^opencode-go-install-(plan|elevation)$/.exec(mode ?? '');
   const upgrade = /^(terra|luna|opencode-go)-(plan|elevation)$/.exec(mode ?? '');
+  const openCodeRoute = opts['opencode-route'];
+  if (openCodeRoute !== undefined && (upgrade?.[1] !== 'opencode-go' || !['physical', 'system'].includes(openCodeRoute))) {
+    throw Error('Invalid OpenCode route or action.');
+  }
   if (extra.length) {
     throw Error(install ? 'The OpenCode Go first-install mode does not accept positional arguments.'
       : 'Use the reviewed scripts/setup-sol.ps1 entry point.');
@@ -361,6 +370,7 @@ async function main(args) {
       const bundle = brokerBundle(sources);
       console.log(printableJson({ status: {
         operation, revision, install_root: path.join(opts['program-files'], 'AiRuleSolBroker'),
+        ...(opencodeGo ? { opencode_route:openCodeRoute ?? 'preserve' } : {}),
         source_bundle_sha256: hash(bundle), source_files: brokerFiles,
         changed_files: opencodeGo ? ['SolBroker.exe'] : ['SolBroker.exe', 'policy.json'], service_registration_changed: false,
         credential_accessed: false, state_accessed: false, preview_side_effects: false,
@@ -382,7 +392,7 @@ async function main(args) {
     }
     const { bundle, encodedCommand } = prepareElevation(sources, {
       bundlePath: opts['bundle-path'], enableTerraApi: role === 'terra', enableLunaApi: role === 'luna',
-      enableOpenCodeGo: opencodeGo, requestsPerHour,
+      enableOpenCodeGo: opencodeGo, requestsPerHour, openCodeRoute,
       allowBriefRestart: opts['allow-brief-restart'] === true
     });
     fs.writeFileSync(opts['bundle-path'], bundle, { flag: 'wx' });

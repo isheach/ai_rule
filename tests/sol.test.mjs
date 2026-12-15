@@ -315,7 +315,7 @@ test('Astra to API Sol terminal gives Sol its own text result and rejects unsoli
     assert.deepEqual(refusal.peer_results, []);
   }
   assert.deepEqual(countRuns(f.dshRuns), []);
-  assert.equal((await peer.call('get_dispatch_path', { context })).dispatch_path.stopAt, 'executor');
+  assert.equal((await peer.call('get_dispatch_path', { context })).dispatch_path.stopAt, 'astra');
   await peer.call('set_dispatch_path', { context, stopAt: 'astra' });
   const astra = await run(peer, task(f, context, 'astra-only', { backend: undefined, coordinatorMode: 'api' }));
   assert.equal(astra.dispatch.coordinator, null);

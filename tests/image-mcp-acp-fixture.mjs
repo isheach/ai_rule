@@ -36,7 +36,36 @@ createInterface({ input: process.stdin }).on('line', line => {
       assert.equal(params.sessionId, sessionId);
       const [text, first, second] = params.prompt;
       assert.equal(text.type, 'text');
-      const managed=text.text.startsWith('Review only the supplied UI screenshots.');
+      if (text.text.startsWith('Use generate_image exactly once')) {
+        if(first) {
+          assert.equal(first.type,'image');
+          assert.ok(text.text.includes(JSON.stringify([process.cwd()+'\\reference-1.png'])));
+          assert.deepEqual(fs.readFileSync('reference-1.png'),Buffer.from(first.data,'base64'));
+        }
+        fs.appendFileSync(process.argv[2],'generation\n');
+        const name=text.text.endsWith('other-tool')?'run_command':'generate_image';
+        const report=(sessionUpdate,status,extra={})=>send({method:'session/update',params:{sessionId,
+          update:{sessionUpdate,status,toolCallId:'img',name,kind:'other',...extra}}});
+        if (!text.text.endsWith('text-only')) {
+          report('tool_call','in_progress',first ? {rawInput:{ImagePaths:['reference-1.png']}} : {});
+          if (text.text.includes('test failed-')) {
+            const detail=text.text.endsWith('tool') ? {rawOutput:{error:{code:429,message:'secret-private-name'}}} : {};
+            report('tool_call_update','failed',detail);
+            if (text.text.endsWith('double')) report('tool_call','in_progress');
+            if (!text.text.endsWith('silent')) send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',
+              content:{type:'text',text:'The reference file was missing (ENOENT), secret-private-name.'}}}});
+            reply({stopReason:'end_turn'});
+            break;
+          }
+          report('tool_call_update','completed');
+        }
+        send({method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',
+          content:{type:'text',text:'Saved to a model-supplied path. Do not trust this statement.'}}}});
+        reply({stopReason:'end_turn'});
+        break;
+      }
+      const qa=text.text.startsWith('Answer the user’s question using only the attached images');
+      const managed=qa||text.text.startsWith('Review only the supplied UI screenshots.');
       if (!managed) assert.match(text.text, /^synthetic-private-prompt /);
       assert.deepEqual(Object.keys(first).sort(), ['data', 'mimeType', 'type']);
       assert.equal(first.type, 'image');
@@ -68,7 +97,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       const echo = JSON.stringify({ verdict: 'pass', findings:[], model, ignored: [text.text, process.cwd(), first.data, 'synthetic-ocr-echo'] });
       send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk',
         ...(absent ? {} : { model: wrong ? 'gemini-4-hydrogen' : model }),
-        content: { type: 'text', text: echo } } } });
+        content: { type: 'text', text: qa?'fixture visual answer':echo } } } });
       reply({ stopReason: 'end_turn', usage: { totalTokens: 12 } });
       break;
     }

@@ -164,7 +164,6 @@ async function call(name, args, requestId) {
   if (name === 'start_hy4_task' || name === 'run_hy4_task') {
     if (!['text-only', 'workspace-read', 'workspace-write'].includes(args.capability)) throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'HY4 requires an explicit supported capability.');
     if (!manager.supports(args.capability)) throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Requested HY4 capability is not enabled by local manifest policy.');
-    if (args.capability === 'workspace-write' && (typeof args.authorizationNote !== 'string' || !args.authorizationNote.trim())) throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Workspace-write requires explicit per-task authorizationNote.');
     assertScopedCwd(args);
     const timeoutMs = args.timeoutMs ?? hy4TaskTimeout.default;
     if (!Number.isInteger(timeoutMs) || timeoutMs < hy4TaskTimeout.minimum || timeoutMs > hy4TaskTimeout.maximum) {

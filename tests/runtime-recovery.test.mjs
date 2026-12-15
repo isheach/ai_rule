@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -45,6 +46,71 @@ async function fixture(t) {
   const start = () => startDaemon(config, { broker: { ready: async () => false }, worker: { readiness: async () => ({}) } });
   return { config, clientFile, stateFile, checkpointFile, access, state, start };
 }
+
+test('a slow loopback probe is retried once and concurrent callers send only their own RPC', async t => {
+  const f = await fixture(t);
+  const calls = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { method } = JSON.parse(body);
+    calls.push(method);
+    if (calls.length === 1) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{'); // even a timeout while reading a partial reply should recover
+      return;
+    }
+    res.end(JSON.stringify(method === 'ping' ? { protocol: 1 } : { method }));
+  });
+  server.listen(f.config.port, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    writePrivateJson(f.clientFile, f.access);
+    const client = new RuntimeClient(f.config);
+    client.startDemandService = () => assert.fail('must not restart a busy service');
+    assert.deepEqual(await Promise.all([client.call('wait', {}, { waitMs: 5 }), client.call('get', {}, {})]),
+      [{ method: 'wait' }, { method: 'get' }]);
+    assert.deepEqual(calls.slice(0, 2), ['ping', 'ping']);
+    assert.deepEqual(calls.slice(2).sort(), ['get', 'wait']);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('probe timeouts stop before dispatch and task timeouts never replay a submission', async () => {
+  const client = new RuntimeClient({ port: 1 });
+  const calls = [];
+  const timeout = new DOMException('timeout', 'TimeoutError');
+  client.startDemandService = () => assert.fail('busy never means stopped');
+  client.request = async method => { calls.push(method); throw timeout; };
+  await assert.rejects(client.call('start'), { code: 'RUNTIME_PROBE_TIMEOUT' });
+  assert.deepEqual(calls, ['ping', 'ping']);
+  calls.length = 0;
+  client.request = async method => {
+    calls.push(method);
+    if (method === 'ping') return { protocol: 1 };
+    throw timeout;
+  };
+  await assert.rejects(client.call('start'), error => error === timeout);
+  assert.deepEqual(calls, ['ping', 'start']);
+});
+
+test('caller cancellation and protocol mismatches stop probe recovery immediately', async () => {
+  const control = new AbortController();
+  const client = new RuntimeClient({ port: 1 }, { signal: control.signal });
+  let count = 0;
+  client.request = async () => { count++; return { protocol: 2 }; };
+  await assert.rejects(client.call('wait'), { code: 'RUNTIME_PROTOCOL_MISMATCH' });
+  assert.equal(count, 1);
+  client.request = async () => {
+    count++;
+    control.abort(new DOMException('caller timeout', 'TimeoutError'));
+    throw control.signal.reason;
+  };
+  await assert.rejects(client.call('wait'), error => error === control.signal.reason);
+  assert.equal(count, 2);
+});
 
 test('a second daemon cannot write a local credential or an empty ledger on an occupied port', async t => {
   const f = await fixture(t);

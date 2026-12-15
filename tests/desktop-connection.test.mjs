@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { setImmediate as flush } from 'node:timers/promises';
-const sandbox = { window: {}, crypto: webcrypto, AbortSignal, AbortController };
+const sandbox = { window: {}, crypto: webcrypto, AbortSignal, AbortController,
+  EventSource: class { constructor() { assert.fail('The panel must not open a streaming response'); } } };
 vm.runInNewContext(fs.readFileSync(new URL('../bridges/runtime/ui/connection.js', import.meta.url), 'utf8'), sandbox);
 
-function harness({ snapshot = () => 200, exchange = () => 200, initialTicket, native = true,
+function harness({ hidden = () => false, snapshot = () => 200, exchange = () => 200, initialTicket, native = true,
   credential = () => 'grant', snapshotBody = () => ({ revision: 0, csrf: 'test' }), autoTicket = true } = {}) {
-  const calls = [], states = [], accepted = [], streams = [], pending = new Map(), hostMessages = [], ticketIds = [];
+  const calls = [], states = [], accepted = [], pending = new Map(), hostMessages = [], ticketIds = [];
   let seq = 0, now = 0, listener, releaseBody, lastSnapshotSignal;
   const timers = {
     setTimeout(fn, ms) { const id = ++seq; pending.set(id, { fn, due: now + Math.max(0, ms) }); return id; },
@@ -29,7 +30,7 @@ function harness({ snapshot = () => 200, exchange = () => 200, initialTicket, na
     }
   } : null;
   const connection = sandbox.window.createConsoleConnection({
-    timers, host, initialTicket, clock: () => now, accept: data => accepted.push(data), status: (state, sec) => states.push([state, sec]),
+    timers, host, initialTicket, hidden, accept: data => accepted.push(data), status: (state, sec) => states.push([state, sec]),
     async fetcher(url, options) {
       calls.push([url, options.method ?? 'GET']);
       if (url === '/api/session') {
@@ -42,8 +43,7 @@ function harness({ snapshot = () => 200, exchange = () => 200, initialTicket, na
       if (status === 'hang-body') return { ok: true, status: 200, json: () => new Promise(() => {}) };
       if (status === 'controlled-body') return { ok: true, status: 200, json: () => new Promise(resolve => { releaseBody = resolve; }) };
       return { ok: status === 200, status, json: async () => snapshotBody() };
-    },
-    newStream() { const s = { addEventListener() {}, close() { this.closed = true; } }; streams.push(s); return s; }
+    }
   });
   function earliest() { return [...pending].sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0]; }
   async function next() {
@@ -59,7 +59,7 @@ function harness({ snapshot = () => 200, exchange = () => 200, initialTicket, na
     }
     now = Math.max(now, end);
   }
-  return { connection, next, advance, calls, states, streams, accepted, pending, hostMessages, ticketIds,
+  return { connection, next, advance, calls, states, accepted, pending, hostMessages, ticketIds,
     lastSnapshotSignal: () => lastSnapshotSignal,
     poke: () => listener?.({ data: 'reconnect' }),
     probe: () => listener?.({ data: 'probe' }),
@@ -73,9 +73,7 @@ test('an offline launch recovers and a native credential expiry renews once with
   h.connection.start(); await h.next(); assert.deepEqual(h.states.at(-1), ['offline', 1]);
   status = 401; h.poke(); h.poke(); h.connection.refresh(); await h.next();
   assert.equal(h.calls.filter(c => c === 'ticket').length, 1); assert.equal(h.accepted.length, 1);
-  h.streams[0].onopen(); assert.equal(h.states.at(-1)[0], 'live');
-  h.streams[0].onerror(); await h.next(); assert.equal(h.states.at(-1)[0], 'polling');
-  assert.ok(h.streams[0].closed); await h.next(); assert.equal(h.streams.length, 2);
+  assert.equal(h.states.at(-1)[0], 'polling');
   assert.ok(h.calls.every(c => c === 'ticket' || ['/api/snapshot', '/api/session'].includes(c[0])));
   assert.ok(h.hostMessages.some(message => message.startsWith('data:auth:')));
   h.connection.stop(); assert.equal(h.pending.size, 0);
@@ -101,7 +99,6 @@ test('the native panel reports a missing connection record and continues read-on
   assert.ok(h.calls.every(call => call === 'ticket' || call[0] === '/api/snapshot'));
   credential = 'grant'; await h.next();
   assert.equal(h.accepted.length, 1);
-  assert.equal(h.streams.length, 1);
   h.connection.stop();
 });
 
@@ -149,23 +146,48 @@ test('a timed-out ticket request ignores its late native grant and uses only the
   h.connection.stop();
 });
 
-test('a half-open stream does not block polling and an explicit wake replaces it', async () => {
-  let revision = 0;
-  const h = harness({ snapshotBody: () => ({ revision, csrf: 'test' }) });
+test('visible and hidden panels use only finite reads, coalesce wakes and keep one timer', async () => {
+  let revision = 0, hidden = false;
+  const h = harness({ hidden: () => hidden, snapshotBody: () => ({ revision: ++revision, csrf: 'test' }) });
   h.connection.start(); await h.next();
-  assert.equal(h.accepted.at(-1).revision, 0);
-  h.streams[0].onopen();
-  // Simulate a stream that stays open without another event. The existing
-  // poll must still deliver a real authenticated revision.
-  revision += 1; await h.next();
-  assert.equal(h.accepted.at(-1).revision, 1);
-  assert.equal(h.streams.length, 1);
-  revision += 1; h.connection.refresh(); await h.next();
-  assert.equal(h.accepted.at(-1).revision, 2);
-  assert.equal(h.streams.length, 2);
-  assert.equal(h.streams[0].closed, true);
-  assert.notEqual(h.streams[1].closed, true);
-  h.connection.stop();
+  await h.advance(4999); assert.equal(h.accepted.length, 1);
+  hidden = true; await h.advance(1); assert.equal(h.accepted.length, 2);
+  await h.advance(59999); assert.equal(h.accepted.length, 2);
+  await h.advance(1); assert.equal(h.accepted.length, 3);
+  for (let i = 0; i < 1440; i++) await h.next();
+  assert.equal(h.accepted.length, 1443);
+  assert.equal(h.pending.size, 1);
+  hidden = false;
+  h.connection.refresh(); h.poke(); await h.advance(0);
+  assert.equal(h.accepted.length, 1444);
+  assert.equal(h.calls.length, 1444);
+  assert.ok(h.calls.every(c => c[0] === '/api/snapshot' && c[1] === 'GET'));
+  h.connection.stop(); assert.equal(h.pending.size, 0);
+});
+
+test('same-session stale revisions are ignored and browser snapshots never open an event stream', async () => {
+  let revision = 5;
+  const h = harness({native:false, snapshotBody: () => ({ revision, csrf: 'browser' })});
+  h.connection.start(); await h.next();
+  revision = 3; await h.next();
+  assert.deepEqual(h.accepted.map(v => v.revision), [5]);
+  revision = 6; await h.next();
+  assert.deepEqual(h.accepted.map(v => v.revision), [5,6]);
+  h.connection.stop(); assert.equal(h.pending.size, 0);
+});
+
+test('an in-flight read coalesces refreshes into one follow-up without overlap', async () => {
+  let reads = 0;
+  const h = harness({snapshot: () => ++reads === 1 ? 'controlled-body' : 200,
+    snapshotBody: () => ({ revision: 2, csrf: 'test' })});
+  h.connection.start(); await h.next();
+  h.poke(); h.poke(); h.connection.refresh();
+  await h.advance(5100); assert.equal(reads, 1);
+  h.releaseBody({revision: 1, csrf: 'test'}); await flush();
+  await h.advance(0); assert.equal(reads, 2);
+  assert.deepEqual(h.accepted.map(v => v.revision), [1,2]);
+  assert.equal(h.pending.size, 1);
+  h.connection.stop(); assert.equal(h.pending.size, 0);
 });
 
 test('native probe receives liveness and failed reads advertise a bounded retry', async () => {

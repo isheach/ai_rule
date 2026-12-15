@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { nativeCoordinatorRole } from '../dispatch/policy.mjs';
 
 const UUID = /^[a-f0-9-]{36}$/i;
 const MAX_META = 256 * 1024;
@@ -77,12 +78,24 @@ function readTurn(file) {
       while (at < end - offset) {
         const newline = buffer.indexOf(10, at);
         const stop = newline < 0 ? count : newline;
-        const header = buffer.toString('utf8', at, Math.min(stop, at + 200));
-        if (/^\s*\{\s*(?:(?:"timestamp"\s*:\s*"[^"]*"|"ordinal"\s*:\s*\d+)\s*,\s*)*"type"\s*:\s*"turn_context"\s*[,}]/.test(header)) {
-          if (stop - at > MAX_META) throw Error('turn metadata exceeds the local limit');
-          const event = JSON.parse(buffer.toString('utf8', at, stop));
-          if (!event.payload || typeof event.payload !== 'object') throw Error('invalid turn metadata');
-          last = event.payload;
+        // JSON member order is not part of the host contract. Inspect only
+        // candidate records, and never trust an embedded event in tool output.
+        const line = buffer.subarray(at, stop);
+        if (line.includes('"turn_context"')) {
+          if (line.length > MAX_META) {
+            // A multi-MiB tool event may contain a copy of a turn. Skip it
+            // only when the outer type is known before any nested object.
+            const prefix = line.toString('utf8', 0, MAX_META);
+            const outer = /^\s*\{[^{}\[\]]*?"type"\s*:\s*"([^"\\]+)"/.exec(prefix);
+            if (!outer || outer[1] === 'turn_context') throw Error('turn metadata exceeds the local limit');
+            at = stop + 1;
+            continue;
+          }
+          const event = JSON.parse(line.toString('utf8'));
+          if (event?.type === 'turn_context') {
+            if (!event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload)) throw Error('invalid turn metadata');
+            last = event.payload;
+          }
         }
         at = stop + 1;
       }
@@ -93,6 +106,21 @@ function readTurn(file) {
   } finally { fs.closeSync(fd); }
 }
 
+function threadIndex(sessionsRoot) {
+  const home = path.dirname(sessionsRoot);
+  // Desktop schema generations can coexist after an upgrade. Never consult
+  // a stale generation if the newest one cannot attest the current thread.
+  let latest;
+  for (const name of fs.readdirSync(home)) {
+    const match = /^state_(0|[1-9]\d*)\.sqlite$/.exec(name);
+    if (!match) continue;
+    const generation = BigInt(match[1]);
+    if (!latest || generation > latest.generation) latest = { name, generation };
+  }
+  if (!latest) throw Error('host thread index is missing');
+  return path.join(home, latest.name);
+}
+
 function activeTurn(anchor, files, sessionsRoot) {
   const id = anchor.id.toLowerCase();
   const suffix = new RegExp('-' + id + '_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.jsonl$', 'i');
@@ -101,14 +129,19 @@ function activeTurn(anchor, files, sessionsRoot) {
 
   // Only the desktop's read-only thread index selects a continuation. The
   // original rollout remains authoritative for the parent chain and scopes.
-  const dbFile = path.join(path.dirname(sessionsRoot), 'state_5.sqlite');
+  const dbFile = threadIndex(sessionsRoot);
   const dbStat = fs.lstatSync(dbFile);
   if (!dbStat.isFile() || dbStat.isSymbolicLink()) throw Error('host thread index is not a regular local file');
   const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
   const db = new DatabaseSync(dbFile, { readOnly: true });
   let indexed;
   try {
-    indexed = db.prepare('select rollout_path from threads where id = ?').get(anchor.id)?.rollout_path;
+    if (!db.prepare("select 1 from sqlite_schema where type = 'table' and name = 'threads'").get()) {
+      throw Error('host thread index lacks the threads table');
+    }
+    const rows = db.prepare('select rollout_path from threads where id = ? limit 2').all(anchor.id);
+    if (rows.length > 1) throw Error('host thread index has ambiguous rollout paths');
+    indexed = rows[0]?.rollout_path;
   } finally { db.close(); }
   if (typeof indexed !== 'string' || !path.isAbsolute(indexed)) throw Error('active rollout is missing from the host thread index');
   let indexedFile;
@@ -137,10 +170,10 @@ function activeTurn(anchor, files, sessionsRoot) {
 
 function callerFromTurn(turn) {
   const { model, effort } = turn ?? {};
-  if (typeof model !== 'string' || !/^[a-z0-9][a-z0-9_.:-]{0,95}$/i.test(model)) return { role: 'unverified', evidence: 'host_chain_only' };
+  if (model === undefined) return { role: 'unverified', evidence: 'host_chain_only' };
+  if (typeof model !== 'string' || !/^[a-z0-9][a-z0-9_.:-]{0,95}$/i.test(model)) return { role: 'other', evidence: 'codex_turn_metadata' };
   const reasoning = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort) ? effort : null;
-  const role = model === 'gpt-6.2-sol' ? (reasoning === 'max' ? 'sol' : reasoning ? 'other' : 'unverified')
-    : ['gpt-6-astra', 'gpt-6.2-astra'].includes(model) ? 'astra' : 'other';
+  const role = nativeCoordinatorRole(model, reasoning);
   return { role, evidence: 'codex_turn_metadata', model, reasoning_effort: reasoning };
 }
 
@@ -158,6 +191,38 @@ function declaredWorkspaceRoots(payload) {
 }
 
 const turnCanWrite = turn => ['workspace-write', 'danger-full-access'].includes(turn?.sandbox_policy?.type);
+
+function writeRules(turn) {
+  const policy = turn?.file_system_sandbox_policy ?? turn?.permission_profile?.file_system;
+  if ((policy?.kind ?? policy?.type) === 'restricted' && Array.isArray(policy.entries)) {
+    return policy.entries.flatMap(entry => {
+      const file = entry.path?.type === 'path' && absoluteCwd(entry.path.path);
+      if (file) return [{ path: path.resolve(file), write: entry.access === 'write' }];
+      if (entry.path?.value?.kind === 'root') return [{ path: null, write: entry.access === 'write' }];
+      return [];
+    });
+  }
+  if (turn?.sandbox_policy?.type === 'workspace-write') {
+    return [turn.cwd, ...(turn.sandbox_policy.writable_roots ?? [])].map(absoluteCwd)
+      .filter(Boolean).map(file => ({ path: path.resolve(file), write: true }));
+  }
+  return null;
+}
+
+export function hostAllowsWrite(host, target) {
+  if (host.workspaceWrite !== true) return false;
+  return (host.writeRules ?? []).every(rules => {
+    let depth = -2, allowed = false;
+    for (const rule of rules) {
+      const relative = rule.path && path.relative(rule.path, target);
+      if (relative && (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))) continue;
+      const length = rule.path?.length ?? -1;
+      if (length > depth) { depth = length; allowed = rule.write; }
+      else if (length === depth && !rule.write) allowed = false;
+    }
+    return allowed;
+  });
+}
 
 // A root rollout must prove a known host origin. A missing or arbitrary source
 // at the end of the chain is not treated as a root.
@@ -217,11 +282,12 @@ export function resolveRootChain({ sessionsRoot = defaultSessionsRoot(), childId
       const rootWorkspaceRoots = declaredWorkspaceRoots(payload);
       const result = { childId, rootChatId: current, rootCwd: cwd, childCwd, rootWorkspaceRoots, childWorkspaceRoots, chain };
       if (!inspectCaller) return result;
-      const childTurn = activeTurn(chain[0], files, root);
-      const rootTurn = chain.length === 1 ? childTurn : activeTurn(chain.at(-1), files, root);
+      const turns = chain.map(anchor => activeTurn(anchor, files, root));
+      const childTurn = turns[0], rootTurn = turns.at(-1);
       return { ...result, caller: callerFromTurn(childTurn),
         activeRootCwd: absoluteCwd(rootTurn?.cwd), activeChildCwd: absoluteCwd(childTurn?.cwd),
-        workspaceWrite: turnCanWrite(rootTurn) && (!childTurn?.sandbox_policy || turnCanWrite(childTurn)) };
+        writeRules: turns.map(writeRules).filter(rules => rules !== null),
+        workspaceWrite: turnCanWrite(rootTurn) && turns.every(turn => !turn?.sandbox_policy || turnCanWrite(turn)) };
     }
     if (!spawn || typeof spawn !== 'object' || Array.isArray(spawn) || !UUID.test(parent) || parent === current) {
       throw Error('malformed subagent parent metadata in rollout chain');

@@ -1,5 +1,6 @@
 // Invoked by Claude Code as its native PreToolUse hook, in exec form.
 import fs from 'node:fs';
+import { hostAllowsWrite } from '../pool/host.mjs';
 import { canonicalFileWithin, exactWriteFor, pathKey, scopeAllows, sha256 } from '../hy4/policy.mjs';
 
 function verifyEvent(scope, event) {
@@ -12,6 +13,7 @@ function verifyEvent(scope, event) {
   }
   if (!['Edit', 'Write'].includes(tool)) return false;
   const target = canonicalFileWithin(scope.cwd, input.file_path, 'provider write');
+  if (scope.hostWriteRules && !hostAllowsWrite({ workspaceWrite: true, writeRules: scope.hostWriteRules }, target)) return false;
   const exists = fs.existsSync(target);
   if (tool === 'Edit' && (!exists || typeof input.old_string !== 'string' || typeof input.new_string !== 'string')) return false;
   if (tool === 'Write' && typeof input.content !== 'string') return false;

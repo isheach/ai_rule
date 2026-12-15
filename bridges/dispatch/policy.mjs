@@ -5,21 +5,15 @@
 // the prompt, a log, a filename or a keyword to guess a purpose. A caller that
 // does not select a purpose gets `general`, whatever the prompt says.
 //
-// Layers:
-//   general/coordinating -> gpt-6.2-sol (max) -> DSH's configured
-//     opencode-go/deepseek-v4.1-flash by default, WorkBuddy DSF selectable.
-//   computer_operation, acceptance, writing, image_generation,
-//     image_recognition -> gpt-6.1-terra (max), through the real native host
-//     on the subscription source or the protected Terra client on the API
-//     source.
-//
+// Every unspecific request stays at the host, including specialist purposes.
+// Backends are selected by the current explicit request or a verified opt-in.
 // No backend or model is invented here. Unsupported combinations fail closed
 // and name the supported choices.
 
 import { assertAgentAllowed, dispatchPath, PATH_PROPERTIES } from './path.mjs';
 
 export const DISPATCH_SCHEMA = 1;
-export const DISPATCH_POLICY_VERSION = '2026-12-02.dispatch-path-r1';
+export const DISPATCH_POLICY_VERSION = '2026-12-15.current-chat';
 
 export const DispatchSource = Object.freeze({
   SUBSCRIPTION: 'subscription',
@@ -66,6 +60,16 @@ export const DSH_MODEL = 'deepseek-v4.1-flash';
 export const DSH_REASONING_EFFORT = 'max';
 export const WORKBUDDY_MODEL = 'deepseek-v4-flash';
 export const WORKBUDDY_REASONING_EFFORT = 'max';
+
+// Identify the native caller from verified turn or receipt metadata. Choosing a
+// model for a new request is separate and still follows its configured route.
+export function nativeCoordinatorRole(model, effort) {
+  if (typeof model !== 'string' || model.length > 96) return 'other';
+  const family = /^gpt-[1-9]\d*(?:\.(?:0|[1-9]\d*)){0,2}-(astra|sol)$/.exec(model)?.[1];
+  if (family === 'astra') return 'astra';
+  if (family === 'sol' && effort === SOL_REASONING_EFFORT) return 'sol';
+  return 'other';
+}
 
 const PURPOSE_ALIASES = Object.freeze({
   general: Purpose.GENERAL,
@@ -243,17 +247,27 @@ export function resolveDispatch(input = {}) {
   const purposeExplicit = input.purpose !== undefined && input.purpose !== null && input.purpose !== '';
   const purpose = normalizePurpose(input.purpose);
   const explicitBackend = normalizeBackend(input.backend);
-  const choice = dispatchPath(input);
+  const local=!explicitBackend;
+  const choice = dispatchPath(local ? {...input,stopAt:input.stopAt==='sol'||input.entryStructure==='sol'?'sol':'astra'} : input);
+  const hostSelf=local && choice.stopAt==='astra';
   const usesExecutor = choice.stopAt === 'executor';
-  const specialist = usesExecutor && SPECIALIST_PURPOSES.has(purpose);
+  const geminiArt = usesExecutor && purpose === Purpose.IMAGE_GENERATION && source === DispatchSource.SUBSCRIPTION;
+  const render = geminiArt && explicitBackend === Backend.GEMINI;
+  const directProvider=LOCAL_PROVIDERS.includes(explicitBackend);
+  if (purpose===Purpose.IMAGE_GENERATION && explicitBackend===Backend.ANTIGRAVITY_CLAUDE)
+    throw new DispatchPolicyError('NATIVE_BITMAP_UNAVAILABLE','This Antigravity Claude entry can author SVG or Canvas through studio, not native bitmap generation. No substitute was invoked.');
+  if(purpose===Purpose.IMAGE_GENERATION && directProvider && !render)
+    throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT','The requested entry does not expose native bitmap generation.');
+  const specialist = usesExecutor && SPECIALIST_PURPOSES.has(purpose) && !directProvider && !render;
   if (!usesExecutor && explicitBackend) assertAgentAllowed(choice, explicitBackend);
 
   let backend;
-  if (explicitBackend === null) backend = specialist ? Backend.TERRA : Backend.DSH;
+  if (explicitBackend === null) backend = null;
   else if (specialist && explicitBackend !== Backend.TERRA) {
+    const supported = geminiArt ? [Backend.TERRA, Backend.GEMINI] : [Backend.TERRA];
     throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT',
-      `${purpose} tasks are routed to ${TERRA_MODEL}; ${explicitBackend} is not a supported backend for that purpose.`,
-      { purpose, requested_backend: explicitBackend, supported: [Backend.TERRA] });
+      `${purpose} supports ${supported.join(' or ')}. The requested backend ${explicitBackend} is not supported.`,
+      { purpose, requested_backend: explicitBackend, supported });
   } else if (!specialist && explicitBackend === Backend.TERRA) {
     throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT',
       `Terra is selected only for explicitly specialized purposes; general/coordinating work uses ${SOL_MODEL}.`,
@@ -264,7 +278,8 @@ export function resolveDispatch(input = {}) {
 
   const executor = !usesExecutor ? null : backend === Backend.DSH ? dshExecutor()
     : backend === Backend.WORKBUDDY_DSF ? workBuddyExecutor()
-      : backend === Backend.TERRA ? terraExecutor(source) : providerExecutor(backend);
+      : backend === Backend.TERRA ? terraExecutor(source)
+      : render ? { ...providerExecutor(backend), transport:'agy-acp-generate-image' } : providerExecutor(backend);
   const parent = !usesExecutor ? null : specialist || choice.dispatchVia === 'entry' ? choice.entryStructure : 'sol';
   const direct = usesExecutor && !specialist && parent === 'astra';
   const required = usesExecutor ? CAPABILITY_POLICY[purpose].required : [];
@@ -276,25 +291,26 @@ export function resolveDispatch(input = {}) {
     source_explicit: sourceExplicit,
     purpose,
     purpose_explicit: purposeExplicit,
-    layer: specialist ? 'specialist' : direct ? 'direct-executor' : choice.stopAt === 'astra' ? 'entry' : 'coordinator',
+    host_execution:hostSelf, external_requested:!!explicitBackend,
+    layer: hostSelf ? 'entry' : specialist ? 'specialist' : direct ? 'direct-executor' : choice.stopAt === 'astra' ? 'entry' : 'coordinator',
     dispatch_path: choice,
     executor_parent: parent,
-    coordinator: specialist || direct || choice.stopAt === 'astra' ? null : coordinator(source),
+    coordinator: hostSelf || specialist || direct || choice.stopAt === 'astra' ? null : coordinator(source),
     executor: executor ? Object.freeze(executor) : null,
-    backend_source: explicitBackend === null ? 'default' : 'explicit',
+    backend_source: explicitBackend === null ? 'current-chat' : 'explicit',
     output: usesExecutor ? CAPABILITY_POLICY[purpose].output : 'text',
     capabilities: Object.freeze({
       required,
-      transport: specialist
+      transport: render ? 'agy-acp-generate-image' : specialist
         ? (source === DispatchSource.API ? 'protected-terra-actions' : 'native-host')
         : usesExecutor ? 'executor-native' : 'host-self',
-      media: 'excluded-by-default',
+      media: render ? 'optional-reference-images' : 'excluded-by-default',
       keyword_matching: 'disabled'
     }),
     choices: Object.freeze({
       sources: SOURCES,
       purposes: PURPOSES,
-      backends: specialist ? Object.freeze([Backend.TERRA]) : GENERAL_BACKENDS
+      backends: geminiArt ? Object.freeze([Backend.TERRA, Backend.GEMINI]) : specialist ? Object.freeze([Backend.TERRA]) : GENERAL_BACKENDS
     })
   });
 }
@@ -302,11 +318,17 @@ export function resolveDispatch(input = {}) {
 // A subscription host entry cannot execute native Terra itself and must not
 // pretend it can. These handoffs keep the selected route and tell the host what
 // to invoke. They never contain a fabricated task ID.
+export const localExecution = (purpose='general') => ({
+  status:'host_execution',backend:'current-chat',purpose,dispatch_required:false,dispatched:false,
+  model_call:false,task_created:false,coordinator:null,executor:null,
+  next_step:'由当前对话自行完成。只有用户明确要求其他执行者时才调用相应入口。'
+});
 export const resolveLayerDispatch = resolveDispatch;
 export const resolveLayeredDispatch = resolveDispatch;
 
 export function hostHandoff(plan, { reason = null } = {}) {
   if (!plan || plan.schema !== DISPATCH_SCHEMA) throw new DispatchPolicyError('DISPATCH_PLAN_INVALID', 'A resolved dispatch plan is required.');
+  if (plan.host_execution) return {...localExecution(plan.purpose),dispatch:plan};
   if (!plan.executor) {
     const terminal = plan.dispatch_path.stopAt;
     return { status: 'native_handoff', reason_code: reason ?? 'NATIVE_TERMINAL_REQUIRED', handoff: true,

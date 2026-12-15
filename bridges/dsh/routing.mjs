@@ -398,7 +398,7 @@ export class RoutingCoordinator {
   async submit(taskInput, options = {}) {
     const task = basicTask(taskInput);
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Options must be an object.');
-    const allowedOptions = new Set(['sessionMode', 'requestedBackend', 'preAdmissionProbe', 'allowWorkspaceWrite', 'continuationOfTaskId', 'repairOfTaskId', 'taskCapability', 'allowHy4Fallback']);
+    const allowedOptions = new Set(['sessionMode', 'requestedBackend', 'preAdmissionProbe', 'allowWorkspaceWrite', 'executionGrant', 'continuationOfTaskId', 'repairOfTaskId', 'taskCapability', 'allowHy4Fallback']);
     for (const key of Object.keys(options)) if (!allowedOptions.has(key)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, `Unknown routing option: ${key}`);
     const sessionMode = options.sessionMode ?? 'DSH';
     if (!['DSH', 'HY4'].includes(sessionMode)) {
@@ -414,6 +414,11 @@ export class RoutingCoordinator {
     if (options.allowWorkspaceWrite !== undefined && typeof options.allowWorkspaceWrite !== 'boolean') {
       throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'allowWorkspaceWrite must be boolean.');
     }
+    if (options.executionGrant !== undefined && options.executionGrant !== null
+      && (typeof options.executionGrant !== 'object' || options.executionGrant.schema !== 1
+        || typeof options.executionGrant.write !== 'boolean' || typeof options.executionGrant.source !== 'string')) {
+      throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'executionGrant must be a normalized grant from the verified host chain.');
+    }
     if (options.taskCapability !== undefined && task.capability !== undefined && options.taskCapability !== task.capability) {
       throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'taskCapability conflicts with task.capability.');
     }
@@ -425,8 +430,13 @@ export class RoutingCoordinator {
     if (task.permissionMode === 'workspace-write' && taskCapability !== 'workspace-write' && !ordinaryDsh) {
       throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Workspace writes require the explicit workspace-write capability.');
     }
-    if (task.permissionMode === 'workspace-write' && (options.allowWorkspaceWrite !== true || (!ordinaryDsh && !task.authorizationNote))) {
-      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Workspace writes require local routing allowWorkspaceWrite AND an explicit user-approval reference.');
+    if (options.executionGrant && options.executionGrant.cwd !== task.cwd) {
+      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'The verified execution grant does not match the requested working directory.');
+    }
+    if (task.permissionMode === 'workspace-write'
+      && (options.allowWorkspaceWrite !== true || (options.executionGrant && options.executionGrant.write !== true))) {
+      throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED,
+        'Workspace writes require the verified host grant and local routing permission; authorizationNote is audit text, not a grant.');
     }
     if (taskCapability === 'workspace-write' && task.permissionMode !== 'workspace-write') {
       throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'The workspace-write capability requires workspace-write permission; it cannot be downgraded to read-only.');

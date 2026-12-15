@@ -133,5 +133,5 @@ export function resolveContext({ config, reference, sessionsRoot = defaultSessio
     chainLength: resolved.chain.length, rootCwd: resolved.rootCwd, childCwd: resolved.childCwd,
     rootWorkspaceRoots: resolved.rootWorkspaceRoots, childWorkspaceRoots: resolved.childWorkspaceRoots,
     activeRootCwd: resolved.activeRootCwd, activeChildCwd: resolved.activeChildCwd, workspaceWrite: resolved.workspaceWrite,
-    ...(inspectCaller ? { caller: resolved.caller } : {}) };
+    ...(inspectCaller ? { caller: resolved.caller, writeRules: resolved.writeRules } : {}) };
 }

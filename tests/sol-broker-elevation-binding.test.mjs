@@ -132,6 +132,10 @@ test('OpenCode Go upgrade selects the protected binary action and rejects mixed 
   const request = { bundlePath: 'C:\\Temp\\broker-source.json', enableOpenCodeGo: true, allowBriefRestart: true };
   const upgrade = prepareElevation(sources(), request);
   assert.match(upgrade.invocation, /-EnableOpenCodeGo -AllowBriefRestart$/);
+  const direct = prepareElevation(sources(), { ...request, openCodeRoute: 'physical' });
+  assert.match(direct.invocation, /-EnableOpenCodeGo -OpenCodeRoute physical -AllowBriefRestart$/);
+  assert.throws(() => prepareElevation(sources(), { ...request, openCodeRoute: 'arbitrary' }), /Invalid OpenCode route/);
+  assert.throws(() => prepareElevation(sources(), { enableLunaApi: true, openCodeRoute: 'physical' }), /Invalid OpenCode route/);
   const elevatedBundleLimit = Number(elevated.match(/\$stream\.Length -gt (\d+)/)?.[1]);
   assert.ok(upgrade.bundle.length <= elevatedBundleLimit, 'The reviewed bundle must fit the elevated reader.');
   assert.doesNotMatch(upgrade.invocation, / -Install| -SetKey| -Enable(?:Terra|Luna)Api| -RequestsPerHour/);

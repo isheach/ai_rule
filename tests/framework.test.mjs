@@ -20,6 +20,41 @@ test('route parser ignores unrelated web search route', () => {
   assert.throws(() => configuredRoute('- id: something-else'), /Cannot locate/);
 });
 test('preflight checks mock CLI flags and route without paid call', () => { assert.equal(preflight(cli).configured_route.provider, 'opencode-go'); });
+test('a transient headless help failure retries just the local probe once', t => {
+  const folder = temp();
+  t.after(() => fs.rmSync(folder,{recursive:true,force:true}));
+  const entry = path.join(folder,'transient.mjs');
+  const log = path.join(folder,'probes.txt');
+  fs.writeFileSync(entry, `import fs from 'node:fs';
+const log = ${JSON.stringify(log)};
+const op = process.argv.at(-1);
+fs.appendFileSync(log,op+'\\n');
+if(op==='--help' && fs.readFileSync(log,'utf8').split('--help').length===2) {
+  console.error('EBUSY');process.exit(1);
+}
+await import(${JSON.stringify(new URL('./mock-dsh.mjs', import.meta.url).href)});`);
+  assert.equal(preflight({ ...cli, prefix:[entry] }).configured_route.provider,'opencode-go');
+  assert.equal(fs.readFileSync(log,'utf8'),'--version\n--help\n--help\n--dump-config\n');
+});
+test('a silent headless help exit has one local retry, and a persistent failure stops there', t => {
+  const folder=temp();
+  t.after(()=>fs.rmSync(folder,{recursive:true,force:true}));
+  const entry=path.join(folder,'silent.mjs'), log=path.join(folder,'calls.txt');
+  fs.writeFileSync(entry,`import fs from 'node:fs';
+const log=${JSON.stringify(log)};
+const mode=process.argv[2], arg=process.argv.at(-1);
+fs.appendFileSync(log,arg+'\\n');
+if(arg==='--help' && (mode==='always' || fs.readFileSync(log,'utf8').split('--help').length===2)) process.exit(1);
+await import(${JSON.stringify(new URL('./mock-dsh.mjs',import.meta.url).href)});`);
+  assert.equal(preflight({...cli,prefix:[entry,'once']}).configured_route.provider,'opencode-go');
+  assert.equal(fs.readFileSync(log,'utf8'),'--version\n--help\n--help\n--dump-config\n');
+  fs.writeFileSync(log,'');
+  assert.throws(()=>preflight({...cli,prefix:[entry,'always']}),{preflightStage:'headless_help'});
+  assert.equal(fs.readFileSync(log,'utf8'),'--version\n--help\n--help\n');
+});
+test('a preflight failure identifies the failing local step before generation', () => {
+  assert.throws(() => preflight({ ...cli, route: { model: 'unexpected' } }), { preflightStage: 'configured_route' });
+});
 test('workspace-write default and shell-free argument vector', () => {
   const cwd = temp(), t = validateTask(task(cwd, '中文 " ; & $()'));
   assert.equal(t.permissionMode, 'workspace-write');

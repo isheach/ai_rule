@@ -14,8 +14,7 @@ import {
   DispatchSource,
   DispatchPolicyError,
   LOCAL_PROVIDERS,
-  SOL_MODEL,
-  SOL_REASONING_EFFORT,
+  nativeCoordinatorRole,
   TERRA_MODEL,
   TERRA_REASONING_EFFORT,
   hostHandoff,
@@ -522,8 +521,9 @@ async function runGeneralCoordinator(plan, input, options) {
     }
     if (plan.dispatch_path.entryStructure === 'sol' && plan.source === DispatchSource.SUBSCRIPTION && ['completed', 'finished'].includes(result.status)) {
       const receipt = result.coordinator_receipt ?? result;
-      if (typeof (receipt.agent_id ?? receipt.task_id) !== 'string' || (receipt.returned_model ?? receipt.model) !== SOL_MODEL
-        || (receipt.returned_reasoning_effort ?? receipt.reasoning_effort) !== SOL_REASONING_EFFORT) {
+      const role = nativeCoordinatorRole(receipt.returned_model ?? receipt.model, receipt.returned_reasoning_effort ?? receipt.reasoning_effort);
+      const id = receipt.agent_id ?? receipt.task_id;
+      if (typeof id !== 'string' || !id.trim() || role !== 'sol') {
         result = { ...result, status: 'blocked', error_code: 'DISPATCH_DIRECT_SOL_EVIDENCE', message: 'The host did not confirm the Sol agent ID, model and reasoning effort.' };
       }
     }

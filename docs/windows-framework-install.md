@@ -110,7 +110,7 @@
 
 ### 订阅 Sol 与 OpenCode Go DSF
 
-默认由实际 Codex 订阅的 GPT-6.2 Sol Max 负责协调，DSH 通过 OpenCode Go 执行已登记的 `deepseek-v4.1-flash/max`。执行需要已就绪的 DSH headless、Windows 凭据 Broker 和你本人获准使用的 OpenCode Go 订阅。
+普通任务由当前对话执行。只有用户点名 DSF 时才需要准备 OpenCode Go 入口，使用已登记的 `deepseek-v4.1-flash/max`。执行需要已就绪的 DSH headless、Windows 凭据 Broker 和你本人获准使用的 OpenCode Go 订阅。
 
 新机缺少 Broker 时，使用 [OpenCode Go 首装脚本](../scripts/setup-opencode-go.ps1) 从普通用户桌面 PowerShell 预览。
 
@@ -142,7 +142,7 @@ $goSetup = Join-Path $repo 'scripts\setup-opencode-go.ps1'
 $agySetup = Join-Path $repo 'scripts\enable-antigravity-follow.ps1'
 $agyArgs = @{
     RuntimeConfig = $runtimeConfig
-    GeminiModel = Read-Host '本机 Gemini 模型 ID'
+    GeminiModel = Read-Host '本机 Gemini 默认模型 ID'
     ClaudeModel = Read-Host '本机 Antigravity Claude 模型 ID'
 }
 & $agySetup @agyArgs

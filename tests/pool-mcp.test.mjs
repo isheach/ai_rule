@@ -26,13 +26,16 @@ const COMMAND_TOOL = process.platform === 'win32' ? 'PowerShell' : 'Bash';
 const EXACT_COMMAND = 'Write-Output HY4_OK';
 const COMMANDS_TEST = Boolean(HOOK_SHELL) && process.env.HY4_TEST_COMMANDS === '1';
 
-function writeRollout(base, child, parent) {
+function writeRollout(base, child, parent, hostWrite = true) {
   const day = path.join(base, 'sessions', '2026', '11', '16');
   fs.mkdirSync(day, { recursive: true });
+  const cwd = path.join(base, 'workspace');
+  const turn = JSON.stringify({ type: 'turn_context', payload: { cwd,
+    sandbox_policy: { type: hostWrite ? 'workspace-write' : 'read-only' } } });
   fs.writeFileSync(path.join(day, `rollout-2026-11-16T00-00-00-${child}.jsonl`),
-    JSON.stringify({ type: 'session_meta', payload: { id: child, source: { subagent: { thread_spawn: { parent_thread_id: parent } } } } }) + '\n');
+    JSON.stringify({ type: 'session_meta', payload: { id: child, cwd, source: { subagent: { thread_spawn: { parent_thread_id: parent } } } } }) + '\n' + turn + '\n');
   fs.writeFileSync(path.join(day, `rollout-2026-11-16T00-00-01-${parent}.jsonl`),
-    JSON.stringify({ type: 'session_meta', payload: { id: parent, source: 'vscode', originator: 'codex_work_desktop' } }) + '\n');
+    JSON.stringify({ type: 'session_meta', payload: { id: parent, cwd, source: 'vscode', originator: 'codex_work_desktop' } }) + '\n' + turn + '\n');
 }
 
 function fixture({ clock = OFFPEAK, hy4 = false, runningCap = 3, acpMode = 'normal', allowWrite = false, allowCommands = false } = {}) {
@@ -114,6 +117,7 @@ function mcpClient(child) {
     rpc,
     async init() { return rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'pool-test', version: '1' } }); },
     async call(name, args) {
+      if(['run_pool_task','start_pool_task','preflight_pool_task'].includes(name))args={backend:'DSH',...args};
       const message = await rpc('tools/call', { name, arguments: args });
       assert.ok(message.result, JSON.stringify(message.error));
       let parsed;
@@ -730,6 +734,25 @@ test('actual stdio MCP: DSH receives approved structured scopes as task instruct
   assert.equal(replay.task_id, first.task_id);
   assert.equal(replay.replayed, true);
   assert.equal(taskDirs(f, 'dsh').length, 1);
+});
+
+test('actual stdio MCP: approved workspace-write inherits host write rights without authorizationNote and preserves read-only', async t => {
+  const f = fixture({ clock: OFFPEAK, allowWrite: true });
+  const context = await issueContext(f);
+  const server = await startServer(f, OFFPEAK, ['--allow-write']);
+  t.after(() => stop(server));
+  const { parsed: writeTask } = await server.client.call('run_pool_task', {
+    context, cwd: f.workspace, prompt: 'Edit approved workspace file',
+    idempotencyKey: 'dsh-write-no-note', permissionMode: 'workspace-write', capability: 'workspace-write', timeoutMs: 6000
+  });
+  assert.equal(writeTask.backend, 'dsh');
+  assert.equal(writeTask.status, 'completed');
+  const { parsed: readOnlyTask } = await server.client.call('run_pool_task', {
+    context, cwd: f.workspace, prompt: 'Read approved workspace file',
+    idempotencyKey: 'dsh-explicit-ro', permissionMode: 'read-only', timeoutMs: 6000
+  });
+  assert.equal(readOnlyTask.backend, 'dsh');
+  assert.equal(readOnlyTask.status, 'completed');
 });
 
 test('actual stdio MCP: exact command rules reach the pooled HY4 fallback only with local enablement', { skip: !COMMANDS_TEST }, async () => {

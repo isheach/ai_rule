@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$OutputPath,
     [string]$TestSource,
+    [switch]$PhysicalOpenCode,
     [string]$EntryPoint = 'AiRule.Sol.Windows.Program'
 )
 
@@ -20,5 +21,7 @@ $references = @('System.dll', 'System.Core.dll', 'System.Net.Http.dll', 'System.
     'System.Security.dll', 'System.ServiceProcess.dll', 'System.Web.Extensions.dll', 'System.Xml.dll') |
     ForEach-Object { '/reference:' + (Join-Path $framework $_) }
 $absolute = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
-& $compiler /nologo /noconfig /target:exe /platform:anycpu /optimize+ /warnaserror+ "/main:$EntryPoint" "/out:$absolute" @references @sources
+$routing = @()
+if ($PhysicalOpenCode) { $routing += '/define:OPENCODE_PHYSICAL' }
+& $compiler /nologo /noconfig /target:exe /platform:anycpu /optimize+ /warnaserror+ "/main:$EntryPoint" "/out:$absolute" @routing @references @sources
 if ($LASTEXITCODE -ne 0) { throw 'The Sol broker build failed.' }

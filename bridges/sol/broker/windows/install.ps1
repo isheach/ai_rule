@@ -16,6 +16,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'EnableTerraApi')][switch]$EnableTerraApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableLunaApi')][switch]$EnableLunaApi,
     [Parameter(Mandatory, ParameterSetName = 'EnableOpenCodeGo')][switch]$EnableOpenCodeGo,
+    [Parameter(ParameterSetName = 'EnableOpenCodeGo')][ValidateSet('Physical','System')][string]$OpenCodeRoute,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
     [Parameter(ParameterSetName = 'EnableTerraApi')][ValidateRange(1, 1000)][int]$RequestsPerHour,
     [Parameter(ParameterSetName = 'EnableLunaApi')]
@@ -532,7 +533,13 @@ function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna', 'OpenCodeGo')][strin
 
             $candidateExe = Join-Path $upgradeDirectory 'SolBroker.exe.candidate'
             $candidatePolicy = Join-Path $upgradeDirectory 'policy.json.candidate'
-            & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $candidateExe
+            $routeMark = 'AiRule.OpenCodeGo.Physical.v1'
+            $physical = if ($OpenCodeRoute) { $OpenCodeRoute -eq 'Physical' }
+                else { [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).Comments -ceq $routeMark }
+            & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $candidateExe -PhysicalOpenCode:$physical
+            if (([Diagnostics.FileVersionInfo]::GetVersionInfo($candidateExe).Comments -ceq $routeMark) -ne $physical) {
+                throw 'The protected OpenCode route did not match the requested build.'
+            }
             if (-not (Test-Path -LiteralPath $candidateExe -PathType Leaf)) {
                 throw 'The protected candidate broker executable was not produced.'
             }
@@ -583,6 +590,7 @@ function Invoke-BrokerUpgrade([ValidateSet('Terra', 'Luna', 'OpenCodeGo')][strin
                 requests_per_hour_before = $currentPolicy.RequestsPerHour
                 requests_per_hour_after = $(if ($changeQuota) { $RequestsPerHour } else { $currentPolicy.RequestsPerHour })
                 allow_brief_restart = [bool]$AllowBriefRestart
+                physical_opencode = $physical
                 service_control = 'At most one stop and one start, only with explicit consent and only when the service was Running. No caller termination, no forced dependent stop.'
                 drain = 'None. Protected SolBroker.exe client processes are sampled read-only; a caller can still race the final check and the stop.'
                 exe_path = $exe

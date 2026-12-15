@@ -11,10 +11,12 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 
-internal static class VisionWorker
+internal static partial class VisionWorker
 {
     private const string Profile = "AiRuleDshVisionLogin-47831-v1";
+#if !DSH_VISION_INSTALLED
     private const string NativeHash = "C6B97F2ED1745EBCA73357EF7299E16F65F03DC36E60A7E1A6C26121E0D6E954";
+#endif
     private const uint SuspendedWithPrivatePipes = 0x08080404;
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
 
@@ -109,8 +111,9 @@ internal static class VisionWorker
             string loopback = "http://127.0.0.1:" + localPort.ToString(CultureInfo.InvariantCulture);
             explicitProxy = "HTTPS_PROXY=" + loopback + "\0HTTP_PROXY=" + loopback + "\0";
         }
-        else throw new IOException("No configured loopback proxy");
-        return "APPDATA=" + roaming + "\0" + explicitProxy + "LOCALAPPDATA=" + local + "\0NO_PROXY=\0PATH=" + Path.Combine(win, "System32") + "\0SystemRoot=" + win +
+        else if(String.IsNullOrEmpty(Environment.GetEnvironmentVariable("DSH_VISION_VERIFIED_LOCAL_PORT"))) explicitProxy="";
+        else throw new IOException("Invalid loopback proxy");
+        return "AGY_CLI_DISABLE_AUTO_UPDATE=true\0APPDATA=" + roaming + "\0HOME="+data+"\0" + explicitProxy + "LOCALAPPDATA=" + local + "\0NO_PROXY=localhost,127.0.0.1\0PATH=" + Path.Combine(win, "System32") + "\0SystemRoot=" + win +
             "\0TEMP=" + temp + "\0TMP=" + temp + "\0USERPROFILE=" + data + "\0WINDIR=" + win + "\0\0";
     }
 
@@ -165,7 +168,8 @@ internal static class VisionWorker
         }
         Directory.Delete(stash);
     }
-    static void Prepare(string stash,string[] paths,string data,string cwd,string cli)
+    const string Artist="---\nname: dsh-vision-proof\ndescription: Create a single image with the built-in image generator.\ntools: [generate_image]\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\ninheritCustomizations: false\ninheritMcp: false\ncommandExecutionPolicy: off\n---\nGenerate exactly one image using generate_image. Use the default artifact directory. Do not delegate, read unrelated files, or use other tools. Return a short completion message.\n";
+    static void Prepare(string stash,string[] paths,string data,string cwd,string cli,bool render)
     {
         Directory.CreateDirectory(stash);Regular(stash);
         for(int i=0;i<paths.Length;i++){
@@ -177,7 +181,7 @@ internal static class VisionWorker
         var cfg=Directory.CreateDirectory(Path.Combine(data,".gemini","config"));
         File.WriteAllText(Path.Combine(cfg.FullName,"mcp_config.json"),"{\"mcpServers\":{}}",Utf8);
         File.WriteAllText(Path.Combine(cli,"settings.json"),Policy,Utf8);
-        File.WriteAllText(Path.Combine(agents.FullName,"dsh-vision-proof.md"),Agent,Utf8);
+        File.WriteAllText(Path.Combine(agents.FullName,"dsh-vision-proof.md"),render?Artist:Agent,Utf8);
     }
     static int Run(string mode){
         string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".ai-rule-framework-recovery","vision-login-47831");
@@ -193,19 +197,19 @@ internal static class VisionWorker
             try {
                 Restore(stash,data,paths);
                 if(mode=="recover")return 0;
-                if(!File.Exists(Path.Combine(cli,"antigravity-oauth-token")))return 81;
-                Regular(Path.Combine(cli,"antigravity-oauth-token"));
-                if(!Console.IsInputRedirected||!Console.IsOutputRedirected||!Console.IsErrorRedirected)return 72;
+                var tokenFile=Path.Combine(cli,"antigravity-oauth-token");
+                if(File.Exists(tokenFile))Regular(tokenFile);
+                if((mode=="acp"||mode=="generate") && (!Console.IsInputRedirected||!Console.IsOutputRedirected||!Console.IsErrorRedirected))return 72;
                 if(DeriveAppContainerSidFromAppContainerName(Profile,out sid)!=0||sid==IntPtr.Zero)return 71;
                 using(var held=File.OpenRead(exe))
                 using(var sha=SHA256.Create()){
                     if(BitConverter.ToString(sha.ComputeHash(held)).Replace("-","")!=NativeHash)return 73;
                     try {
-                        Prepare(stash,paths,data,cwd,cli);
+                        Prepare(stash,paths,data,cwd,cli,mode=="generate");
                         using(var policy=File.OpenRead(Path.Combine(cli,"settings.json")))
                         using(var agent=File.OpenRead(Path.Combine(cwd,".agents","agents","dsh-vision-proof.md")))
                         using(var noMcp=File.OpenRead(Path.Combine(gemini,"config","mcp_config.json"))){
-                            return StartAcp(exe,data,gemini,cwd,sid,mode=="check");
+                            return StartAcp(exe,data,gemini,cwd,sid,mode);
                         }
                     } finally {Restore(stash,data,paths);}
                 }
@@ -214,15 +218,26 @@ internal static class VisionWorker
     }
     static int Main(string[] args){
         try {
-            if(args.Length>1 || (args.Length==1 && args[0]!="check" && args[0]!="recover"))return 70;
+            if(args.Length==1 && args[0]=="provision"){
+                IntPtr sid=IntPtr.Zero;
+                int rc=CreateAppContainerProfile(Profile,Profile,"Isolated DSH image review",IntPtr.Zero,0,out sid);
+                if(rc==unchecked((int)0x800700B7))rc=DeriveAppContainerSidFromAppContainerName(Profile,out sid);
+                if(rc!=0 || sid==IntPtr.Zero)return 71;
+                try {Console.WriteLine(new SecurityIdentifier(sid).Value);} finally {FreeSid(sid);}
+                return 0;
+            }
+            if(args.Length>1 || (args.Length==1 && args[0]!="check" && args[0]!="recover" && args[0]!="login" && args[0]!="generate"))return 70;
             return Run(args.Length==0?"acp":args[0]);
-        }catch{return 77;}
+        }catch(System.ComponentModel.Win32Exception e){Console.Error.WriteLine("Windows status "+e.NativeErrorCode);return 77;}
+        catch(Exception e){Console.Error.WriteLine(e.GetType().Name);return 77;}
     }
-    private static int StartAcp(string exe, string data, string gemini, string cwd, IntPtr sid, bool usage)
+    private static int StartAcp(string exe, string data, string gemini, string cwd, IntPtr sid, string mode)
     {
+        bool usage=mode=="check",login=mode=="login";
         string args = " acp --stdio --disable-telemetry --include-default-customizations=false --sandbox --log-file NUL" +
             " --gemini-dir " + Quote(gemini) + " --app-data-dir antigravity-cli --agent dsh-vision-proof";
         if(usage) args=" usage --json";
+        if(login) args=" login --no-browser";
         using(var input=new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable))
         using(var output=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable))
         using(var err=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable))
@@ -256,9 +271,18 @@ internal static class VisionWorker
                     Task.Run(()=>{try{if(!usage)Console.OpenStandardInput().CopyTo(input);} catch(IOException){} finally{input.Close();}});
                     bool gotUsage=false;
                     var writer=Task.Run(()=>{try{if(usage){using(var r=new StreamReader(output))gotUsage=r.ReadToEnd().TrimStart().StartsWith("{");}else output.CopyTo(Console.OpenStandardOutput());}catch(IOException){}});
-                    var drain=Task.Run(()=>{try{err.CopyTo(Stream.Null);}catch(IOException){}});
+                    var drain=Task.Run(()=>{try{
+                        if(usage) {
+                            using(var sr=new StreamReader(err)){
+                                string diag=sr.ReadToEnd().ToLowerInvariant();
+                                if(diag.Contains("not logged")||diag.Contains("not signed")||diag.Contains("login")||diag.Contains("sign in")||diag.Contains("oauth")||diag.Contains("authenticat"))Console.Error.WriteLine("LOGIN_NEEDED");
+                                else if(diag.Contains("denied")||diag.Contains("permission"))Console.Error.WriteLine("ACCESS_DENIED");
+                                else if(diag.Length>0)Console.Error.WriteLine("USAGE_UNAVAILABLE");
+                            }
+                        }else err.CopyTo(login?Console.OpenStandardError():Stream.Null);
+                    }catch(IOException){}});
                     Check(ResumeThread(p.Thread)!=uint.MaxValue,"resume");
-                    if(WaitForSingleObject(p.Process,usage?24000u:180000u)!=0){TerminateProcess(p.Process,75);return 75;}
+                    if(WaitForSingleObject(p.Process,usage?35000u:login?600000u:630000u)!=0){TerminateProcess(p.Process,75);return 75;}
                     writer.Wait(2000);drain.Wait(1000);
                     uint status;Check(GetExitCodeProcess(p.Process,out status),"exit");
                     return usage && (status!=0 || !gotUsage) ? 82 : (int)status;

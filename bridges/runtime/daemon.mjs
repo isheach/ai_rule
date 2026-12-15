@@ -12,6 +12,8 @@ import { ResponsesClient } from '../sol/responses.mjs';
 import { SolService } from '../sol/service.mjs';
 import { ProviderTasks } from '../provider/tasks.mjs';
 import { confirmDefaultAntigravityTextProfile } from '../provider/config.mjs';
+import {createStudio} from '../studio/service.mjs';
+import {ledger} from '../studio/evidence.mjs';
 import { createManagedImages, createNativeVision } from '../provider/managed-images.mjs';
 import { DispatchPaths } from '../dispatch/path-store.mjs';
 import { resolveContext } from '../pool/context.mjs';
@@ -86,7 +88,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
         recovery = createAgyProgramRecovery({
           isIdle() {
             if (!runtime || runtime.closing || runtime.controls.size || runtime.antigravityRefresh || providers?.hasLiveChildren()
-              || sol?.active.size || runtime.images?.capabilities().active) return false;
+              || sol?.active.size || runtime.studio?.active() || runtime.images?.capabilities().active) return false;
             const status = runtime.snapshot();
             return !status.active_count && !status.queued_count && !status.unknown_count && !status.provider_receipt_errors
               && !Object.values(runtime.state.commands).some(command => command.pending);
@@ -121,7 +123,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
         try { return await quotaRead(signal); }
         catch (error) { recovery.request(error.code); throw error; }
       } : quotaRead,
-      autoRefreshAntigravity: autoRefreshAntigravity && Boolean(agyProvider),
+      autoRefreshAntigravity: false,
       calendar: config.calendar, broker: broker ?? openCodeBroker(executable),
       worker: worker ?? new RuntimeWorker(config, http.proxy, executable, { workspacePolicy: policy }), workspacePolicy: policy,
       originalWorkspace: config.central?.legacyClient?.workspace_root,
@@ -136,6 +138,8 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     }
     // A damaged image installation must not interrupt ordinary work.
     if (policy) {
+      runtime.ledger=ledger(config.pool.pool_root);
+      runtime.studio=createStudio(runtime,config.pool.pool_root);
       try { runtime.images=createManagedImages(runtime,config,createNativeVision(config)); }
       catch { runtime.imageSetupFailed=true; }
     }
@@ -146,6 +150,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
   }
   runtime.setMaxListeners(0);
   const tick = () => {
+    if (!runtime.controls.size && !Object.values(runtime.state.tasks).some(t=>['queued','wait_quota','starting','running','tools','stopping'].includes(t.status))) return;
     if (promotion) {
       const signal = promotion.observe();
       if (signal) recovery.request(signal);
@@ -155,7 +160,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     runtime.emit('change');
   };
   const poll = setInterval(tick, 5000);
-  const readiness = setInterval(() => { void runtime.readiness().catch(() => {}); }, 60000);
+  const readiness = setInterval(() => { if(runtime.controls.size)void runtime.readiness().catch(() => {}); }, 60000);
   runtime.checkSessionRetention();
   const retention = setInterval(() => runtime.checkSessionRetention(), retentionIntervalMs);
   void runtime.readiness().catch(() => {});
@@ -164,6 +169,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
     closing ??= (async () => {
       clearInterval(poll); clearInterval(readiness); clearInterval(retention);
       await recovery?.close();
+      await runtime.studio?.close();
       await runtime.images?.close();
       await sol?.close();
       await providers.close();

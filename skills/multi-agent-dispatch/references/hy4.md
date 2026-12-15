@@ -11,7 +11,7 @@ HY4 是显式保留入口，不是全新默认底层。已有 HY4 选择、模�
 |---|---|---|
 | `text-only` | `read-only` | 文本任务，无文件或命令工具 |
 | `workspace-read` | `read-only` | manifest 开启读能力，现有批准的 canonical cwd |
-| `workspace-write` | `workspace-write` | manifest 开启写能力，批准的 canonical cwd、`authorizationNote` 及明确的文件或命令范围 |
+| `workspace-write` | `workspace-write` | manifest 开启写能力，批准的 canonical cwd 及明确的文件或命令范围，`authorizationNote` 仅作可选备注 |
 
 选择任务实际需要的能力。目录 `writeScopes` 使用现有目录和 `create`/`replace`/`edit` 子集。精确文件 `writes` 使用 `create`/`edit`/`write`，可选 `content_sha256` 仅适用于写入完整内容，正常任务可由执行者自行生成内容。写入使用与真实工具调用匹配的 `allow_once`。应收到实际完成状态，混合或拒绝终态按回执报告。
 

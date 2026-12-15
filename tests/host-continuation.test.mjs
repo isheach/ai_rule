@@ -10,11 +10,13 @@ import { authorizeDispatchCaller, dispatchPath, assertAgentAllowed } from '../br
 
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-current-rollout-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'sessions'); fs.mkdirSync(root);
   const db = new DatabaseSync(path.join(base, 'state_5.sqlite'));
   db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)');
-  t.after(() => { if (db.isOpen) db.close(); });
+  t.after(() => {
+    if (db.isOpen) db.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
   const id = randomUUID();
   const index = (file, selectedId = id) => db.prepare('INSERT OR REPLACE INTO threads VALUES (?, ?)').run(selectedId, file);
   function write(threadId, continuation, payload = {}) {
@@ -56,6 +58,51 @@ test('current indexed continuation follows live Sol/Astra/Sol turns and preserve
   assert.deepEqual(childContext.chain.map(row => row.id), [childId, f.id]);
   assert.equal(childContext.chain[1].file, fs.realpathSync.native(old));
   f.db.close();
+});
+
+test('native entry follows numeric family versions across host turns without admitting lookalikes', t => {
+  const f = fixture(t);
+  const file = f.write(f.id, false);
+  for (const [model, effort, role] of [
+    ['gpt-6-astra', 'high', 'astra'], ['gpt-6.3-astra', 'xhigh', 'astra'],
+    ['gpt-12.10.3-astra', 'max', 'astra'], ['gpt-8.7-sol', 'max', 'sol'],
+    ['gpt-8.7-sol', 'high', 'other'], ['gpt-8.7-sol', null, 'other'],
+    ['gpt-8.7-astra-preview', 'max', 'other'], ['x-gpt-8-astra', 'max', 'other'],
+    ['gpt-9..1-sol', 'max', 'other'], ['gpt-9-terra', 'max', 'other'], ['gpt-8-astra ', 'max', 'other']
+  ]) {
+    f.turn(file, model, effort);
+    const { caller } = f.inspect();
+    assert.equal(caller.role, role, model);
+    if (role !== 'other') assert.equal(caller.model, model);
+  }
+});
+
+test('turn recognition tolerates reordered and new fields but ignores embedded records', t => {
+  const f = fixture(t), file = f.write(f.id, false);
+  f.turn(file, 'gpt-6.2-sol');
+  fs.appendFileSync(file, JSON.stringify({ future: 'x'.repeat(300), payload: { model: 'gpt-14.4-astra' }, type: 'turn_context' }) + '\n');
+  fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'turn_context', payload: { model: 'gpt-9-sol', effort: 'max' } } }) + '\n');
+  assert.equal(f.inspect().caller.role, 'astra');
+  fs.appendFileSync(file, JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-15-sol', extra: 'x'.repeat(300000) } }) + '\n');
+  assert.throws(() => f.inspect(), /metadata exceeds/);
+});
+
+test('the newest numeric thread index must prove the selected segment without falling back to stale records', t => {
+  const f = fixture(t), old = f.write(f.id, false), next = f.write(f.id, true);
+  f.turn(old, 'gpt-6.2-sol');
+  f.turn(next, 'gpt-10.2-astra');
+  f.index(old);
+  const db = new DatabaseSync(path.join(f.base, 'state_12.sqlite'));
+  try {
+    assert.throws(() => f.inspect(), /threads table/);
+    db.exec('CREATE TABLE threads (id TEXT, rollout_path TEXT, extra TEXT)');
+    assert.throws(() => f.inspect(), /missing from the host thread index/);
+    const add = db.prepare('INSERT INTO threads (id, rollout_path) VALUES (?, ?)');
+    add.run(f.id, next);
+    assert.equal(f.inspect().caller.role, 'astra');
+    add.run(f.id, old);
+    assert.throws(() => f.inspect(), /ambiguous rollout paths/);
+  } finally { db.close(); }
 });
 
 test('the index may name the same verified physical rollout through a directory alias', t => {

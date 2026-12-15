@@ -11,9 +11,15 @@ const gateFor = {
 };
 function stopGate(status, sample) {
   const [code, http] = gateFor[status] ?? ['OPENCODE_GO_QUOTA_UNVERIFIED', 503];
-  return { remaining: null, status, code, http, checked_at: sample?.checked_at ?? null, verified_at: sample?.verified_at ?? null };
+  return { remaining: null, status, code, http, checked_at: sample?.checked_at ?? null, verified_at: sample?.verified_at ?? null,
+    ...(sample?.reason ? { reason:sample.reason } : {}) };
 }
 export const credentialKey = (account, version) => `${account.id}:${version}`;
+// Windows allows the upstream meter 15 seconds. Include process startup, IPC
+// and reply validation before cancelling a local read.
+const METER_TIMEOUT_MS = 22000;
+const DEMAND_RECHECK_MS = 15000;
+export const QUOTA_HOLD_MS = 12 * 60 * 1000;
 
 export class QuotaCollector {
   constructor({ broker, clock, changed, verified, freshnessMs = 60000 }) {
@@ -22,8 +28,8 @@ export class QuotaCollector {
     this.changed = changed;
     this.verified = verified;
     this.freshnessMs = freshnessMs;
-    // Start the next read before the 12-second broker timeout can cause a gap in freshness.
-    this.refreshLeadMs = Math.min(18000, Math.floor(freshnessMs / 3));
+    // Leave one poll interval in addition to the broker deadline.
+    this.refreshLeadMs = Math.min(METER_TIMEOUT_MS + 5000, Math.floor(freshnessMs / 2));
     this.samples = new Map();
     this.running = new Map();
     this.blockedUntil = new Map();
@@ -36,19 +42,20 @@ export class QuotaCollector {
     const expired = sample.expires <= now;
     const stillVerified = sample.status === 'unavailable' && sample.priorReadyUntil > now;
     const status = stillVerified ? 'ready' : expired && ['ready', 'rate-limited'].includes(sample.status) ? 'stale' : sample.status;
-    return { status, read_status: sample.status, usage: sample.usage, checked_at: new Date(sample.checked).toISOString(),
+    return { status, read_status: sample.status, usage: sample.usage, ...(sample.reason ? { reason:sample.reason } : {}), checked_at: new Date(sample.checked).toISOString(),
       verified_at: sample.verified === undefined ? null : new Date(sample.verified).toISOString() };
   }
 
-  refresh(account, version = account.credential_version) {
+  refresh(account, version = account.credential_version, demand = false) {
     if (!version || account.extra_usage_disabled !== true) return Promise.resolve();
     const key = credentialKey(account, version);
     if (this.running.has(key)) return this.running.get(key);
     const prior = this.samples.get(key);
-    if (prior?.next > this.clock()) return Promise.resolve();
-    const pull = Promise.resolve().then(() => this.broker.usage({ credential_ref: account.credential_ref, version }, AbortSignal.timeout(12000)))
+    if (this.nextRead(prior,demand) > this.clock()) return Promise.resolve();
+    const timer = AbortSignal.timeout(METER_TIMEOUT_MS);
+    const pull = Promise.resolve().then(() => this.broker.usage({ credential_ref: account.credential_ref, version }, timer))
       .then(response => {
-        if (response?.ok !== true) { this.recordFailure(key, response?.status); return; }
+        if (response?.ok !== true) { this.recordFailure(key, response?.status, response?.code); return; }
         const usage = normalizeQuota(response);
         const checked = this.clock();
         const verified = quotaWindows.some(window => usage[window]?.percent != null);
@@ -61,7 +68,7 @@ export class QuotaCollector {
         this.samples.set(key, { status, usage: verified ? usage : prior?.usage ?? null,
           checked, verified: verified ? checked : prior?.verified, expires, next, failures: 0 });
         if (verified) this.verified?.(account, version, { usage, checked_at: new Date(checked).toISOString() });
-      }, () => this.recordFailure(key)).finally(() => {
+      }, () => this.recordFailure(key, null, timer.aborted ? 'METER_TIMEOUT' : 'METER_TRANSPORT')).finally(() => {
         this.running.delete(key);
         this.changed();
       });
@@ -69,7 +76,13 @@ export class QuotaCollector {
     return pull;
   }
 
-  recordFailure(key, statusCodeValue) {
+  nextRead(sample, demand) {
+    if (!sample) return 0;
+    return demand && sample.status === 'unavailable'
+      ? Math.min(sample.next, sample.checked + DEMAND_RECHECK_MS) : sample.next;
+  }
+
+  recordFailure(key, statusCodeValue, error) {
     const prior = this.samples.get(key);
     const failures = (prior?.failures ?? 0) + 1;
     const checked = this.clock();
@@ -77,7 +90,9 @@ export class QuotaCollector {
     const status = statusCode(statusCodeValue);
     const priorReadyUntil = status === 'unavailable'
       ? (prior?.status === 'ready' ? prior.expires : prior?.priorReadyUntil) : undefined;
-    this.samples.set(key, { status, usage: prior?.usage ?? null, checked,
+    const reason = typeof error === 'string' && /^(?:OPENCODE_GO|BROKER|METER)_[A-Z_]{1,48}$/.test(error)
+      ? error : Number.isInteger(statusCodeValue) ? 'HTTP_' + statusCodeValue : 'METER_UNAVAILABLE';
+    this.samples.set(key, { status, usage: prior?.usage ?? null, checked, reason,
       verified: prior?.verified, priorReadyUntil, expires: next, next, failures });
   }
 
@@ -92,7 +107,7 @@ export class QuotaCollector {
     const selected = this.get(account, version);
     if (Object.hasOwn(blockedPools, account.pool_id)) return stopGate('balance-blocked', selected);
     if ((this.blockedUntil.get(account.pool_id) ?? 0) > this.clock()) return stopGate('rate-limited', selected);
-    if (selected.status !== 'ready') { void this.refresh(account, version); return stopGate(selected.status, selected); }
+    if (selected.status !== 'ready') { void this.refresh(account, version, true); return stopGate(selected.status, selected); }
     const samples = accounts.filter(candidate => candidate.pool_id === account.pool_id)
       .map(candidate => this.get(candidate, candidate.credential_version));
     samples.push(selected);
@@ -104,7 +119,10 @@ export class QuotaCollector {
   async waitForVerification(account, version, signal) {
     const key = credentialKey(account, version);
     if (!this.running.has(key)) {
-      const wait = (this.samples.get(key)?.next ?? this.clock()) - this.clock();
+      // Background polls can back off for five minutes. A live inference
+      // may recheck a transient outage every 15s on the original credential.
+      // Do not change rate-limit, authorization or balance gates.
+      const wait = this.nextRead(this.samples.get(key), true) - this.clock();
       try { await delay(Math.max(0, wait), undefined, { signal }); }
       catch (error) { if (signal.aborted) return; throw error; }
     }
@@ -112,7 +130,7 @@ export class QuotaCollector {
     let abort;
     const stopped = new Promise(resolve => { abort = resolve; });
     signal.addEventListener('abort', abort, { once: true });
-    try { await Promise.race([this.refresh(account, version), stopped]); }
+    try { await Promise.race([this.refresh(account, version, true), stopped]); }
     finally { signal.removeEventListener('abort', abort); }
   }
 }

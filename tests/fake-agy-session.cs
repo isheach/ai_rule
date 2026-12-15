@@ -24,18 +24,24 @@ internal static class FakeAgySession
         string previous = Argument(args, "--conversation");
         string session = previous ?? Guid.NewGuid().ToString();
         string model = Argument(args, "--model");
+        if (model == "gemini-fixture-rejected")
+        {
+            Console.Error.WriteLine("Unknown model: " + model);
+            return 2;
+        }
         string agent = Argument(args, "--agent");
         string settings = Argument(args, "--settings");
         if (String.IsNullOrEmpty(model) || agent != "ai-rule-worker-text" || String.IsNullOrEmpty(settings)) return 3;
         if ((string)Json.Deserialize<Dictionary<string, object>>(settings)["toolPermission"] != "strict") return 3;
         Console.WriteLine(Json.Serialize(new { @event = "init", conversation_id = session, init = new {
             cwd = Environment.CurrentDirectory, agent = agent, model = model,
-            tools = new[] { "ask_question" }, permission_mode = "strict"
+            tools = new[] { "ask_question", "newly_listed_native_tool" }, permission_mode = "strict"
         } }));
         Console.Out.Flush();
 
         var input = Json.Deserialize<Dictionary<string, object>>(Console.In.ReadToEnd());
         string prompt = (string)((Dictionary<string, object>)input["message"])["content"];
+        Console.Error.WriteLine("Optional tooling: approval required for edits.");
         if (prompt == "fixture:hold")
         {
             string release = model + ".release";

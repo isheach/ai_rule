@@ -1,8 +1,8 @@
 export const ENTRY_STRUCTURES = Object.freeze(['astra', 'sol']);
 export const STOP_LAYERS = Object.freeze(['astra', 'sol', 'executor']);
 export const DISPATCH_PARENTS = Object.freeze(['sol', 'entry']);
-const DEFAULT_CHILD_AGENTS = Object.freeze(['dsh', 'workbuddy-dsf', 'hy4', 'gemini', 'claude', 'terra', 'luna']);
-export const CHILD_AGENTS = Object.freeze([...DEFAULT_CHILD_AGENTS, 'antigravity-claude']);
+const DEFAULT_CHILD_AGENTS = Object.freeze(['dsh', 'workbuddy-dsf', 'hy4', 'gemini', 'claude', 'antigravity-claude', 'terra', 'luna']);
+export const CHILD_AGENTS = DEFAULT_CHILD_AGENTS;
 
 export const PATH_PROPERTIES = Object.freeze({
   entryStructure: { type: 'string', enum: ENTRY_STRUCTURES },
@@ -11,7 +11,8 @@ export const PATH_PROPERTIES = Object.freeze({
   allowedAgents: { type: 'array', uniqueItems: true, items: { type: 'string', enum: CHILD_AGENTS } }
 });
 
-export const DEFAULT_PATH = Object.freeze({ entryStructure: 'astra', stopAt: 'executor', dispatchVia: 'sol', allowedAgents: DEFAULT_CHILD_AGENTS });
+export const DEFAULT_PATH = Object.freeze({ entryStructure: 'astra', stopAt: 'astra', dispatchVia: 'entry', allowedAgents: DEFAULT_CHILD_AGENTS });
+export const directPath = (child=false) => ({...DEFAULT_PATH,stopAt:'executor',dispatchVia:child?'sol':'entry'});
 
 export class DispatchPathError extends Error {
   constructor(code, message) {
@@ -25,7 +26,9 @@ export function pathFields(input = {}) {
   return Object.fromEntries(Object.keys(PATH_PROPERTIES).filter(key => Object.hasOwn(input, key)).map(key => [key, input[key]]));
 }
 
-export function dispatchPath(input = {}, base = DEFAULT_PATH) {
+export function dispatchPath(input = {}, base) {
+  base ??= (input.backend||input.allowedAgents||input.dispatchVia) ? directPath(input.source==='api') : DEFAULT_PATH;
+  if (input.entryStructure==='sol' && !input.stopAt && base.stopAt==='astra') base={...base,stopAt:'sol'};
   const choice = { ...base, ...pathFields(input) };
   for (const [field, choices] of Object.entries(PATH_PROPERTIES)) {
     if (choices.enum && !choices.enum.includes(choice[field])) {
@@ -62,7 +65,7 @@ export function authorizeDispatchCaller(choice, context) {
   if (choice.entryStructure === 'sol') {
     if (root && caller.role === 'sol') route = 'verified_sol_root';
   } else if (choice.dispatchVia === 'entry') {
-    if (root && ['astra', 'unverified', 'user', 'host'].includes(caller.role)) route = 'authorized_root_dispatch';
+    if (root && ['astra', 'sol', 'unverified', 'user', 'host', 'other'].includes(caller.role)) route = 'authorized_root_dispatch';
   } else if (!root && chainLength === 2 && ['sol', 'unverified'].includes(caller.role)) {
     route = caller.role === 'sol' ? 'verified_sol_child' : 'authorized_legacy_child';
   }
@@ -75,7 +78,7 @@ export function authorizeDispatchCaller(choice, context) {
 export const samePath = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 export function replayPath(input, recorded) {
-  const original = dispatchPath(recorded ?? {});
+  const original = dispatchPath(recorded ?? directPath(true));
   if (!samePath(original, dispatchPath(input, original))) {
     throw new DispatchPathError('DISPATCH_PATH_REPLAY_CONFLICT', 'This task key belongs to a different frozen call path.');
   }

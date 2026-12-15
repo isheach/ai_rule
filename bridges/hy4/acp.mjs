@@ -385,8 +385,8 @@ export class Hy4AcpManager {
     if (typeof input.idempotencyKey !== 'string' || !/^[A-Za-z0-9_.:-]{1,100}$/.test(input.idempotencyKey)) throw new Hy4UnavailableError('Invalid HY4 idempotencyKey.');
     const permissionMode = input.permissionMode ?? 'read-only';
     if (capability === 'workspace-write') {
-      if (permissionMode !== 'workspace-write' || typeof input.authorizationNote !== 'string' || !input.authorizationNote.trim()) {
-        throw new Hy4UnavailableError('Workspace-write requires permissionMode workspace-write and an explicit authorizationNote.');
+      if (permissionMode !== 'workspace-write') {
+        throw new Hy4UnavailableError('Workspace-write requires permissionMode workspace-write.');
       }
     } else if (permissionMode !== 'read-only') {
       throw new Hy4UnavailableError('This capability is read-only; workspace-write was not selected.', { code: 'HY4_READ_ONLY_CAPABILITY' });

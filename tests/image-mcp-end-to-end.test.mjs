@@ -15,6 +15,11 @@ import { loadSolConfig } from '../bridges/sol/config.mjs';
 import { createManagedImages } from '../bridges/provider/managed-images.mjs';
 import { parseReview } from '../bridges/provider/vision-review.mjs';
 import { dispatchPath } from '../bridges/dispatch/path.mjs';
+import { resolveDispatch } from '../bridges/dispatch/policy.mjs';
+import { localExecutionGrant, executionScope } from '../bridges/execution-permissions.mjs';
+import { collectGeneratedImage, stageReferences, outputPlan } from '../bridges/provider/image-generation.mjs';
+import { validateImageRequest } from '../bridges/provider/image-admission.mjs';
+import { createHash } from 'node:crypto';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const readerPath = process.env.DSH_TEST_IMAGE_READER;
@@ -140,6 +145,119 @@ test('image reports only contain bounded UI labels, never untrusted OCR or model
     assert.throws(()=>parseReview(report(x),1),{code:'PROVIDER_IMAGE_OUTCOME_UNCONFIRMED'});
 });
 
+const art={backend:'Gemini',purpose:'image_generation',capability:'workspace-write',permissionMode:'workspace-write',
+  acceptAntigravityUsage:true,model:'gemini-4-neon-xhigh'};
+test('explicit Gemini generation is separate from explicitly selected Terra, review, and text routes',()=>{
+  const task={purpose:art.purpose,backend:art.backend,dispatchVia:'entry'};
+  assert.equal(resolveDispatch(task).executor.transport,'agy-acp-generate-image');
+  assert.equal(resolveDispatch({purpose:task.purpose,backend:'Terra'}).executor.backend,'terra');
+  assert.throws(()=>resolveDispatch({...task,source:'api'}),{code:'DISPATCH_BACKEND_PURPOSE_CONFLICT'});
+  assert.throws(()=>resolveDispatch({...task,allowedAgents:['dsh']}));
+  assert.throws(()=>resolveDispatch({...task,stopAt:'astra'}));
+  assert.deepEqual(validateImageRequest(art),[]);
+  assert.equal(validateImageRequest({...art,purpose:'general'}),null);
+  assert.throws(()=>validateImageRequest({...art,commands:['hello']}));
+  assert.throws(()=>validateImageRequest({...art,acceptAntigravityUsage:false}));
+  assert.throws(()=>validateImageRequest({...art,imageAttachments:[{relativePath:'a.png'}]}));
+  const cwd=fs.realpathSync.native(process.cwd());
+  const grant=localExecutionGrant({workspaceRoot:cwd,cwd,write:true});
+  assert.throws(()=>executionScope(grant,art),{code:'PROVIDER_SCOPE_UNSUPPORTED'});
+  assert.match(outputPlan({grant,cwd},art,'simple').file,/gemini-simple.png$/);
+  assert.throws(()=>outputPlan({grant,cwd},{...art,writes:[{mode:'create',path:path.join(cwd,'x.cmd')}]},'simple'));
+  assert.throws(()=>outputPlan({grant:localExecutionGrant({workspaceRoot:cwd,cwd}),cwd},art,'simple'));
+});
+
+test('central Gemini renderer requires the real image event and file, preserves references and replays the original receipt',
+  {skip:!doWindows},async t=>{
+    const f=configuredCase(t),cwd=f.allowedRoot;
+    const actor={scope:rootId,session_id:owner,source:'subscription',
+      hostContext:{rootId,childId:owner,chainLength:2,caller:{role:'sol'}}};
+    const workspace={cwd,root:cwd,grant:localExecutionGrant({workspaceRoot:cwd,cwd,write:true})};
+    const runtime={workspacePolicy:{recheck(){}},assertNativeSource(){},state:{tasks:{}},taskWorkspace:()=>workspace,
+      taskPath:()=>dispatchPath({dispatchVia:'sol',allowedAgents:['gemini']}),recordedProvider(){},workerSettings:()=>({model:art.model})};
+    const cfg={pool:{providers:{gemini:{enabled:true,strictTextOnly:true,requireUsageConsent:true}}}};
+    const create=()=>createManagedImages(runtime,cfg,{stateDirectory:f.stateDirectory,emptyWorkspace:f.emptyWorkspace,readerPath,
+      generation:true,answerImages:true,attest:()=>true,
+      launch:grant=>({executable:process.execPath,args:[path.join(here,'image-mcp-acp-fixture.mjs'),f.providerMarker],env:process.env,
+        stageImages:(images,signal)=>stageReferences(f.emptyWorkspace,images,readerPath,signal),
+        collectImage:async(sessionId,signal)=>{
+          const brain=fs.mkdtempSync(path.join(f.base,'brain-'));
+          const dir=path.join(brain,sessionId);fs.mkdirSync(dir);
+          if (!grant.output.file.endsWith('absent.png')) fs.writeFileSync(path.join(dir,'render.jpg'),jpeg);
+          return collectGeneratedImage({brain,sessionId,signal,readerPath,format:grant.output.format});
+        }})});
+    const m=create();
+    const request=key=>({...art,idempotencyKey:key,cwd,prompt:'test '+key,writes:[{mode:'create',path:path.join(cwd,key+'.png')}]});
+    const run=async req=>{
+      await m.call(actor,'start',req);
+      return m.call(actor,'wait',{idempotencyKey:req.idempotencyKey,waitMs:10000});
+    };
+    assert.equal(m.preflight(actor,request('first'),workspace).model_availability,'not_checked');
+    assert.throws(()=>m.preflight(actor,{...art,writes:[{mode:'create',path:path.join(cwd,'linked','x.png')}]},workspace));
+    const first=await run(request('first'));
+    assert.equal(first.status,'completed',JSON.stringify(first));
+    assert.equal(first.attachments,0);
+    assert.equal(first.reference_handoff,'none');
+    const file=fs.readFileSync(path.join(cwd,'first.png'));
+    assert.equal(file.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+    assert.equal(first.generated_image.sha256,createHash('sha256').update(file).digest('hex'));
+    assert.equal(first.generated_image.relative_path,'first.png');
+    assert.equal((await m.call(actor,'start',request('first'))).replayed,true);
+    await assert.rejects(m.call(actor,'start',{...request('first'),idempotencyKey:'different'}),{code:'PROVIDER_IMAGE_OUTPUT_EXISTS'});
+    await assert.rejects(m.call(actor,'start',{...request('second'),idempotencyKey:'first',prompt:'test first'}),{code:'PROVIDER_IMAGE_TASK_CONFLICT'});
+    assert.equal(fs.readFileSync(f.providerMarker,'utf8'),'generation\n');
+    const other=await run({...request('second'),acceptImageAttachments:true,imageAttachments:[{relativePath:'candidate.png'}]});
+    assert.equal(other.status,'completed',JSON.stringify(other));
+    assert.equal(other.attachments,1);
+    assert.equal(other.reference_handoff,'matched');
+    const failures=[];
+    for(const [key,reason,source] of [['failed-tool','rate_limit','tool_event'],['failed-late','reference_path','model_report'],
+        ['failed-silent','not_reported','none'],['failed-double','not_reported','none']]) {
+      const sent=fs.readFileSync(f.providerMarker,'utf8').length;
+      const result=await run(request(key));
+      assert.equal(result.error_code,'PROVIDER_IMAGE_GENERATION_FAILED',JSON.stringify(result));
+      assert.equal(result.failure_stage,'generate_image');
+      assert.equal(result.generation_reason,reason);
+      assert.equal(result.reason_source,source);
+      assert.equal(result.dispatched,true);
+      assert.equal(result.generated_image,undefined);
+      assert.equal(fs.existsSync(request(key).writes[0].path),false);
+      assert.equal(fs.readFileSync(f.providerMarker,'utf8').length,sent+'generation\n'.length);
+      assert.doesNotMatch(JSON.stringify(result),/secret-private-name/);
+      failures.push(result);
+    }
+    for(const [key,code] of [['absent','PROVIDER_IMAGE_OUTPUT_MISSING'],['text-only','PROVIDER_IMAGE_GENERATION_MISSING'],['other-tool','PROVIDER_ACP_SCOPE_DENIED']]){
+      const failed=await run(request(key));
+      assert.equal(failed.error_code,code,JSON.stringify(failed));
+      assert.equal(fs.existsSync(request(key).writes[0].path),false);
+    }
+    await m.close();
+    const reopened=create();
+    for (const failed of failures) {
+      const saved=reopened.call(actor,'get',{taskId:failed.task_id});
+      assert.deepEqual(saved,failed);
+    }
+    assert.deepEqual(reopened.call(actor,'get',{taskId:first.task_id}).generated_image,first.generated_image);
+    await reopened.close();
+  });
+
+test('JPEG DPI metadata cannot shrink the artwork into a corner during conversion', {skip:!doWindows},async t=>{
+  const f=configuredCase(t);
+  const dense=Buffer.from(jpeg);
+  assert.equal(dense.subarray(6,10).toString(),'JFIF');
+  dense[13]=1;
+  dense.writeUInt16BE(300,14);
+  dense.writeUInt16BE(300,16);
+  const outputs=[];
+  for(const [sessionId,bytes] of [['ordinary',jpeg],['highdpi',dense]]){
+    const root=path.join(f.base,sessionId);
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root,'result.jpg'),bytes);
+    outputs.push(await collectGeneratedImage({brain:f.base,sessionId,readerPath,format:'png'}));
+  }
+  assert.deepEqual(outputs[1].bytes,outputs[0].bytes);
+});
+
 for (const [kind, tools] of Object.entries(modes)) {
   test(kind+' managed vision locks session selection, checks permissions, refuses drift, and reserves sent keys',
     {skip:!doWindows},async t=>{
@@ -150,14 +268,21 @@ for (const [kind, tools] of Object.entries(modes)) {
         model:'claude-opus-5-5-high',models:['claude-opus-5-5-high']}}}};
       const runtime={workspacePolicy:{recheck(){}},assertNativeSource(){},state:{tasks:{}},solCoordinator:{journal:{get(){}}},
         taskWorkspace(){return {cwd:f.allowedRoot,root:f.allowedRoot};},recordedProvider(){},
-        taskPath:()=>dispatchPath({allowedAgents:['antigravity-claude']})};
+        taskPath:()=>dispatchPath({dispatchVia:'sol',allowedAgents:['antigravity-claude']})};
       const managed=createManagedImages(runtime,cfg,{stateDirectory:f.stateDirectory,emptyWorkspace:f.emptyWorkspace,readerPath,
         launch:()=>({executable:process.execPath,args:[path.join(here,'image-mcp-acp-fixture.mjs'),f.providerMarker],env:process.env}),attest:()=>true});
       const req={backend:'Antigravity Claude',idempotencyKey:'once',cwd:f.allowedRoot,
         permissionMode:'read-only',capability:'text-only',acceptAntigravityUsage:true,acceptImageAttachments:true,
         imageAttachments:[{relativePath:'candidate.png'}],...(kind==='pool'?{prompt:'synthetic-private-prompt sample'}:{goal:'synthetic-private-prompt sample',acceptance:'limited'})};
       assert.throws(()=>managed.call(cred,'start',{...req,acceptImageAttachments:false}),{code:'PROVIDER_IMAGE_CONSENT_REQUIRED'});
-      await assert.rejects(managed.call(cred,'start',{...req,model:'claude-opus-5-5-low'}),{code:'PROVIDER_MODEL_UNAVAILABLE'});
+      const unlisted={...req,idempotencyKey:'unlisted',model:'claude-opus-5-5-low'};
+      await managed.call(cred,'start',unlisted);
+      const forwarded=await managed.call(cred,'wait',{idempotencyKey:unlisted.idempotencyKey});
+      assert.equal(forwarded.status,'completed');
+      assert.equal(forwarded.selected_model,unlisted.model);
+      assert.equal(managed.snapshot(scope).sessions[0].model,unlisted.model);
+      assert.equal(managed.snapshot('foreign').sessions.length,0);
+      assert.ok(!JSON.stringify(managed.snapshot(scope)).includes('candidate.png'));
       const first=await managed.call(cred,'start',req);
       const query={taskId:first.task_id,idempotencyKey:req.idempotencyKey};
       const answer=await managed.call(cred,'wait',query);
@@ -174,7 +299,18 @@ for (const [kind, tools] of Object.entries(modes)) {
       const failed=await managed.call(cred,'wait',{idempotencyKey:'different'});
       assert.equal(failed.error_code,'PROVIDER_IMAGE_OUTCOME_UNCONFIRMED');
       assert.equal((await managed.call(cred,'start',drift)).replayed,true);
-      assert.equal(fs.readFileSync(f.providerMarker,'utf8').trim().split('\n').length,2);
+      assert.equal(fs.readFileSync(f.providerMarker,'utf8').trim().split('\n').length,3);
+      const answers=createManagedImages(runtime,cfg,{stateDirectory:f.stateDirectory,emptyWorkspace:f.emptyWorkspace,readerPath,
+        answerImages:true,launch:()=>({executable:process.execPath,args:[path.join(here,'image-mcp-acp-fixture.mjs'),f.providerMarker],env:process.env}),attest:()=>true});
+      const ask={...req,idempotencyKey:'visual-qa',model:'claude-future-model-xhigh'};
+      await answers.call(cred,'start',ask);
+      const visual=await answers.call(cred,'wait',{idempotencyKey:ask.idempotencyKey});
+      assert.equal(visual.status,'completed');
+      assert.equal(visual.answer,'fixture visual answer');
+      assert.equal(visual.usage.totalTokens,12);
+      assert.equal((await answers.call(cred,'start',ask)).answer,visual.answer);
+      assert.equal(JSON.stringify(answers.snapshot(scope)).includes(visual.answer),false);
+      await answers.close();
       await managed.close();
     });
   test(`${kind} refuses missing or conflicting response model evidence without replaying a sent image`,

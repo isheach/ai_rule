@@ -3,23 +3,31 @@ import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import fs from 'node:fs';
 import { AdmissionCode, PreAdmissionRejection } from '../dsh/routing.mjs';
+import { attemptReceipt, continuationAttempt, declaredInability, infrastructureFailure, managedAttempt } from '../dispatch/attempts.mjs';
+import { prepareDsfChat, boundDsfHistory } from './dsf-chat.mjs';
 import { redact } from '../dsh/core.mjs';
 import { ScheduleMode, managedScheduleSnapshot, schedulePolicySnapshot } from '../dsh/schedule.mjs';
-import { providerError } from '../provider/config.mjs';
+import { forwardsTextModel, normalizeProviderTask, providerError, providerPermissions, textReplyOnly, usesAntigravity, validateProviderAdmission } from '../provider/config.mjs';
 import { preparePoolTask } from '../pool/service.mjs';
-import { WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
-import { QuotaCollector, credentialKey } from './quota.mjs';
+import { DSH_TIMEOUT_MS, WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
+import { QUOTA_HOLD_MS, QuotaCollector, credentialKey } from './quota.mjs';
 import { RuntimeError } from './store.mjs';
 import { combineUsage, reportDshUsage, usageFromResponse } from './usage.mjs';
 import { assertAgentAllowed, authorizeDispatchCaller, dispatchPath, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
-import { Backend, LOCAL_PROVIDERS, normalizeBackend } from '../dispatch/policy.mjs';
+import { localExecution, Backend, LOCAL_PROVIDERS, normalizeBackend, resolveDispatch } from '../dispatch/policy.mjs';
 import { antigravityQuotaView, mergeAntigravityQuotaReadings, recordAntigravityQuota } from './antigravity-quota.mjs';
 import { taskTitle } from '../task-title.mjs';
 import { DEFAULT_SETTINGS, DSH_EFFORTS, GEMINI_CATALOG, profileRef, referenceName, resolveSettings,
-  sameSettings, settingsBackend, settingsError } from '../model-settings.mjs';
+  pinsDsfModel, sameSettings, settingsBackend, settingsError } from '../model-settings.mjs';
 import { dsfRetentionKey, dueSessions, needsSessionRebind, restoreExecutionSession, SESSION_RETENTION_HOURS,
   sessionArchive, sessionRetentionSummary, terminalActivity, writeSessionArchive } from './session-retention.mjs';
+import { executionScope, hostExecutionGrant, localExecutionGrant, narrowExecutionGrant, preflightExecution, workspaceHookRules } from '../execution-permissions.mjs';
 
+function saveExplicitRoute(state,scope,selected){
+  state.route_intents??={};
+  if(!selected){delete state.route_intents[scope];delete state.conversation_routes[scope];return;}
+  state.route_intents[scope]=state.conversation_routes[scope]=selected;
+}
 export const PROVIDER = 'opencode-go';
 export const CONVERSATION_BACKENDS = Object.freeze([Backend.DSH, Backend.GEMINI, Backend.ANTIGRAVITY_CLAUDE]);
 export const LIVE = new Set(['starting', 'running', 'tools', 'stopping', 'unknown-live']);
@@ -143,7 +151,7 @@ const commandFields = {
 
 export class DshRuntime extends EventEmitter {
   constructor({ store, broker, worker, workspaceRoot, workspacePolicy, originalWorkspace, allowWrite = true, calendar, clock = Date.now,
-    freshnessMs, quotaRecoveryMs = 35000, paths, providers, providerAccountKey, preview = false, readAntigravityQuota,
+    freshnessMs, quotaRecoveryMs = QUOTA_HOLD_MS, paths, providers, providerAccountKey, preview = false, readAntigravityQuota,
     autoRefreshAntigravity = false } = {}) {
     super();
     this.store = store;
@@ -199,14 +207,14 @@ export class DshRuntime extends EventEmitter {
 
   async readiness() {
     const results = await Promise.allSettled([
-      this.broker.ready?.(), this.worker.readiness?.(), this.recoverProvisioning(), this.checkSolReadiness()
+      this.broker.ready?.(), (!this.controls.size&&this.worker.configuredRoutes?this.worker.configuredRoutes():this.worker.readiness?.()), this.recoverProvisioning(), this.checkSolReadiness()
     ]);
     this.recoverWorkers();
     this.managementReady = results[0].status === 'fulfilled' && results[0].value === true;
     const adapters = results[1].value;
     this.routes = { workbuddy: adapters?.workbuddy === true, hy4: adapters?.hy4 === true };
     this.emit('change');
-    this.pollQuota();
+    if (this.controls.size || values(this.state.tasks).some(t=>PENDING.has(t.status))) this.pollQuota();
   }
 
   attachSol(service) {
@@ -264,7 +272,7 @@ export class DshRuntime extends EventEmitter {
       throw conflict('SOL_SOURCE_MISMATCH', 'Use the actual coordinator entry for the explicitly selected source.');
     }
     if (!this.solCoordinator || identity.source !== 'subscription') return;
-    if (this.solCoordinator.journal.get(identity.scope, key)) {
+    if (key !== undefined && this.solCoordinator.journal.get(identity.scope, key)) {
       throw conflict('SOL_COORDINATION_KEY_EXISTS', `This key has an original protected Sol receipt. Read it with get_sol_coordination on ${this.solReadiness.server_name}.`);
     }
     if (coordinatorMode === undefined && !continuation && choice.dispatchVia !== 'entry' && this.solPreference(identity.scope).coordinator_mode === 'api') {
@@ -319,13 +327,14 @@ export class DshRuntime extends EventEmitter {
 
   routeChoices() {
     const enabled = this.providers?.configuredProviders?.().map(item => item.backend) ?? [];
-    return CONVERSATION_BACKENDS.filter(backend => backend === Backend.DSH || enabled.includes(backend));
+    return ['current-chat',...CONVERSATION_BACKENDS.filter(backend => backend === Backend.DSH || enabled.includes(backend))];
   }
 
   routeSummary(scope) {
-    const backend = own(this.state.conversation_routes, scope);
+    const saved=own(this.state.conversation_routes,scope);
+    const backend=saved && (saved!=='dsh' || this.state.route_intents?.[scope]===saved) ? saved : null;
     const source = this.solPreference(scope);
-    return { scope, backend: backend ?? Backend.DSH, source: backend ? 'conversation' : 'default',
+    return { scope, backend: backend ?? 'current-chat', source: backend ? 'conversation' : 'current-chat', ...(saved&&!backend?{legacy_preference:saved}:{}),
       coordinator_mode: source.coordinator_mode, coordinator_mode_updated_at: source.updated_at };
   }
 
@@ -336,7 +345,9 @@ export class DshRuntime extends EventEmitter {
   }
 
   providerSnapshot(scope) {
-    const provider = this.providers?.snapshot?.(scope) ?? { sessions: [], tasks: [], unreadable_receipts: 0 };
+    const text = this.providers?.snapshot?.(scope) ?? { sessions: [], tasks: [], unreadable_receipts: 0 };
+    const images = this.images?.snapshot?.(scope);
+    const provider = images ? { ...text, tasks: [...text.tasks,...images.tasks], sessions: [...text.sessions,...images.sessions] } : text;
     const activity = Object.values(this.state.session_retention?.records ?? {}).some(record => record.kind === 'provider' && !record.restored_at)
       ? this.providers?.retentionActivity?.() : undefined;
     return { ...provider, sessions: provider.sessions.map(session => {
@@ -388,18 +399,22 @@ export class DshRuntime extends EventEmitter {
   }
 
   taskPath(identity, input, backend) {
-    const choice = this.paths?.resolve(identity.scope, input, identity.session_id) ?? dispatchPath(input);
+    const selection={...input,backend,source:identity.source};
+    const choice = this.paths?.resolve(identity.scope, selection, identity.session_id) ?? dispatchPath(selection);
     // An explicit selection of Antigravity Claude is an opt-in on the
-    // default path. A saved allowlist, an active hold or a task override
-    // still controls admission. The provider separately checks usage consent.
-    if (choice.stopAt === 'executor' && backend === Backend.ANTIGRAVITY_CLAUDE && !Object.hasOwn(input, 'allowedAgents')
-      && (this.paths?.get(identity.scope).path_source ?? 'default') === 'default') {
-      return dispatchPath({ allowedAgents: [...new Set([...choice.allowedAgents, backend])] }, choice);
+    // default agent list. Changing only the entry or stopping layer does
+    // not create an explicit agent restriction. Usage consent is separate.
+    if (choice.stopAt === 'executor' && backend === Backend.ANTIGRAVITY_CLAUDE && !Object.hasOwn(input, 'allowedAgents')) {
+      const settings = this.paths?.get(identity.scope);
+      if (!settings || settings.path_source === 'default' || settings.inherits_default_agents) {
+        return dispatchPath({ allowedAgents: [...new Set([...choice.allowedAgents, backend])] }, choice);
+      }
     }
     return choice;
   }
 
   selectConversationBackend(identity, backend) {
+    if (backend==='current-chat')return null;
     const selected = normalizeBackend(backend);
     if (!this.routeChoices().includes(selected)) throw conflict('ROUTE_UNAVAILABLE', 'Select a configured conversation backend.');
     assertAgentAllowed(this.taskPath(identity, {}, selected), selected);
@@ -411,38 +426,50 @@ export class DshRuntime extends EventEmitter {
     const host = rawIdentity.hostContext;
     if (!host) throw conflict('DISPATCH_PATH_CALLER_DENIED', 'Use a verified root or its assigned Sol to set a conversation preference.');
     if (identity.scope !== identity.session_id) {
-      const caller = authorizeDispatchCaller(this.taskPath(identity, {}, null), host);
+      const caller = authorizeDispatchCaller(this.taskPath(identity, {}, 'dsh'), host);
       if (caller.role !== 'sol') throw conflict('DISPATCH_PATH_CALLER_DENIED', 'The assigned Sol requires verified model and effort metadata.');
     }
     return identity;
   }
 
+  workerDefaults() {
+    const config = this.providers?.config?.gemini;
+    if (!config?.enabled || !forwardsTextModel('gemini', config) || !config.model) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, gemini: resolveSettings('gemini', { model: config.model }) };
+  }
+
   conversationWorkerSettings(scope) {
     const choices = own(this.state.model_settings, scope) ?? {};
     return { dsh: choices.dsh ?? DEFAULT_SETTINGS.dsh,
-      ...(this.usesGeminiSettings() ? { gemini: choices.gemini ?? DEFAULT_SETTINGS.gemini } : {}) };
+      ...(this.usesGeminiSettings() ? { gemini: choices.gemini ?? this.workerDefaults().gemini } : {}) };
   }
 
   getExecutorSettings(rawIdentity) {
     const { scope } = cleanIdentity(rawIdentity);
     const preferences = own(this.state.model_settings, scope) ?? {};
+    const defaults = this.workerDefaults();
     const enabled = this.providers?.configuredProviders?.().find(row => row.backend === 'gemini');
-    const models = GEMINI_CATALOG.filter(model => enabled && (!enabled.allowed_models || enabled.allowed_models.includes(model)));
+    const models = enabled?.model_selection === 'provider'
+      ? [...new Set([...GEMINI_CATALOG, enabled.configured_model, preferences.gemini?.model].filter(Boolean))]
+      : GEMINI_CATALOG.filter(model => enabled && (!enabled.allowed_models || enabled.allowed_models.includes(model)));
     const describe = backend => {
-      const pair = preferences[backend] ?? DEFAULT_SETTINGS[backend];
+      const pair = preferences[backend] ?? defaults[backend];
       return { ...pair, source: preferences[backend] ? 'conversation' : 'default', settings_ref: profileRef(backend, pair) };
     };
-    return { dsh: describe('dsh'), gemini: describe('gemini'), defaults: DEFAULT_SETTINGS,
+    return { dsh: describe('dsh'), gemini: describe('gemini'), defaults,
+      ...(enabled?.model_selection === 'provider' ? { gemini_model_selection: 'provider', gemini_catalog_exhaustive: false } : {}),
       supported: { dsh: DSH_EFFORTS, gemini: models } };
   }
 
   referencedSettings(backend, name) {
+    if (backend === 'gemini' && typeof name === 'string' && name.startsWith('profile.gemini-')) {
+      return resolveSettings(backend, { model: name.slice('profile.'.length) });
+    }
     referenceName(name);
     const saved = own(this.state.settings_references[backend], name);
     if (saved) return saved;
-    if (name.startsWith('profile.')) {
-      const pairs = backend === 'dsh' ? DSH_EFFORTS.map(reasoningEffort => resolveSettings(backend, { reasoningEffort }))
-        : GEMINI_CATALOG.map(model => resolveSettings(backend, { model }));
+    if (backend === 'dsh' && name.startsWith('profile.')) {
+      const pairs = DSH_EFFORTS.map(reasoningEffort => resolveSettings(backend, { reasoningEffort }));
       const pair = pairs.find(pair => profileRef(backend, pair) === name);
       if (pair) return pair;
     }
@@ -452,7 +479,7 @@ export class DshRuntime extends EventEmitter {
         if (worker && (worker.executor_settings || worker.backend === 'dsh')) return worker.executor_settings ?? DEFAULT_SETTINGS.dsh;
       } else {
         const model = this.providers?.geminiSettingsModel?.(name);
-        if (GEMINI_CATALOG.includes(model)) return resolveSettings(backend, { model });
+        if (model) return resolveSettings(backend, { model });
       }
     }
     throw settingsError('SETTINGS_REFERENCE_UNKNOWN', 'No worker profile matches that name or identifier for this backend.');
@@ -460,7 +487,7 @@ export class DshRuntime extends EventEmitter {
 
   workerSettings(scope, backend, input = {}, frozen, acceptedSettings) {
     const fromRef = input.settingsRef === undefined ? null : this.referencedSettings(backend, input.settingsRef);
-    const base = fromRef ?? frozen ?? acceptedSettings ?? own(this.state.model_settings, scope)?.[backend] ?? DEFAULT_SETTINGS[backend];
+    const base = fromRef ?? frozen ?? acceptedSettings ?? own(this.state.model_settings, scope)?.[backend] ?? this.workerDefaults()[backend];
     const pair = resolveSettings(backend, input, base);
     if (frozen && !sameSettings(frozen, pair)) {
       throw settingsError('WORKER_SETTINGS_FROZEN', 'This worker retains its original model and thinking level. Select a new worker to change them.');
@@ -500,8 +527,8 @@ export class DshRuntime extends EventEmitter {
   setConversationRoute(rawIdentity, backend) {
     const identity = this.requirePreferenceController(rawIdentity);
     const selected = this.selectConversationBackend(identity, backend);
-    if (own(this.state.conversation_routes, identity.scope) !== selected) {
-      this.commit(next => { next.conversation_routes[identity.scope] = selected; });
+    if (own(this.state.conversation_routes, identity.scope) !== selected || this.state.route_intents?.[identity.scope]!==selected) {
+      this.commit(next => saveExplicitRoute(next,identity.scope,selected));
     }
     return this.conversationRoute(identity);
   }
@@ -535,16 +562,16 @@ export class DshRuntime extends EventEmitter {
     const continuation = dsfId !== undefined || controllerEpoch !== undefined || workBuddyContinuationKey !== undefined;
     const session = !requested && !previous && !continuation ? this.sessionBackend(identity.scope, sessionId) : null;
     const preference = (purpose === undefined || purpose === 'general') && !continuation
-      ? own(this.state.conversation_routes, identity.scope) : undefined;
+      ? (this.routeSummary(identity.scope).source==='conversation'?this.routeSummary(identity.scope).backend:null) : undefined;
     const scheduledReplay = provider?.schedule_at_admission?.mode === ScheduleMode.GEMINI_AT_PEAK
       && (!requested || requested === Backend.DSH);
-    const selected = scheduledReplay ? Backend.DSH : requested ?? previous ?? session ?? preference ?? null;
+    const selected = scheduledReplay ? Backend.DSH : requested ?? previous ?? session ?? (continuation ? Backend.DSH : null) ?? preference ?? null;
     const originalPath = provider?.dispatch_path ?? managed?.dispatch_path;
     const usedOriginal = (scheduledReplay || selected === previous) && originalPath && !Object.keys(override).length;
     const choice = usedOriginal ? dispatchPath(originalPath) : this.taskPath(identity, override, selected);
     const coordinator_mode = managed?.coordinator_mode ?? this.solPreference(identity.scope).coordinator_mode;
-    if (!requested && !previous && !session && choice.stopAt !== 'executor') {
-      return { backend: null, dispatch_path: choice, source: 'default', coordinator_mode, coordinator_server_name: this.solReadiness.server_name };
+    if (!selected || (!requested&&!previous&&!session&&!continuation&&choice.stopAt!=='executor')) {
+      return { backend:null, dispatch_path:dispatchPath({...choice,stopAt:choice.entryStructure}),source:'current-chat',coordinator_mode, coordinator_server_name: this.solReadiness.server_name };
     }
     return { backend: selected, dispatch_path: choice, coordinator_mode, worker_settings: this.conversationWorkerSettings(identity.scope), coordinator_server_name: this.solReadiness.server_name,
       source: requested ? 'explicit' : previous ? 'receipt' : session ? 'model-session' : preference ? 'conversation' : 'default' };
@@ -552,10 +579,18 @@ export class DshRuntime extends EventEmitter {
 
   taskWorkspace(rawIdentity, cwd) {
     const allowWrite = this.allowWrite && rawIdentity?.allow_write !== false;
-    if (!this.workspacePolicy) return { root: this.workspaceRoot, cwd, allowWrite };
+    if (!this.workspacePolicy) {
+      const grant = localExecutionGrant({ workspaceRoot: this.workspaceRoot, cwd, write: allowWrite, source: 'bridge_config' });
+      return { root: grant.project_root, cwd: grant.cwd, allowWrite: grant.write, grant };
+    }
     const host = rawIdentity?.hostContext;
-    const grant = this.workspacePolicy.authorize(host, cwd);
-    return { ...grant, allowWrite: allowWrite && host.workspaceWrite === true };
+    const bound = this.workspacePolicy.authorize(host, cwd);
+    // The host sandbox policy is the only write source. The local runtime flag
+    // can narrow it, never widen it. The returned grant is what admission and
+    // receipts record; authorizationNote is not part of this decision.
+    const inherited = hostExecutionGrant(host, { projectRoot: bound.root, cwd: bound.cwd });
+    const grant = narrowExecutionGrant(inherited, { write: allowWrite && inherited.write === true });
+    return { ...bound, allowWrite: grant.write, grant };
   }
 
   snapshot() {
@@ -610,15 +645,17 @@ export class DshRuntime extends EventEmitter {
         schedule_scope: scheduleScope(dsf),
         schedule_mode: current?.schedule_mode ?? this.effectiveMode(dsf.controller?.scope ?? dsf.scope),
         backend: dsf.backend ?? current?.backend ?? null, active_task_id: current?.id ?? null,
+        ...(current && this.controls.get(current.id)?.quotaWait ? { waiting_for_quota:true } : {}),
         last_activity_at: dsf.last_activity_at ?? null, usage: usage(started), usage_report: reportDshUsage(started),
         tasks: tasks.slice(-8).reverse().map(task => ({ id: task.id, title: savedTaskTitle(task), status: task.status, backend: task.backend,
           binding: task.account, usage: usage(task.started_at ? [task] : []), schedule_mode: task.schedule_mode,
           error_code: task.error_code ?? null, quota_check: task.quota_check ?? null })) };
     });
-    return { revision, preview: this.preview, capacity: null, ...countTasks(combined), dsf_active_count: active.length,
+    return { revision, preview: this.preview, capacity: null, ...countTasks(combined), studio_active_count:this.studio?.active()??0, dsf_active_count: active.length,
       provider_sessions: provider.sessions.filter(session => !session.archive), provider_receipt_errors: provider.unreadable_receipts, sol_coordinator: this.solReadiness,
       provider_usage: provider.channel_usage ?? [],
       archived_sessions: [...dsfRows, ...provider.sessions].filter(session => session.archive),
+      default_execution:'current-chat', studio_jobs:this.studio?.snapshot?.()??[],delivery_reports:this.ledger?.list()??[],
       session_retention: { ...sessionRetentionSummary(this.state), last_check: this.retentionCheck },
       conversation_routes: [...conversations.keys()].map(scope => this.routeSummary(scope)), route_choices: this.routeChoices(),
       backend_activity: [...byBackend].map(([backend, tasks]) => ({ backend, ...countTasks(tasks) })),
@@ -653,6 +690,7 @@ export class DshRuntime extends EventEmitter {
     const result = { ...snapshot, schedule: this.schedule(scope) };
     if (!this.workspacePolicy) return result;
     return { ...result,
+      studio_jobs:snapshot.studio_jobs.filter(v=>v.scope===scope),delivery_reports:snapshot.delivery_reports.filter(v=>v.scope===scope),
       dsfs: snapshot.dsfs.filter(item => item.schedule_scope === scope),
       provider_sessions: snapshot.provider_sessions.filter(item => item.schedule_scope === scope),
       archived_sessions: snapshot.archived_sessions.filter(item => item.schedule_scope === scope),
@@ -686,7 +724,13 @@ export class DshRuntime extends EventEmitter {
     const upstream = (task.inference_error_code ?? task.error_code) === 'OPENCODE_GO_UPSTREAM_HTTP' && task.upstream_http_status
       ? { upstream_http_status: task.upstream_http_status } : {};
     const quotaCheck = task.quota_check ? { quota_check: task.quota_check } : {};
-    return { status, backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
+    const stage = task.preflight_stage ? { preflight_stage: task.preflight_stage } : {};
+    return { status, ...attemptReceipt(managedAttempt(task, this.state.tasks)), backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
+      ...(task.image_projection ? { image_projection: task.image_projection } : {}),
+      ...(this.controls.get(task.id)?.quotaWait ? { quota_wait:this.controls.get(task.id).quotaWait } : {}),
+      ...(task.quota_recovery ? { quota_recovery:task.quota_recovery } : {}),
+      ...(task.history_projection ? { history_projection:task.history_projection } : {}),
+      ...(task.last_inference_ms !== undefined ? { last_inference_ms:task.last_inference_ms } : {}),
       admission_state: task.status === 'not_accepted' ? 'not_accepted' : 'accepted',
       task_id: task.id, dsf_id: dsf.id, controller_epoch: dsf.controller?.epoch ?? null,
       admitted_controller_epoch: task.controller_epoch ?? null, binding: task.account,
@@ -696,7 +740,7 @@ export class DshRuntime extends EventEmitter {
       ...(task.session_reuse ? { session_reuse: task.session_reuse } : {}),
       ...(task.executor_settings && task.backend === 'dsh' ? { executor_settings: task.executor_settings, settings_ref: dsf.id } : {}),
       ...(task.dispatch_caller ? { dispatch_caller: task.dispatch_caller } : {}),
-      ...upstream, ...quotaCheck, error_code: task.error_code ?? null,
+      ...upstream, ...quotaCheck, ...stage, error_code: task.error_code ?? null,
       receipt: { ...publicReceipt, ...upstream, ...quotaCheck, status, backend: task.backend, task_id: task.id,
         session_id: dsf.id, usage: combineUsage(task.usage ?? []), ...(task.error_code ? { error_code: task.error_code } : {}) } };
   }
@@ -740,7 +784,7 @@ export class DshRuntime extends EventEmitter {
       row.coordinator_mode !== identity.source || row.controller_epoch !== dsf.controller.epoch || row.cwd !== dsf.cwd ||
       row.permission_mode !== dsf.permission_mode || (row.started_at && !sameBinding(dsf.binding, row.account)))) return false;
     const latest = tasks.find(row => row.id === dsf.checkpoint?.task_id);
-    if (!latest || tasks.some(row => taskTime(row) > taskTime(latest) || row.run_epoch > latest.run_epoch) ||
+    if (!latest || declaredInability(latest) || tasks.some(row => taskTime(row) > taskTime(latest) || row.run_epoch > latest.run_epoch) ||
       latest.status !== 'completed' || latest.backend !== 'dsh' || latest.error_code
       || latest.receipt?.error_code || latest.receipt?.status !== 'completed') return false;
     const session = latest.receipt?.session_id;
@@ -771,12 +815,17 @@ export class DshRuntime extends EventEmitter {
     }
     const selection = { model, reasoningEffort, settingsRef };
     const explicit = Object.values(selection).some(value => value !== undefined);
-    const choice = frozenPath ?? (this.paths ? this.paths.resolve(identity.scope, input, identity.session_id) : dispatchPath(input));
+    const choice = frozenPath ?? this.taskPath(identity,pathFields(input),requestedBackend??'dsh');
     for (const key of Object.keys(PATH_PROPERTIES)) delete input[key];
-    if (requestedBackend !== undefined && requestedBackend !== 'workbuddy-dsf') throw new RuntimeError('BACKEND_INVALID', 'This managed executor route is unavailable.');
+    if (requestedBackend === 'workbuddy-dsf' && pinsDsfModel(model)) {
+      throw new RuntimeError('BACKEND_INVALID', 'The requested OpenCode Go model belongs to the DSH backend.', 400);
+    }
+    if (requestedBackend !== undefined && !['dsh', 'workbuddy-dsf'].includes(requestedBackend)) {
+      throw new RuntimeError('BACKEND_INVALID', 'This managed executor route is unavailable.');
+    }
     if (input.workBuddyContinuationKey !== undefined) throw conflict('CONTINUATION_UNAVAILABLE', 'Use the stable managed WorkBuddy DSF identifier and controller epoch.');
     const id = dsfId ?? sessionId;
-    const selectedMode = frozenSchedule ?? scheduleMode ?? this.effectiveMode(identity.scope);
+    const selectedMode = frozenSchedule ?? scheduleMode ?? (requestedBackend==='dsh' && !id ? 1 : this.effectiveMode(identity.scope));
     if (acceptAntigravityUsage !== undefined && typeof acceptAntigravityUsage !== 'boolean') {
       throw providerError('PROVIDER_INVALID_PARAMS', 'acceptAntigravityUsage must be a boolean.');
     }
@@ -785,7 +834,7 @@ export class DshRuntime extends EventEmitter {
     if (scheduleMode !== undefined && !prior && !previousProvider) this.assertScheduleSelectable(scheduleMode);
     const admissionTime = this.clock();
     const schedule = previousProvider?.schedule_at_admission
-      ?? (!prior && !requestedBackend && !id && controllerEpoch === undefined && frozenSchedule === undefined
+      ?? (!prior && !requestedBackend && !pinsDsfModel(model) && !id && controllerEpoch === undefined && frozenSchedule === undefined
         ? this.peakGeminiSchedule(selectedMode, admissionTime) : null);
     if (schedule && (!requestedBackend && !id && controllerEpoch === undefined)) {
       const providerChoice = previousProvider?.dispatch_path && !Object.keys(pathFields(args)).length
@@ -800,7 +849,10 @@ export class DshRuntime extends EventEmitter {
       throw providerError('PROVIDER_INVALID_PARAMS', 'Pass Antigravity consent only for an Antigravity task or mode 4.');
     }
     const grant = this.taskWorkspace(rawIdentity, input.cwd);
-    const prepared = preparePoolTask({ workspaceRoot: grant.root, allowWrite: grant.allowWrite },
+    let dsf = id && (own(this.state.dsfs, id) ?? values(this.state.dsfs).find(item => item.scope === identity.scope &&
+      (item.harness_session_id === id || item.legacy_session_id === id)));
+    const previousMode = dsf?.scope === identity.scope ? dsf.permission_mode : undefined;
+    const prepared = preparePoolTask({ workspaceRoot: grant.root, allowWrite: grant.allowWrite, executionGrant: grant.grant, previousMode },
       { ...input, cwd: grant.cwd }, identity.scope);
     if (redact(prepared.task.prompt) !== prepared.task.prompt || redact(prepared.task.idempotencyKey) !== prepared.task.idempotencyKey) {
       throw new RuntimeError('TASK_SECRET', 'Remove a probable credential from the task before submitting.');
@@ -808,7 +860,7 @@ export class DshRuntime extends EventEmitter {
     if (newSession === true && (dsfId !== undefined || sessionId !== undefined || controllerEpoch !== undefined)) {
       throw conflict('SESSION_SELECTION_CONFLICT', 'newSession cannot be combined with an explicit DSF or session identifier.');
     }
-    const requestHash = digest([id ?? null, requestedBackend ?? null, prepared.requestHash, ...(explicit ? [selection] : []),
+    const requestHash = digest([id ?? null, requestedBackend ?? prior?.requested_backend ?? null, prepared.requestHash, ...(explicit ? [selection] : []),
       ...(newSession === true ? [{ newSession: true }] : [])]);
     if (prior) {
       if (prior.request_hash !== requestHash) throw conflict('TASK_KEY_CONFLICT', 'This task key belongs to a different request.');
@@ -819,9 +871,8 @@ export class DshRuntime extends EventEmitter {
     const title = taskTitle(suppliedTitle, prepared.task.prompt);
     const caller = coordinatedCaller ?? (rawIdentity.hostContext ? authorizeDispatchCaller(choice, rawIdentity.hostContext) : null);
     this.assertAvailableKey(identity.scope, prepared.key, 'dsh');
-    let dsf, reused = false;
+    let reused = false;
     if (id) {
-      dsf = own(this.state.dsfs, id) ?? values(this.state.dsfs).find(item => item.scope === identity.scope && (item.harness_session_id === id || item.legacy_session_id === id));
       if (!dsf) throw new RuntimeError('DSF_NOT_FOUND', 'Use an original DSF or migrated session identifier.', 404);
       requireController(dsf, identity, controllerEpoch);
       if (dsf.permission_mode === 'read-only' && prepared.task.permissionMode !== 'read-only') throw conflict('PERMISSION_CHANGED', 'This DSF was approved read-only.');
@@ -842,14 +893,16 @@ export class DshRuntime extends EventEmitter {
       dsf.name = title ?? defaultDsfName(dsf.id);
       dsf.name_source = title ? 'task' : 'default';
     }
-    const previousMode = id && selectedMode === ScheduleMode.GEMINI_AT_PEAK
+    const previousSchedule = id && selectedMode === ScheduleMode.GEMINI_AT_PEAK
       ? values(this.state.tasks).findLast(task => task.dsf_id === dsf.id)?.schedule_mode : undefined;
-    const mode = previousMode ?? selectedMode;
+    const mode = previousSchedule ?? selectedMode;
     const window = mode === ScheduleMode.GEMINI_AT_PEAK ? schedulePolicySnapshot(this.calendar, mode, admissionTime) : null;
     const task = { id: randomUUID(), dsf_id: dsf.id, scope: identity.scope, request_hash: requestHash,
+      ...(id ? continuationAttempt(managedAttempt(own(this.state.tasks, dsf.checkpoint?.task_id), this.state.tasks)) : {}),
       idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued', coordinator_mode: identity.source,
       ...(title ? { title } : {}),
       backend: dsf.backend ?? null, requested_backend: requestedBackend ?? null, controller_epoch: dsf.controller.epoch,
+      ...(pinsDsfModel(model) ? { pinned_model: DEFAULT_SETTINGS.dsh.model } : {}),
       cwd: dsf.cwd, permission_mode: prepared.task.permissionMode, account: null,
       ...(this.workspacePolicy ? { workspace_root: grant.root } : {}),
       ...(caller ? { dispatch_caller: caller } : {}),
@@ -900,8 +953,105 @@ export class DshRuntime extends EventEmitter {
       if (!reused) restoreExecutionSession(next, dsfRetentionKey(dsf.id), this.clock(), 'continuation');
       next.tasks[task.id] = task;
     });
-    this.pump();
+    if (this.workspacePolicy) this.pollQuota(); else this.pump();
     return this._receipt(this.state.tasks[task.id]);
+  }
+
+  // Model-free admission preflight for the central MCP/CLI. It uses the same
+  // verified host grant, project directory, capability and provider-shape
+  // checks as submit, but creates no task, receipt, reservation or child.
+  preflight(rawIdentity, input = {}) {
+    const identity = cleanIdentity(rawIdentity);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new RuntimeError('TASK_INVALID_PARAMS', 'Preflight input must be an object.');
+    if (typeof input.cwd !== 'string') throw new RuntimeError('TASK_CWD_REQUIRED', 'cwd is required for the execution preflight.');
+    const route = this.taskRoute(rawIdentity, {
+      backend: input.backend, purpose: input.purpose, ...pathFields(input)
+    });
+    const plan = resolveDispatch({ source: identity.source, ...route.dispatch_path, purpose: input.purpose, backend: route.backend ?? undefined });
+    let backend = plan.executor?.backend;
+    if(!route.backend)return {ok:true,...localExecution(input.purpose)};
+    if (route.dispatch_path.stopAt !== 'executor') throw conflict('DISPATCH_PATH_AGENT_DENIED', 'This path terminates before an executor.');
+    this.assertNativeSource(identity, undefined, route.dispatch_path, input.coordinatorMode);
+    if (rawIdentity.hostContext) authorizeDispatchCaller(route.dispatch_path, rawIdentity.hostContext);
+    const mode = input.scheduleMode ?? (backend===Backend.DSH ? 1 : this.effectiveMode(identity.scope));
+    const at = this.clock();
+    if (input.scheduleMode !== undefined) {
+      if (LOCAL_PROVIDERS.includes(backend)) throw conflict('SCHEDULE_UNAVAILABLE', 'A per-task schedule applies to the managed DSH entry.');
+      this.assertScheduleSelectable(mode);
+    }
+    let scheduleAtAdmission = null;
+    if (backend === Backend.DSH && !pinsDsfModel(input.model) && mode === ScheduleMode.GEMINI_AT_PEAK) {
+      const peak = this.peakGeminiSchedule(mode, at);
+      if (peak) {
+        this.assertScheduledGemini(input, route.dispatch_path);
+        backend = Backend.GEMINI;
+        scheduleAtAdmission = peak;
+      }
+    }
+    assertAgentAllowed(route.dispatch_path, backend);
+    const grant = this.taskWorkspace(rawIdentity, input.cwd);
+    if (plan.executor?.transport==='agy-acp-generate-image') {
+      if (!this.images?.preflight) throw conflict('PROVIDER_IMAGE_PROFILE_UNVERIFIED','The dedicated Gemini generator is not installed.');
+      return {...this.images.preflight(rawIdentity,input,grant),backend_source:route.source,schedule_at_admission:null,
+        host_grant:{source:grant.grant.source,workspace_write:grant.grant.write,note_authority:grant.grant.note_authority}};
+    }
+    const configured = this.providers?.config?.[backend] ?? null;
+    let capability, permissionMode;
+    let configuredModel, configuredSettings;
+    if (LOCAL_PROVIDERS.includes(backend)) {
+      if ((input.settingsRef !== undefined || input.reasoningEffort !== undefined) && !(backend === Backend.GEMINI && this.usesGeminiSettings())) {
+        throw settingsError('SETTINGS_BACKEND_INVALID', 'Select a managed DSH or Gemini worker to use these settings.');
+      }
+      ({ permissionMode, capability } = providerPermissions({ ...input, backend }, configured, grant.allowWrite));
+      if (backend === Backend.GEMINI && this.usesGeminiSettings()) configuredSettings = this.workerSettings(identity.scope, 'gemini', input);
+      const model = configuredSettings?.model ?? input.model;
+      const checked = normalizeProviderTask({ backend, cwd: grant.cwd, prompt: 'preflight', idempotencyKey: 'preflight',
+        permissionMode, capability, model, writes: input.writes, writeScopes: input.writeScopes, commands: input.commands,
+        timeoutMs: input.timeoutMs, acceptAntigravityUsage: input.acceptAntigravityUsage }, grant.root);
+      configuredModel = validateProviderAdmission(checked, configured, grant.allowWrite);
+    }
+    let scheduledBackend;
+    if (backend === Backend.DSH || backend === Backend.WORKBUDDY_DSF) {
+      if (input.acceptAntigravityUsage !== undefined && (mode !== ScheduleMode.GEMINI_AT_PEAK || backend !== Backend.DSH
+        || typeof input.acceptAntigravityUsage !== 'boolean')) {
+        throw providerError('PROVIDER_INVALID_PARAMS', 'Pass Antigravity consent only for an Antigravity task or mode 4.');
+      }
+      const prepared = preparePoolTask({ workspaceRoot: grant.root, allowWrite: grant.allowWrite, executionGrant: grant.grant },
+        { prompt: 'preflight', idempotencyKey: 'preflight', cwd: grant.cwd, timeoutMs: input.timeoutMs,
+          permissionMode: input.permissionMode, capability: input.capability, writes: input.writes, writeScopes: input.writeScopes,
+          commands: input.commands, authorizationNote: input.authorizationNote }, identity.scope);
+      capability = prepared.options.taskCapability;
+      permissionMode = prepared.task.permissionMode;
+      if (backend === Backend.WORKBUDDY_DSF && pinsDsfModel(input.model)) throw conflict('BACKEND_INVALID', 'The requested OpenCode Go model belongs to the DSH backend.');
+      scheduledBackend = this.backendFor({ schedule_mode: mode, pinned_model: input.model, input: prepared.task, capability,
+        requested_backend: backend === Backend.WORKBUDDY_DSF ? backend : undefined, dispatch_path: route.dispatch_path }, {}, at);
+      if (scheduledBackend === Backend.DSH) {
+        configuredSettings = this.workerSettings(identity.scope, 'dsh', input);
+        configuredModel = configuredSettings.model;
+      } else if ([input.model, input.reasoningEffort, input.settingsRef].some(value => value !== undefined)) {
+        throw settingsError('SETTINGS_BACKEND_INVALID', 'This scheduled backend cannot accept DSH model settings.');
+      }
+    }
+    const result = preflightExecution({
+      grant: grant.grant, providerConfig: configured, backend, purpose: input.purpose ?? 'general',
+      permissionMode, capability,
+      writes: input.writes, writeScopes: input.writeScopes, commands: input.commands,
+      authorizationNote: input.authorizationNote
+    });
+    return {
+      ...result,
+      ...(configuredModel ? { configured_model: configuredModel } : {}),
+      ...(forwardsTextModel(backend, configured) ? { model_availability: 'not_checked' } : {}),
+      ...(configuredSettings ? { reasoning_effort: configuredSettings.reasoning_effort } : {}),
+      backend_source: route.source,
+      ...(scheduledBackend ? { scheduled_backend: scheduledBackend } : {}),
+      schedule_at_admission: scheduleAtAdmission,
+      host_grant: {
+        source: grant.grant.source,
+        workspace_write: grant.grant.write,
+        note_authority: grant.grant.note_authority
+      }
+    };
   }
 
   assertAvailableKey(scope, key, backend) {
@@ -926,7 +1076,7 @@ export class DshRuntime extends EventEmitter {
       throw conflict('PROVIDER_REQUEST_INVALID', 'Use an explicit local provider and its own session ID.');
     }
     if (this.closing) throw conflict('RUNTIME_STOPPING', 'The runtime is stopping.');
-    if (rawIdentity.allow_write === false && request.permissionMode === 'workspace-write') {
+    if (rawIdentity.allow_write === false && request.permissionMode === 'workspace-write' && !textReplyOnly(request)) {
       throw conflict('PERMISSION_CHANGED', 'This verified host is read-only.');
     }
     const route = this.taskRoute(identity, { backend: request.backend, idempotencyKey: request.idempotencyKey, ...pathFields(request) });
@@ -940,7 +1090,7 @@ export class DshRuntime extends EventEmitter {
 
   usesGeminiSettings() {
     const config = this.providers?.configuredProviders?.().find(row => row.backend === 'gemini');
-    return Boolean(config && (!config.configured_model || GEMINI_CATALOG.includes(config.configured_model)));
+    return Boolean(config && (config.model_selection === 'provider' || !config.configured_model || GEMINI_CATALOG.includes(config.configured_model)));
   }
 
   peakGeminiSchedule(mode, admissionTime = this.clock()) {
@@ -952,10 +1102,8 @@ export class DshRuntime extends EventEmitter {
 
   assertScheduledGemini(request, choice, replay = false) {
     assertAgentAllowed(choice, 'gemini');
-    if (request.permissionMode !== 'read-only' || request.capability !== 'text-only'
-      || request.imageAttachments !== undefined || request.acceptImageAttachments !== undefined
-      || ['writes', 'writeScopes', 'commands'].some(key => request[key] !== undefined
-        && (!Array.isArray(request[key]) || request[key].length !== 0))) {
+    if (!textReplyOnly(request) || ![undefined, 'read-only', 'workspace-write'].includes(request.permissionMode)
+      || request.imageAttachments !== undefined || request.acceptImageAttachments !== undefined) {
       throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'Mode 4 peak work requires a read-only, text-only task using supplied text. Submit workspace or tool work during an eligible DSF window.');
     }
     if (request.acceptAntigravityUsage !== true) {
@@ -969,11 +1117,13 @@ export class DshRuntime extends EventEmitter {
   startProvider(rawIdentity, request, caller, acceptedSettings, coordinationSource = rawIdentity.source, scheduleAtAdmission) {
     const identity = cleanIdentity(rawIdentity);
     const grant = this.taskWorkspace(rawIdentity, request.cwd);
-    if (request.permissionMode === 'workspace-write' && !grant.allowWrite) {
+    if (request.permissionMode === 'workspace-write' && !grant.allowWrite && !textReplyOnly(request)) {
       throw conflict('PERMISSION_CHANGED', 'This verified host is read-only.');
     }
     this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
-    const options = this.workspacePolicy ? { workspaceRoot: grant.root, textWorkspace: this.workspaceRoot, allowWrite: grant.allowWrite } : {};
+    const options = { workspaceRoot: grant.root, allowWrite: grant.allowWrite,
+      ...(this.workspacePolicy && usesAntigravity(request.backend) ? { textWorkspace: this.workspaceRoot } : {}),
+      ...(this.workspacePolicy ? { checkWorkspaceGrant: task => executionScope(grant.grant, task), hostWriteRules: workspaceHookRules(grant.grant) } : {}) };
     if (scheduleAtAdmission) options.scheduleAtAdmission = scheduleAtAdmission;
     if (rawIdentity.hostContext && ['subscription', 'api'].includes(coordinationSource)) {
       options.sessionReuse = { source: coordinationSource, controllerSessionId: identity.session_id, workspaceRoot: grant.root,
@@ -1016,6 +1166,14 @@ export class DshRuntime extends EventEmitter {
     const window = schedulePolicySnapshot(this.calendar, mode, time);
     const gate = !window.accept_new_tasks || (window.enabled && window.reject_if_budget_exceeds_window
       && time + task.input.timeoutMs + 60000 >= Date.parse(window.hard_stop_at));
+    if (task.requested_backend === 'dsh' || pinsDsfModel(task.pinned_model)) {
+      if ((dsf.backend && dsf.backend !== 'dsh') || gate ||
+          (window.phase === 'peak' && [2, 4].includes(mode))) {
+        throw new PreAdmissionRejection(AdmissionCode.SCHEDULE_GATE,
+          'The configured calendar or original session blocks the requested OpenCode Go DSF model.', { allowFallback: false });
+      }
+      return 'dsh';
+    }
     if (mode === 2 && window.phase === 'peak' && (!dsf.backend || dsf.backend === 'workbuddy-dsf')) {
       if (task.dispatch_path) assertAgentAllowed(task.dispatch_path, 'workbuddy-dsf');
       if (!this.routes.workbuddy) throw conflict('WORKBUDDY_NOT_CONFIGURED', 'The WorkBuddy DSF peak adapter is unavailable.');
@@ -1194,6 +1352,7 @@ export class DshRuntime extends EventEmitter {
     };
     control.finished = Promise.resolve().then(() => this.worker.run({ task, dsf, control, update }))
       .catch(error => ({ status: error?.admission_state === 'not_accepted' ? 'not_accepted' : 'unknown-live',
+        ...(error?.code === AdmissionCode.PREFLIGHT_FAILED ? { preflight_stage: error.details?.stage } : {}),
         error_code: error?.admission_state === 'not_accepted' ? error.code ?? 'WORKER_REJECTED' : 'WORKER_UNCONFIRMED' }))
       .then(result => this.finish(task.id, control, result));
     // A failed durable write leaves the last reservation pinned until recovery.
@@ -1208,6 +1367,7 @@ export class DshRuntime extends EventEmitter {
     this.commit(next => {
       const record = next.tasks[taskId], dsf = next.dsfs[task.dsf_id];
       record.status = confirmed ? result.status : 'unknown-live';
+      if (result.preflight_stage) record.preflight_stage = result.preflight_stage;
       record.error_code = result?.error_code ?? (control?.rebindStop ? 'REBIND_CHECKPOINT' : control?.quotaStop ? control.quotaStop.code
         : record.status === 'failed' ? record.inference_error_code ?? null : null);
       if (!confirmed) return;
@@ -1250,25 +1410,60 @@ export class DshRuntime extends EventEmitter {
     const inboundSignal = signal ? AbortSignal.any([signal, control.abort.signal]) : control.abort.signal;
     control.requests++;
     let response;
+    let inferenceStarted;
     try {
+      const prepared = prepareDsfChat(body);
+      if (prepared.code) {
+        this.commit(next => { next.tasks[task.id].inference_error_code = prepared.code; });
+        return { status: 400, code: prepared.code };
+      }
+      if (prepared.omitted) this.commit(next => {
+        const row = next.tasks[task.id];
+        row.image_projection = { source:'tool_history', max_omitted_per_request:Math.max(prepared.omitted, row.image_projection?.max_omitted_per_request ?? 0),
+          projected_requests:(row.image_projection?.projected_requests ?? 0)+1, pixels_forwarded:false };
+      });
+      const prior=own(this.state.tasks,dsf.checkpoint?.task_id);
+      const recover=task.session_reuse?.mode==='explicit' && prior?.dsf_id===task.dsf_id &&
+        ((infrastructureFailure(prior)==='inference_unconfirmed' && prior.history_projection?.sent_bytes>192*1024) ||
+          prior.history_projection?.prior_tool_exchanges_condensed>0);
+      const bounded=boundDsfHistory(prepared.body,{recover});
+      body=bounded.body;
       const readGate = () => this.quota.poolGate(values(this.state.accounts), account, version, this.state.blocked_pools);
       let gate = readGate();
       if (gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED') {
         const wait = AbortSignal.any([inboundSignal, AbortSignal.timeout(this.quotaRecoveryMs)]);
-        while (gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED' && !wait.aborted && eligible() && !pending()) {
-          await this.quota.waitForVerification(account, version, wait);
-          gate = readGate();
+        const since = this.clock();
+        control.quotaWait = { since:dates(since), phase:'before_inference', max_wait_ms:this.quotaRecoveryMs };
+        this.emit('change');
+        try {
+          while (gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED' && !wait.aborted && eligible() && !pending()) {
+            await this.quota.waitForVerification(account, version, wait);
+            if (!wait.aborted && eligible() && !pending()) gate = readGate();
+          }
+        } finally {
+          delete control.quotaWait;
+          this.emit('change');
         }
+        if (gate.remaining !== null && eligible() && !pending() && !inboundSignal.aborted) this.commit(next => {
+          const row = next.tasks[task.id];
+          row.quota_recovery = { count:(row.quota_recovery?.count ?? 0) + 1, last_wait_ms:Math.max(0, this.clock() - since) };
+        });
       }
       if (inboundSignal.aborted || !eligible() || pending()) { control.rebindStop ||= pending(); return { status: 409 }; }
       if (gate.remaining === null) {
         const saved = own(this.state.opencode_go_quotas ?? {}, account?.id);
         control.quotaCheck = { status: gate.status, checked_at: gate.checked_at,
+          ...(gate.code === 'OPENCODE_GO_QUOTA_UNVERIFIED' ? { reason:gate.reason ?? 'METER_UNVERIFIED' } : {}),
           last_verified_at: gate.verified_at ?? (saved?.credential_version === version ? saved?.checked_at ?? null : null) };
         control.quotaStop = { status: gate.http, code: gate.code };
         return control.quotaStop;
       }
-      if (this.state.tasks[task.id].status === 'tools') this.commit(next => { next.tasks[task.id].status = 'running'; });
+      if (this.state.tasks[task.id].status === 'tools' || bounded.history) this.commit(next => {
+        const row=next.tasks[task.id];
+        row.status='running';
+        if (bounded.history) row.history_projection=bounded.history;
+      });
+      inferenceStarted=this.clock();
       try { response = await this.broker.infer({ credential_ref: account.credential_ref, version: task.account.version,
         session_id: dsf.id, protocol, body }, signal); }
       catch {
@@ -1285,6 +1480,7 @@ export class DshRuntime extends EventEmitter {
     if (usage?.billing_source === 'balance') control.quotaStop = { status: 403, code: 'OPENCODE_GO_BALANCE_BLOCKED' };
     if (this.controls.get(task.id) === control) this.commit(next => {
       next.tasks[task.id].usage.push(usage);
+      next.tasks[task.id].last_inference_ms=Math.max(0,this.clock()-inferenceStarted);
       const stableCode = /^(?:BROKER_POLICY_DENIED|BROKER_PROTOCOL|BROKER_INPUT_LIMIT|OPENCODE_GO_[A-Z_]{1,42})$/;
       next.tasks[task.id].inference_error_code = !response.ok && typeof response.code === 'string' && stableCode.test(response.code)
         ? response.code : null;
@@ -1335,7 +1531,7 @@ export class DshRuntime extends EventEmitter {
         }
       } else if (raw.type === 'set-conversation-route') {
         if (!this.knownScope(checkId(raw.scope))) throw new RuntimeError('SCOPE_INVALID', 'Select an existing conversation.');
-        next.conversation_routes[raw.scope] = this.selectConversationBackend({ scope: raw.scope, session_id: raw.scope }, raw.backend);
+        saveExplicitRoute(next,raw.scope,this.selectConversationBackend({ scope:raw.scope, session_id:raw.scope },raw.backend));
       } else if (raw.type === 'set-sol-coordinator-mode') {
         if (!this.knownScope(checkId(raw.scope))) throw new RuntimeError('SCOPE_INVALID', 'Select an existing conversation.');
         this.writeSolMode(raw.scope, raw.mode);

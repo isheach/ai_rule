@@ -76,7 +76,7 @@ test('workspace-write creates an absent file and edits an existing file without 
     const { manager, workspace } = writable('write-create');
     try {
       const target = path.join(workspace, 'created.txt');
-      const receipt = await manager.run(writeTask(workspace, 'create-native', { writes: [{ path: target, mode: 'create' }] }));
+      const receipt = await manager.run(writeTask(workspace, 'create-native', { authorizationNote: undefined, writes: [{ path: target, mode: 'create' }] }));
       assert.equal(receipt.status, 'completed');
       assert.equal(receipt.state, 'completed');
       assert.equal(receipt.allowed_operations, 1);

@@ -149,6 +149,14 @@ function projectRegistrationStatus(section) {
 
 const solBridge = path.join(repo, 'bridges', 'sol', 'server.mjs');
 
+// Only replace the two stock sentences previously appended outside the
+// managed block by the Windows central installer. Keep custom local grants.
+export function migrateRoutingNotes(text){
+  return text.replace('- 本机的普通订阅 Sol 在所选路径允许交给 DSH 时，使用用户级注册的 `dsh-framework`。从该注册的实际入口取得当前聊天的上下文。只有用户已明确选择受保护 API 来源时，才使用同一中央运行时的 `sol-coordinator-framework`。新 DSH 请求未指定执行模型或档位时，沿用中央运行时的 OpenCode Go DSF 默认设置。',
+    '- 普通工作由当前对话自行完成。用户明确要求模型协作时使用注册的 `dsh-framework` 和当前聊天上下文。仅在用户明确授权受保护 API 时才使用 `sol-coordinator-framework`。')
+    .replace('新的任务采用当前聊天的执行路径及峰谷设置。','新任务按用户明确指定的模型投送。峰谷不触发自动派单。');
+}
+
 export function buildPlan({
   home = os.homedir(), codexHome = process.env.CODEX_HOME || path.join(home, '.codex'),
   enableDsh = false, dshEntry, allowWrite = false, readOnly = false, workbuddyBridge, workbuddyProjectConfig, replaceWorkBuddyDsf = false,
@@ -182,7 +190,7 @@ export function buildPlan({
     }
   }
   const plan = [
-    { file: agentsPath, data: mergeBlock(read(agentsPath), read(path.join(repo, 'AGENTS.md')), 'markdown') },
+    { file: agentsPath, data: mergeBlock(migrateRoutingNotes(read(agentsPath)), read(path.join(repo, 'AGENTS.md')), 'markdown') },
     ...skillFiles
   ];
   let modelCheck = null;

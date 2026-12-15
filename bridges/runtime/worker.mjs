@@ -101,6 +101,8 @@ export class RuntimeWorker {
 
   hy4(runtime) { return new Hy4AcpManager({ manifest: this.hy4Manifest, runtime }); }
 
+  configuredRoutes() { return {workbuddy:!!this.workbuddy,hy4:!!this.hy4Manifest}; }
+
   async readiness() {
     const wb = async () => {
       if (!this.workbuddy) return false;

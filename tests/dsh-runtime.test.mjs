@@ -12,6 +12,9 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DshRuntime } from '../bridges/runtime/runtime.mjs';
+import { boundDsfHistory } from '../bridges/runtime/dsf-chat.mjs';
+import { managedAttempt, attemptReceipt, continuationAttempt } from '../bridges/dispatch/attempts.mjs';
+import { QuotaCollector } from '../bridges/runtime/quota.mjs';
 import { attachLegacyImporter, retireLegacyMcp, scanLegacy } from '../bridges/runtime/migration.mjs';
 import { RuntimeError, RuntimeStore } from '../bridges/runtime/store.mjs';
 import { combineUsage, normalizeUsage, usageFromResponse } from '../bridges/runtime/usage.mjs';
@@ -240,6 +243,10 @@ test('configured calendar still enforces peak, pre-peak and task budget when opt
   now = Date.parse('2026-11-30T02:20:00Z');
   assert.deepEqual([schedule().phase, schedule().accept_new_tasks, schedule().new_task_backend], ['peak', false, null]);
   assert.throws(() => submit('peak-missing-adapter'), { code: 'WORKBUDDY_NOT_CONFIGURED' });
+  for (const scheduleMode of [2, 3, 4]) {
+    assert.throws(() => runtime.backendFor({ schedule_mode: scheduleMode, pinned_model: 'deepseek-v4.1-flash',
+      input: { timeoutMs: 10000 }, capability: 'text-only' }, {}), { code: 'DSH_SCHEDULE_GATE' });
+  }
   await runtime.setSchedule(owner, 3);
   assert.throws(() => submit('peak-no-fallback', { capability: 'text-only' }), { code: 'DSH_SCHEDULE_GATE' });
   await runtime.setSchedule(owner, 1);
@@ -345,6 +352,218 @@ test('multi-account sticky versions, safe rebinding and transfer survive reopen'
   assert.equal(fs.readFileSync(path.join(f.stateDir, 'state.json'), 'utf8').includes(fakeSecret), false);
 });
 
+test('failed DSF continuations persist the attempt count, deduplicate keys and require intervention after three', async t => {
+  const f = fixture(t);
+  const open = () => new DshRuntime({ ...f, store: new RuntimeStore(f.stateDir), workspaceRoot: f.workspace });
+  let runtime = open();
+  t.after(() => runtime.close());
+  await runtime.readiness();
+  await account(runtime, 'attempt fixture');
+  await eventually(() => runtime.snapshot().accounts[0]?.quota_status === 'ready');
+  const owner = actor();
+  let continuation = {}, original;
+  for (let number = 1; number <= 3; number++) {
+    const input = task(f.workspace, 'attempt-' + number, continuation);
+    if (number > 1) {
+      delete input.permissionMode;
+      assert.throws(() => runtime.submit(owner, { ...input, commands: ['npm test'] }), { code: 'PERMISSION_CHANGED' });
+    }
+    const started = runtime.submit(owner, input);
+    assert.equal(runtime.state.tasks[started.task_id].input.permissionMode, 'read-only');
+    original ??= started.task_id;
+    const running = await eventually(() => f.active.get(started.task_id));
+    running.finish('failed');
+    const receipt = await runtime.wait(owner, { taskId: started.task_id }, 2000);
+    assert.equal(receipt.attempt_number, number);
+    assert.equal(receipt.original_task_id, original);
+    assert.equal(receipt.next_action, number === 3 ? 'supervisor_intervention_required' : 'report_failure');
+    assert.equal(runtime.submit(owner, input).task_id, started.task_id);
+    continuation = { dsfId: receipt.dsf_id, controllerEpoch: receipt.controller_epoch };
+    if (number === 2) {
+      await runtime.close();
+      runtime = open();
+      await runtime.readiness();
+    }
+  }
+  assert.throws(() => runtime.submit(owner, task(f.workspace, 'attempt-4', continuation)), { code: 'EXECUTOR_INTERVENTION_REQUIRED' });
+});
+
+test('legacy quota interruption and two local broker rejections preserve the original DSF and real failure budget', async t => {
+  const f = fixture(t);
+  const open = () => new DshRuntime({ ...f, store: new RuntimeStore(f.stateDir), workspaceRoot: f.workspace });
+  let runtime = open();
+  t.after(() => runtime.close());
+  await runtime.readiness();
+  await account(runtime, 'infrastructure fixture');
+  await eventually(() => runtime.snapshot().accounts[0]?.quota_status === 'ready');
+  const owner=actor(), ids=[];
+  let continuation={};
+  f.broker.infer=async()=>({ok:false,status:400,code:'BROKER_POLICY_DENIED'});
+  for (let i=0;i<3;i++){
+    const input=task(f.workspace,'infra-'+i,continuation);
+    const launched=runtime.submit(owner,input);
+    const running=await eventually(()=>f.active.get(launched.task_id));
+    ids.push(launched.task_id);
+    if (!i) {
+      running.control.quotaStop={code:'OPENCODE_GO_QUOTA_UNVERIFIED'};
+      running.control.quotaCheck={status:'unavailable'};
+    } else await runtime.infer(running.control,{},'openai-chat-completions');
+    running.finish('failed');
+    const r=await runtime.wait(owner,{taskId:launched.task_id},2000);
+    assert.equal(r.attempt_number,1);
+    assert.equal(r.dispatch_number,i+1);
+    assert.equal(r.executor_failures,0);
+    assert.equal(r.next_action,'report_infrastructure_failure');
+    assert.equal(runtime.submit(owner,input).task_id,launched.task_id);
+    continuation={dsfId:r.dsf_id,controllerEpoch:r.controller_epoch};
+  }
+  runtime.commit(s=>ids.forEach((id,i)=>{delete s.tasks[id].dispatch_number;s.tasks[id].attempt_number=i+1;}));
+  await runtime.close();
+  runtime=open();
+  await runtime.readiness();
+  const old=runtime.get(owner,{taskId:ids[2]});
+  assert.equal(old.attempt_number,1);
+  assert.equal(old.dispatch_number,3);
+  assert.equal(runtime.state.tasks[ids[2]].attempt_number,3);
+  assert.throws(()=>runtime.submit(owner,task(f.workspace,'wrong-owner',{...continuation,controllerEpoch:99})),/controller/i);
+  for(let n=1;n<=3;n++){
+    const next=runtime.submit(owner,task(f.workspace,'real-failure-'+n,continuation));
+    assert.equal(next.dsf_id,continuation.dsfId);
+    const active=await eventually(()=>f.active.get(next.task_id));
+    active.finish('failed');
+    const r=await runtime.wait(owner,{taskId:next.task_id},2000);
+    assert.equal(r.attempt_number,n);
+    assert.equal(r.original_task_id,ids[0]);
+    assert.equal(r.dispatch_number,3+n);
+    assert.equal(r.next_action,n===3?'supervisor_intervention_required':'report_failure');
+  }
+  assert.throws(()=>runtime.submit(owner,task(f.workspace,'real-4',continuation)),{code:'EXECUTOR_INTERVENTION_REQUIRED'});
+});
+
+test('managed broker receives only text for historical image results and never a silently stripped user image', async t=>{
+  const f=fixture(t);
+  const runtime=new DshRuntime({...f,store:new RuntimeStore(f.stateDir),workspaceRoot:f.workspace});
+  t.after(()=>runtime.close());
+  await runtime.readiness();
+  await account(runtime,'projection fixture');
+  await eventually(()=>runtime.snapshot().accounts[0]?.quota_status==='ready');
+  const owner=actor();
+  const started=runtime.submit(owner,task(f.workspace,'image-replay'));
+  const running=await eventually(()=>f.active.get(started.task_id));
+  const img={type:'image_url',image_url:{url:'data:image/png;base64,AA=='}};
+  const history={tools:['read','read_image','edit'].map(name=>({type:'function',function:{name}})),messages:[
+    {role:'tool',tool_call_id:'call1',content:'Screenshot A'},
+    {role:'user',content:[{type:'text',text:'Attached image(s) from tool result:'},img,img,img,img]},
+    {role:'user',content:'continue the approved task'}
+  ]};
+  const original=structuredClone(history);
+  const protocol='openai-chat-completions';
+  assert.equal((await runtime.infer(running.control,history,protocol)).status,200);
+  assert.deepEqual(history,original);
+  const body=f.calls[0].body;
+  assert.deepEqual(body.tools.map(t=>t.function.name),['read','edit']);
+  assert.equal(body.messages.at(-1).content,history.messages.at(-1).content);
+  assert.doesNotMatch(JSON.stringify(body),/image_url|base64/);
+  assert.match(body.messages[1].content[0].text,/No pixels/);
+  const fail=await runtime.infer(running.control,{messages:[{role:'user',content:[img]}]},protocol);
+  assert.equal(fail.code,'DSH_IMAGE_REVIEW_REQUIRED');
+  assert.equal(f.calls.length,1);
+  running.finish('failed');
+  const r=await runtime.wait(owner,{taskId:started.task_id},2000);
+  assert.equal(r.failure_origin,'image_route');
+  assert.equal(r.image_projection.max_omitted_per_request,4);
+  assert.equal(r.image_projection.pixels_forwarded,false);
+});
+
+test('bounded DSF history keeps instructions, calls and current observations without changing the original session',()=>{
+  const large='开始'+'0123456789'.repeat(38000)+'结尾';
+  const body={max_tokens:64000,reasoning_effort:'max',messages:[
+    {role:'system',content:'policy'},{role:'user',content:'task'},
+    {role:'assistant',tool_calls:[{id:'file1'}]},{role:'tool',tool_call_id:'file1',content:large},
+    {role:'tool',tool_call_id:'file2',content:[{type:'text',text:large}]},
+    {role:'assistant',tool_calls:[{id:'file3'}]},{role:'tool',tool_call_id:'file3',content:large}]};
+  const {body:out,history}=boundDsfHistory(body);
+  assert.equal(history.prior_tool_blocks_shortened,2);
+  assert.ok(history.sent_bytes < history.original_bytes/2);
+  assert.deepEqual(out.messages.slice(0,3),body.messages.slice(0,3));
+  assert.equal(out.messages[3].tool_call_id,'file1');
+  assert.match(out.messages[3].content,/^开始.*\n.*omitted.*\n.*结尾$/);
+  assert.deepEqual(out.messages.slice(-2),body.messages.slice(-2));
+  assert.equal(body.messages[3].content,large);
+  assert.equal(out.reasoning_effort,'max');
+  assert.equal(out.max_tokens,16384);
+  assert.equal(boundDsfHistory({...body,max_tokens:4096}).body.max_tokens,4096);
+});
+
+test('a short-byte 515-message history fits after any preceding receipt, even without recovery state',()=>{
+  const rounds=Array.from({length:256},(_,i)=>[
+    {role:'assistant',content:'note-'+i,tool_calls:[{id:'id-'+i,function:{name:'read',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'id-'+i,content:'ok'}]).flat();
+  const start=[{role:'system',content:'bounds'},{role:'user',content:'original'}];
+  const resume={role:'user',content:'continue'};
+  const input={messages:[...start,...rounds,resume],reasoning_effort:'max'};
+  const original=JSON.stringify(input);
+  const {body,history}=boundDsfHistory(input);
+  assert.equal(history.original_messages,515);
+  assert.ok(history.original_bytes<256*1024);
+  assert.equal(history.sent_messages,4);
+  assert.deepEqual(body.messages.slice(0,2),start);
+  assert.deepEqual(body.messages.at(-1),resume);
+  assert.match(body.messages[2].content,/note-0\n[\s\S]*note-255\n/);
+  assert.equal(body.reasoning_effort,'max');
+  assert.equal(JSON.stringify(input),original);
+  const single=boundDsfHistory({messages:[...start,...rounds]});
+  assert.ok(single.history.sent_messages<384);
+  assert.deepEqual(single.body.messages.slice(-64),rounds.slice(-64));
+  assert.deepEqual(single.body.messages.slice(0,2),start);
+});
+
+test('an intervening unstarted task cannot disable large history projection',()=>{
+  const body={messages:[{role:'user',content:'first'},
+    {role:'assistant',tool_calls:[{id:'big',function:{name:'write',arguments:'x'.repeat(540000)}}]},
+    {role:'tool',tool_call_id:'big',content:'saved'},{role:'user',content:'resume'}]};
+  const projection=boundDsfHistory(body);
+  assert.equal(projection.history.prior_tool_exchanges_condensed,1);
+  assert.equal(projection.history.sent_messages,3);
+  assert.equal(projection.body.messages.at(-1).content,'resume');
+});
+
+test('recovery condenses only fully paired tool batches preceding the latest user turn',()=>{
+  const large='x'.repeat(300000);
+  const body={max_tokens:10000,messages:[
+    {role:'system',content:'scope'},{role:'user',content:'original'},
+    {role:'assistant',content:'plan',tool_calls:[{id:'a',function:{name:'edit',arguments:large}},{id:'b',function:{name:'read',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'b',content:'read'},{role:'tool',tool_call_id:'a',content:'done'},
+    {role:'user',content:'resume'}, {role:'assistant',tool_calls:[{id:'c',function:{name:'read',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'c',content:'latest'}]};
+  assert.equal(boundDsfHistory(body).body,body);
+  const recovered=boundDsfHistory(body,{recover:true});
+  assert.equal(recovered.history.prior_tool_exchanges_condensed,2);
+  assert.match(recovered.body.messages[2].content,/plan.*\n.*edit, read/);
+  assert.deepEqual(recovered.body.messages.slice(-3),body.messages.slice(-3));
+  assert.deepEqual(recovered.body.messages.slice(0,2),body.messages.slice(0,2));
+  assert.equal(recovered.body.max_tokens,10000);
+  body.messages[3].tool_call_id='wrong';
+  assert.equal(boundDsfHistory(body,{recover:true}).body,body);
+});
+
+test('a mixed legacy and modern dispatch chain excludes verified transport stops without hiding an unknown upstream outcome',()=>{
+  const codes=['OPENCODE_GO_QUOTA_UNVERIFIED','BROKER_POLICY_DENIED','BROKER_POLICY_DENIED','OPENCODE_GO_QUOTA_UNVERIFIED',
+    'OPENCODE_GO_UPSTREAM_UNKNOWN','OPENCODE_GO_LOCAL_TIMEOUT','OPENCODE_GO_LOCAL_TIMEOUT'];
+  const rows=codes.map((code,i)=>({id:'task-'+i,dsf_id:'same',backend:'dsh',status:'failed',error_code:code,
+    inference_error_code:code, ...(code.includes('QUOTA')?{quota_check:{status:'unavailable'}}:{}),
+    ...(i?{original_task_id:'task-0'}:{}),...(i>2?{dispatch_number:i+1}:{}),attempt_number:[1,2,3,1,1,2,3][i]}));
+  const current=()=>managedAttempt(rows.at(-1),rows);
+  assert.equal(attemptReceipt(current()).executor_failures,0);
+  assert.equal(attemptReceipt(current()).upstream_outcome,'unknown');
+  assert.equal(attemptReceipt(current()).automatic_replay,false);
+  assert.deepEqual(continuationAttempt(current()),{attempt_number:1,dispatch_number:8,original_task_id:'task-0'});
+  delete rows[4].inference_error_code;
+  assert.equal(current().attempt_number,2);
+  rows.splice(1,1);
+  assert.equal(current().attempt_number,3);
+});
+
 test('failed DSF receipts distinguish provider HTTP from local timeouts, including idempotent reads', async t => {
   const f = fixture(t);
   const runtime = new DshRuntime({ ...f, store: new RuntimeStore(f.stateDir), workspaceRoot: f.workspace });
@@ -402,6 +621,24 @@ test('one default OpenCode Go account runs eight DSFs, and a custom limit still 
   for (const entry of [...f.active.values()]) entry.finish('completed');
 });
 
+test('active quota recovery shares a single recheck after a transient outage and preserves rate limits', async () => {
+  let now = 1000, checks = 0;
+  const account = { id:'active', credential_version:1, extra_usage_disabled:true };
+  const collector = new QuotaCollector({ clock:() => now, changed:() => {},
+    broker:{usage:async () => { checks++; return { status:429 }; }} });
+  for (let i=0; i<6; i++) collector.recordFailure('active:1',503);
+  now += 16000;
+  await collector.refresh(account);
+  assert.equal(checks,0);
+  const signal = AbortSignal.timeout(1000);
+  await Promise.all([1,2].map(() => collector.waitForVerification(account,1,signal)));
+  assert.equal(checks,1);
+  assert.equal(collector.get(account,1).status,'rate-limited');
+  now += 16000;
+  await collector.refresh(account);
+  assert.equal(checks,1);
+});
+
 test('an expired quota read joins a pending refresh and submits the same inference at most once', async t => {
   const f = fixture(t);
   let now = Date.parse('2026-12-06T12:00:00Z');
@@ -420,14 +657,52 @@ test('an expired quota read joins a pending refresh and submits the same inferen
   f.broker.usage = () => new Promise(resolve => { checks++; acceptCheck = resolve; });
   const inference = runtime.infer(control, {}, 'openai-chat-completions');
   await eventually(() => acceptCheck);
+  assert.equal(runtime.get(owner,{taskId:started.task_id}).quota_wait.phase,'before_inference');
+  assert.equal(runtime.get(owner,{taskId:started.task_id}).quota_wait.max_wait_ms,720000);
+  assert.equal(runtime.snapshot().dsfs.find(d=>d.id===started.dsf_id).waiting_for_quota,true);
+  now += 125000;
   runtime.pollQuota();
   assert.equal(await runtime.infer(control, {}, 'openai-chat-completions').then(r => r.status), 409);
   assert.equal(f.calls.length, 0);
   acceptCheck({ ok: true, ...windows(25) });
   assert.equal((await inference).status, 200);
+  assert.deepEqual(runtime.get(owner,{taskId:started.task_id}).quota_recovery,{count:1,last_wait_ms:125000});
+  assert.equal(runtime.get(owner,{taskId:started.task_id}).quota_wait,undefined);
   assert.equal(f.calls.length, 1);
   assert.equal(checks, 1);
   f.active.get(started.task_id).finish('completed');
+});
+
+test('a queued task wakes after an outage and an aborted wait never sends the held prompt', async t => {
+  const f = fixture(t);
+  let now = Date.parse('2026-12-06T12:00:00Z');
+  const runtime = new DshRuntime({ ...f, workspaceRoot:f.workspace, store:new RuntimeStore(), clock:() => now });
+  t.after(() => runtime.close());
+  await runtime.readiness();
+  const id = await account(runtime,'demand refresh');
+  await eventually(() => runtime.snapshot().accounts[0]?.quota_status === 'ready');
+  const key = id + ':' + runtime.state.accounts[id].credential_version;
+  now += 61000;
+  for (let i=0; i<6; i++) runtime.quota.recordFailure(key,503);
+  const owner=actor();
+  const launched=runtime.submit(owner,task(f.workspace,'resume-after-outage'));
+  assert.equal(launched.status,'wait_quota');
+  now += 16000;
+  runtime.pollQuota();
+  const {control} = await eventually(() => f.active.get(launched.task_id));
+  now += 61000;
+  let resolveCheck;
+  f.broker.usage=() => new Promise(resolve => { resolveCheck=resolve; });
+  const disconnect = new AbortController();
+  const inference = runtime.infer(control,{},'openai-chat-completions',disconnect.signal);
+  await eventually(() => resolveCheck);
+  disconnect.abort();
+  assert.equal((await inference).status,409);
+  resolveCheck({ok:true,...windows(25)});
+  await delay(5);
+  assert.equal(f.calls.length,0);
+  assert.equal(runtime.get(owner,{taskId:launched.task_id}).quota_wait,undefined);
+  f.active.get(launched.task_id).finish('cancelled');
 });
 
 test('expired, denied and verified rate-limited quota statuses have distinct receipts without sending inference', async t => {
@@ -466,6 +741,9 @@ test('expired, denied and verified rate-limited quota statuses have distinct rec
     });
     assert.equal(receipt.error_code, code);
     assert.equal(receipt.quota_check.status, checkStatus);
+    if (status === 503) assert.equal(receipt.quota_check.reason,'HTTP_502');
+    assert.equal(receipt.failure_origin,'quota_gate');
+    assert.equal(receipt.counts_toward_attempt_limit,false);
     assert.equal(receipt.quota_check.last_verified_at, status === 429 ? new Date(now).toISOString() : verifiedAt);
     assert.equal(receipt.upstream_http_status, undefined);
   }
@@ -895,7 +1173,7 @@ test('the same managed runtime admits verified projects and isolates their work 
     .map(([cwd, parent], index) => reference(rollout(cwd, { parent, workspaceWrite: index === 0 })));
   const connect = () => mcp(t, file('../bridges/pool/server.mjs'), f.poolFile, { CODEX_HOME: codexProfile });
   const peer = await connect();
-  const start = (context, cwd, key, more) => peer.call('start_pool_task', { context, ...task(cwd, key, more) });
+  const start = (context, cwd, key, more) => peer.call('start_pool_task', { context, backend:'DSH', ...task(cwd, key, more) });
   const one = await start(contextA, childDirectory, 'first-task', { title: 'First independently scoped task', permissionMode: 'workspace-write' });
   const two = await start(contextB, second, 'second-task');
   const three = await start(contextC, third, 'third-task');
@@ -923,7 +1201,7 @@ test('the same managed runtime admits verified projects and isolates their work 
   const solContext = issueContext({ config: loadSolConfig(solFile).contextConfig, purpose: 'sol-coordinator', sessionsRoot,
     env: { CODEX_THREAD_ID: rootA } }).context_ref;
   const solPeer = await mcp(t, file('../bridges/sol/server.mjs'), solFile, { CODEX_HOME: codexProfile });
-  const request = { context: solContext, idempotencyKey: 'protected-project', goal: 'Verify the protected route',
+  const request = { context: solContext, backend:'DSH', idempotencyKey: 'protected-project', goal: 'Verify the protected route',
     acceptance: 'Inspect the original result', permissionMode: 'read-only', acceptSolCharges: true };
   await assert.rejects(solPeer.call('start_sol_coordination', { ...request, cwd: second }), /trusted project/i);
   assert.equal(responses.length, 0);
@@ -938,6 +1216,26 @@ test('the same managed runtime admits verified projects and isolates their work 
   assert.equal(protectedResult.steps[0].receipt.dispatch_caller.evidence, 'protected_response');
   await solPeer.stop();
   await peer.stop();
+});
+
+test('central provider launch gives Claude Code the project directory and keeps AGY in the text workspace', async t => {
+  const f = await configs(t);
+  const textWorkspace = path.join(f.root, 'text-worker');
+  const identity = { scope: randomUUID(), session_id: randomUUID(), source: 'subscription' };
+  const host = { workspacePolicy: true, workspaceRoot: textWorkspace,
+    taskWorkspace: () => ({ root: f.workspace, cwd: f.workspace, allowWrite: true, grant: { write: true } }),
+    assertAvailableKey() {}, usesGeminiSettings: () => false,
+    providers: { start: (_scope, req, _caller, options) => ({ cwd: req.cwd, ...options }) } };
+  const launch = (backend, permissionMode) => DshRuntime.prototype.startProvider.call(host, identity,
+    { backend, cwd: f.workspace, permissionMode }, null);
+  const ordinary = launch('claude', 'workspace-write');
+  assert.equal(ordinary.cwd, f.workspace);
+  assert.equal(ordinary.workspaceRoot, f.workspace);
+  assert.equal(ordinary.textWorkspace, undefined);
+  assert.equal(typeof ordinary.checkWorkspaceGrant, 'function');
+  for (const backend of ['gemini', 'antigravity-claude']) assert.equal(launch(backend, 'read-only').textWorkspace, textWorkspace);
+  host.taskWorkspace = () => ({ allowWrite: false });
+  assert.throws(() => launch('claude', 'workspace-write'), { code: 'PERMISSION_CHANGED' });
 });
 
 test('formal MCP persists per-root routes and tracks DSF plus both AGY providers through continuation and restart', async t => {
@@ -965,7 +1263,7 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     capabilities: { readOnly: false, workspaceWrite: false, commands: false } });
   const geminiModel = 'gemini-4-neon-medium', claudeModel = 'claude-sonnet-fixture-low';
   const geminiDefault = 'gemini-4-hydrogen-low';
-  pool.providers = { gemini: { ...configProvider(geminiDefault), models: [geminiDefault, geminiModel] }, 'antigravity-claude': configProvider(claudeModel) };
+  pool.providers = { gemini: configProvider(geminiDefault), 'antigravity-claude': configProvider(claudeModel) };
   fs.writeFileSync(f.poolFile, JSON.stringify(pool));
   const solFile = setupManagedSol(f);
   const solConfig = loadSolConfig(solFile);
@@ -998,15 +1296,43 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
   const start = (key, more) => peer.call('start_pool_task', { context, ...task(f.workspace, key, more) });
   const wait = idempotencyKey => peer.call('wait_pool_task', { context, idempotencyKey, waitMs: 3000 });
   const consent = { acceptAntigravityUsage: true, prompt: 'fixture:hold' };
-  assert.equal((await choice()).backend, 'dsh');
-  assert.equal((await resolve()).executor.backend, 'dsh');
+  assert.equal((await choice()).backend, 'current-chat');
+  assert.equal((await resolve()).executor, null);
   const readSettings = () => peer.call('get_executor_settings', { context });
   const setSettings = fields => peer.call('set_executor_settings', { context, ...fields });
   assert.equal((await readSettings()).dsh.reasoning_effort, 'max');
   await assert.rejects(peer.call('set_executor_settings', { context: otherContext, backend: 'DSH', reasoningEffort: 'low' }), /verified host caller/i);
   await setSettings({ backend: 'DSH', reasoningEffort: 'high', saveAs: '行情复核' });
+  const inspect = (backend, fields = {}) => peer.call('preflight_pool_task', { context, cwd: f.workspace, backend, ...fields });
+  const high = await setSettings({ backend: 'Gemini', model: 'Neon', reasoningEffort: 'high' });
+  assert.equal(high.gemini_catalog_exhaustive, false);
+  assert.ok(high.supported.gemini.includes('gemini-4-neon-xhigh'));
+  const xhigh = await inspect('Gemini', { model: 'gemini-4-neon-xhigh', acceptAntigravityUsage: true });
+  assert.equal(xhigh.configured_model, 'gemini-4-neon-xhigh');
+  assert.equal(xhigh.model_availability, 'not_checked');
+  assert.equal((await readSettings()).gemini.model, 'gemini-4-neon-high');
   await setSettings({ backend: 'Gemini', model: 'Neon', reasoningEffort: 'medium', saveAs: '文献复核' });
-  const dsf = await start('default-dsf', { title: '核对行情样本' });
+  const preview = await inspect('Gemini', { model: 'Neon', reasoningEffort: 'medium', capability: 'default', acceptAntigravityUsage: true });
+  assert.equal(preview.configured_model, geminiModel);
+  assert.equal(preview.task.permission_mode, 'read-only');
+  assert.equal(preview.task.capability, 'text-only');
+  assert.equal(preview.task_created, false);
+  const sharedText = await inspect('Antigravity Claude', { permissionMode: 'workspace-write', capability: 'text-only', acceptAntigravityUsage: true });
+  assert.equal(sharedText.task.permission_mode, 'read-only');
+  await assert.rejects(inspect('Antigravity Claude', { reasoningEffort: 'medium', acceptAntigravityUsage: true }), /settings/);
+  await assert.rejects(inspect('Gemini', { scheduleMode: 1, acceptAntigravityUsage: true }), /per-task schedule/);
+  await assert.rejects(inspect('DSH', { reasoningEffort: 'medium' }), /low, high or max/i);
+  const dsfPreview = await inspect('DSH');
+  assert.equal(dsfPreview.scheduled_backend, 'dsh');
+  assert.equal(dsfPreview.backend_source, 'explicit');
+  assert.equal(dsfPreview.reasoning_effort, 'high');
+  assert.equal(preview.reasoning_effort, 'medium');
+  const directPreview = await inspect('DSH', { context: rootContext, dispatchVia: 'entry' });
+  assert.equal(directPreview.scheduled_backend, 'dsh');
+  assert.equal((await inspect(undefined, { purpose: 'writing' })).status,'host_execution');
+  await assert.rejects(inspect('Antigravity Claude', { capability: 'workspace-write', acceptAntigravityUsage: true }), /limited to text-only/);
+  await assert.rejects(inspect('Claude', { capability: 'text-only' }), /not enabled/);
+  const dsf = await start('default-dsf', { backend:'DSH', title: '核对行情样本' });
   assert.equal(dsf.executor_settings.reasoning_effort, 'high');
   assert.equal(dsf.settings_ref, dsf.dsf_id);
   await setSettings({ backend: 'DSH', reasoningEffort: 'low' });
@@ -1017,14 +1343,15 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
   await assert.rejects(peer.call('set_pool_route', { context: otherContext, backend: 'Gemini' }), /verified host caller/i);
   assert.equal((await peer.call('set_pool_route', { context, backend: 'Gemini' })).source, 'conversation');
   assert.equal((await resolve()).backend_source, 'conversation');
+  assert.equal((await inspect(undefined, { acceptAntigravityUsage: true })).backend_source, 'conversation');
   assert.equal((await resolve({ backend: 'DSH' })).executor.backend, 'dsh');
-  assert.equal((await resolve({ purpose: 'acceptance' })).executor.backend, 'terra');
+  assert.equal((await resolve({ purpose: 'acceptance' })).executor, null);
   const explicit = await start('explicit-dsf', { backend: 'DSH' });
   assert.equal(explicit.executor_settings.reasoning_effort, 'low');
   assert.equal((await resolve({ backend: 'DSH' })).executor.reasoning_effort, 'low');
   const legacyClient = new RuntimeClient(f.configFile);
   const oldIdentity = { scope: rootId, session_id: childId, source: 'subscription', context_ref: context };
-  const legacy = await legacyClient.call('submit', oldIdentity, task(f.workspace, 'legacy-stdio-dsf'));
+  const legacy = await legacyClient.call('submit', oldIdentity, task(f.workspace, 'legacy-stdio-dsf',{requestedBackend:'dsh'}));
   assert.equal(legacy.backend, 'dsh');
   for (const row of [explicit, legacy]) {
     await eventually(() => f.active.has(row.task_id));
@@ -1180,6 +1507,20 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     .find(row => row.task_id === legacyContinued.task_id).worker_cwd, f.workspace);
 
   const otherContextRef = contextFor(anotherSol);
+  const rootPath = { context: contextFor(anotherRoot) };
+  const choosePath = fields => peer.call('set_dispatch_path', { ...rootPath, ...fields });
+  const checkClaude = () => peer.call('preflight_pool_task', { ...rootPath, cwd: otherWorkspace,
+    backend: 'Antigravity Claude', capability: 'text-only', acceptAntigravityUsage: true });
+  await choosePath({ dispatchVia: 'entry' });
+  assert.equal((await checkClaude()).backend, 'antigravity-claude');
+  await peer.call('hold_dispatch_path', { ...rootPath, holdId: 'temporary-entry', stopAt: 'executor' });
+  assert.equal((await checkClaude()).backend, 'antigravity-claude');
+  await peer.call('release_dispatch_path', { ...rootPath, holdId: 'temporary-entry' });
+  await peer.call('hold_dispatch_path', { ...rootPath, holdId: 'restricted-entry', allowedAgents: ['dsh', 'gemini'] });
+  await assert.rejects(checkClaude(), /does not allow antigravity-claude/i);
+  await peer.call('release_dispatch_path', { ...rootPath, holdId: 'restricted-entry' });
+  assert.equal((await checkClaude()).backend, 'antigravity-claude');
+  await choosePath({ dispatchVia: 'sol' });
   const foreign = async fields => peer.call('set_executor_settings', { context: otherContextRef, ...fields });
   const blank = await peer.call('get_executor_settings', { context: otherContextRef });
   assert.deepEqual([blank.dsh.reasoning_effort, blank.gemini.model], ['max', geminiDefault]);
@@ -1206,6 +1547,27 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
   assert.equal((await peer.call('get_pool_status', { context: otherContextRef })).provider_sessions.find(row => row.backend === 'antigravity-claude').name, '新项目文本任务');
   assert.equal(responses.length, 4);
 
+  await t.test('AGY receives unlisted IDs and only the native CLI can reject their availability', async () => {
+    const relay = (key, model, backend = 'Gemini') => peer.call('run_pool_task', { context: otherContextRef,
+      ...task(otherWorkspace, key, { backend, model, prompt: 'fixture:resume', newSession: true, acceptAntigravityUsage: true }) });
+    const future = 'gemini-9-future-preview';
+    const result = await relay('future-model', future);
+    assert.deepEqual([result.status, result.configured_model, result.returned_model], ['completed', future, future]);
+    assert.equal((await foreign({ backend: 'Gemini', settingsRef: result.settings_ref })).gemini.model, future);
+    const other = await relay('future-claude', 'claude-sonnet-future-high', 'Antigravity Claude');
+    assert.equal(other.returned_model, 'claude-sonnet-future-high');
+    const readFailure = promise => promise.then(() => assert.fail('expected an MCP error receipt'), error => JSON.parse(error.message));
+    const refused = await readFailure(relay('native-refusal', 'gemini-fixture-rejected'));
+    assert.ok(refused.task_id);
+    assert.equal(refused.exit_code, 2);
+    assert.deepEqual([refused.status, refused.error_code, refused.configured_model],
+      ['not_accepted', 'PROVIDER_MODEL_UNAVAILABLE', 'gemini-fixture-rejected']);
+    const again = await readFailure(peer.call('get_pool_task', { context: otherContextRef, taskId: refused.task_id }));
+    assert.equal(again.error_code, refused.error_code);
+    assert.equal((await peer.call('get_executor_settings', { context: otherContextRef })).gemini.model, future);
+    await foreign({ backend: 'Gemini', model: geminiModel });
+  });
+
   await t.test('mode 4 admits once through the central MCP and console across exact calendar boundaries', async () => {
     let clock = Date.parse('2026-12-11T00:47:00Z');
     daemon.runtime.clock = () => clock;
@@ -1218,7 +1580,7 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     };
     const status = async () => (await peer.call('get_pool_status', { context: otherContextRef })).schedule;
     const submit = (key, more = {}, method = 'start_pool_task') => peer.call(method, { context: otherContextRef,
-      ...task(otherWorkspace, key, { capability: 'text-only', newSession: true, ...more }) });
+      ...task(otherWorkspace, key, { ...(more.backend&&more.backend!=='DSH'?{}:{backend:'DSH',scheduleMode:4}), capability: 'text-only', newSession: true, ...more }) });
     const observe = key => peer.call('wait_pool_task', { context: otherContextRef, idempotencyKey: key, waitMs: 3000 });
     async function cli(input) {
       const child = spawn(process.execPath, [file('../bridges/pool/exec.mjs'), '--config', f.poolFile],
@@ -1243,6 +1605,9 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     assert.equal((await cli({ action: 'set-schedule', scheduleMode: 4 })).schedule.inherited, false);
     assert.equal((await cli({ action: 'status' })).schedule.mode, 4);
     await apply(anotherRoot, null);
+    const local=await peer.call('start_pool_task',{context:otherContextRef,...task(otherWorkspace,'ordinary-while-scheduled')});
+    assert.equal(local.status,'host_execution');
+    assert.equal(local.dispatched,false);
     const valley = await submit('mode4-valley', { acceptAntigravityUsage: true });
     assert.deepEqual([valley.backend, valley.schedule_at_admission.phase, valley.executor_settings.reasoning_effort], ['dsh', 'offpeak', 'high']);
     await eventually(() => f.active.has(valley.task_id));
@@ -1254,6 +1619,12 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     clock = Date.parse('2026-12-11T01:00:00Z');
     assert.deepEqual([(await status()).new_task_backend, (await status()).hard_stop_at], ['gemini', null]);
     const callsBefore = daemon.runtime.providers.records(daemon.runtime.providers.directory(anotherRoot), anotherRoot).length;
+    const previewPeak = fields => peer.call('preflight_pool_task', { context: otherContextRef, cwd: otherWorkspace,
+      backend: 'DSH',scheduleMode:4, capability: 'text-only', permissionMode: 'workspace-write', acceptAntigravityUsage: true, ...fields });
+    const scheduled = await previewPeak();
+    assert.deepEqual([scheduled.backend, scheduled.task.permission_mode, scheduled.task_created], ['gemini', 'read-only', false]);
+    await assert.rejects(previewPeak({ model: 'deepseek-v4.1-flash' }), /blocks the requested OpenCode Go DSF model/);
+    await assert.rejects(submit('mode4-named-dsf', { backend: 'DSH', model: 'deepseek-v4.1-flash' }), /blocks the requested OpenCode Go DSF model/);
     await assert.rejects(submit('mode4-provider-no-consent'), /authorized coordinator/i);
     await assert.rejects(submit('mode4-provider-no-tools', { capability: 'workspace-read', acceptAntigravityUsage: true }), /read-only, text-only/i);
     await assert.rejects(submit('mode4-provider-no-image', { acceptAntigravityUsage: true, acceptImageAttachments: true,
@@ -1268,9 +1639,9 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     daemon.runtime.providers.scheduledGeminiAvailable = () => false;
     try {
       assert.equal((await status()).modes.find(row => row.mode === 4).selectable, false);
-      await assert.rejects(submit('mode4-unavailable-provider', { acceptAntigravityUsage: true }), /configured Gemini strict text profile/i);
+      await assert.rejects(submit('mode4-unavailable-provider', { acceptAntigravityUsage: true }), /(?:configured|available) Gemini strict text profile/i);
     } finally { daemon.runtime.providers.scheduledGeminiAvailable = availability; }
-    const automatic = { acceptAntigravityUsage: true, prompt: 'fixture:resume' };
+    const automatic = { acceptAntigravityUsage: true, prompt: 'fixture:resume', permissionMode: 'workspace-write' };
     const peak = await submit('mode4-explicit-dsh', { ...automatic, backend: 'DSH' }, 'run_pool_task');
     const implicit = await submit('mode4-implicit', automatic, 'run_pool_task');
     for (const receipt of [peak, implicit]) {
@@ -1321,7 +1692,7 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     await protectedMode4.call('set_sol_schedule', { context: solContext, scheduleMode: 4 });
     clock = Date.parse('2026-12-11T01:00:00Z');
     assert.equal((await protectedMode4.call('get_sol_schedule', { context: solContext })).new_task_backend, 'gemini');
-    const work = { context: solContext, backend: 'DSH', idempotencyKey: 'api-mode4-peak', goal: 'Read supplied text',
+    const work = { context: solContext, backend: 'DSH', scheduleMode:4, idempotencyKey: 'api-mode4-peak', goal: 'Read supplied text',
       acceptance: 'Confirm the original protected child receipt', cwd: f.workspace, permissionMode: 'read-only', capability: 'text-only', acceptSolCharges: true };
     const count = responses.length;
     await assert.rejects(protectedMode4.call('start_sol_coordination', work), /authorized coordinator/i);
@@ -1372,7 +1743,7 @@ test('real loopback management and restarted MCP client observe the same running
   rollout(childId, { source: { subagent: { thread_spawn: { parent_thread_id: rootId } } } });
   const ctx = issueContext({ config: f.config.pool, sessionsRoot: sessions, env: { CODEX_THREAD_ID: childId } }).context_ref;
   const peer = await mcp(t, file('../bridges/pool/server.mjs'), f.poolFile, { CODEX_HOME: codexHome });
-  const started = await peer.call('start_pool_task', { context: ctx, ...task(f.workspace, 'attach') });
+  const started = await peer.call('start_pool_task', { context: ctx, backend:'DSH', ...task(f.workspace, 'attach') });
   await eventually(() => f.active.has(started.task_id));
   const waiting = new Promise(resolve => {
     const wait = d.runtime.wait.bind(d.runtime);
@@ -1440,19 +1811,19 @@ test('a native Sol hold survives MCP reconnect, blocks root-pool and raw RPC dis
   await first.stop();
   const resumed = await connect();
   assert.equal((await resumed.call('get_dispatch_path', { context: childContext })).path_source, 'one_task_hold');
-  for (const backend of [undefined, 'Gemini', 'Claude', 'Terra']) {
+  for (const backend of ['DSH', 'Gemini', 'Claude', 'Terra']) {
     await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'denied'), backend }), /selected call path|terminates at sol|supported backend/);
   }
   await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'override'), stopAt: 'executor' }), /Only the verified root/);
   await assert.rejects(resumed.call('release_dispatch_path', { context: childContext, holdId: 'astra-sol-one-task' }), /verified root/);
   const client = new RuntimeClient(f.configFile);
   const identity = { scope: rootId, session_id: childId, source: 'subscription', context_ref: childContext };
-  await assert.rejects(client.call('submit', identity, task(f.workspace, 'raw-dsh')), { code: 'DISPATCH_PATH_AGENT_DENIED' });
+  await assert.rejects(client.call('submit', identity, task(f.workspace, 'raw-dsh',{requestedBackend:'dsh'})), { code: 'DISPATCH_PATH_AGENT_DENIED' });
   await assert.rejects(client.call('provider', identity, { action: 'start', input: { ...task(f.workspace, 'raw-provider'), backend: 'claude' } }), { code: 'DISPATCH_PATH_AGENT_DENIED' });
   assert.equal(calls.length, 3);
   assert.equal(f.active.size, 0);
   assert.equal((await resumed.call('get_pool_task', { context: childContext, taskId: direct.task_id })).task_id, direct.task_id);
-  assert.equal((await resumed.call('release_dispatch_path', { context: rootContext, holdId: 'astra-sol-one-task' })).dispatch_path.stopAt, 'executor');
+  assert.equal((await resumed.call('release_dispatch_path', { context: rootContext, holdId: 'astra-sol-one-task' })).dispatch_path.stopAt, 'astra');
   await resumed.call('set_dispatch_path', { context: rootContext, stopAt: 'sol' });
   assert.equal((await resumed.call('get_dispatch_path', { context: childContext })).path_source, 'session');
   await assert.rejects(resumed.call('start_pool_task', { context: childContext, ...task(f.workspace, 'denied-continuation', { sessionId: direct.session_id }), backend: 'Gemini' }), /selected call path/);
@@ -1486,14 +1857,14 @@ test('managed admission verifies the host caller and labels the legacy child rou
   const d = await startDaemon(f.config, { broker: f.broker, worker: f.worker, sessionsRoot });
   t.after(() => d.close());
   const peer = await mcp(t, file('../bridges/pool/server.mjs'), f.poolFile, { CODEX_HOME: profile });
-  const start = (caller, key, extras = {}) => peer.call('start_pool_task', { context: caller.context, ...task(f.workspace, key), ...extras });
-  await assert.rejects(start(root, 'astra-on-sol-path'), /caller cannot dispatch/);
+  const start = (caller, key, extras = {}) => peer.call('start_pool_task', { context: caller.context,backend:'DSH', ...task(f.workspace, key), ...extras });
+  await assert.rejects(start(root, 'astra-on-sol-path',{dispatchVia:'sol'}), /caller cannot dispatch/);
   await assert.rejects(start(other, 'different-model-with-sol-label'), /caller cannot dispatch/);
   await assert.rejects(start(nonMax, 'insufficient-effort'), /caller cannot dispatch/);
   await assert.rejects(start(topUnknown, 'top-without-model', { entryStructure: 'sol' }), /caller cannot dispatch/);
-  await assert.rejects(start(legacy, 'self-asserted-role', { role: 'sol' }), /Unknown argument: role/);
+  await assert.rejects(start(legacy, 'self-asserted-role', { role: 'sol' }), /known task role|ROLE_INVALID/);
   const client = new RuntimeClient(f.configFile);
-  await assert.rejects(client.call('submit', { ...root.identity, role: 'sol' }, task(f.workspace, 'raw-wrong-caller')), { code: 'DISPATCH_PATH_CALLER_DENIED' });
+  await assert.rejects(client.call('submit', { ...root.identity, role: 'sol' }, task(f.workspace, 'raw-wrong-caller',{requestedBackend:'dsh',dispatchVia:'sol'})), { code: 'DISPATCH_PATH_CALLER_DENIED' });
   await assert.rejects(client.call('submit', { ...topSol.identity, context_ref: undefined, role: 'sol' },
     task(f.workspace, 'raw-unattached', { entryStructure: 'sol' })), { code: 'DISPATCH_PATH_CALLER_DENIED' });
   assert.equal(Object.keys(d.runtime.state.tasks).length, 0);
@@ -1515,7 +1886,7 @@ test('managed admission verifies the host caller and labels the legacy child rou
   fs.writeFileSync(continued, JSON.stringify({ type: 'session_meta', payload: { id: thread, source: 'cli',
     history_base: { thread_id: thread, end_ordinal_exclusive: 3 } } }) + '\n');
   const addTurn = (model, effort) => fs.appendFileSync(continued, JSON.stringify({ ordinal: 5, type: 'turn_context', payload: { model, effort } }) + '\n');
-  addTurn('gpt-6.2-astra', 'max');
+  addTurn('gpt-6.3-astra', 'xhigh');
   const { DatabaseSync } = await import('node:sqlite');
   const index = new DatabaseSync(path.join(profile, 'state_5.sqlite'));
   try {
@@ -1524,6 +1895,7 @@ test('managed admission verifies the host caller and labels the legacy child rou
   } finally { index.close(); }
   const updated = await start(topSol, 'continued-astra', { entryStructure: 'astra', dispatchVia: 'entry' });
   assert.equal(updated.dispatch_caller.role, 'astra');
+  assert.equal(updated.dispatch_caller.model, 'gpt-6.3-astra');
   await assert.rejects(start(topSol, 'continued-wrong-sol', { entryStructure: 'sol' }), /caller cannot dispatch/);
   const original = await peer.call('get_pool_task', { context: topSol.context, taskId: directSol.task_id });
   assert.deepEqual(original.dispatch_caller, directSol.dispatch_caller);
@@ -1645,8 +2017,8 @@ test('console and project MCP share the verified Sol source and preserve origina
   const peer = await connectSol();
   const pool = await mcp(t, file('../bridges/pool/server.mjs'), f.poolFile, { CODEX_HOME: codexHome });
   const mode = () => peer.call('get_sol_coordinator_mode', { context });
-  const native = (idempotencyKey, extra) => pool.call('start_pool_task', { context: poolContext, ...task(f.workspace, idempotencyKey, extra) });
-  const handoff = { context, idempotencyKey: 'coord', goal: '核对 API 执行回执', title: '核对执行回执',
+  const native = (idempotencyKey, extra) => pool.call('start_pool_task', { context: poolContext, backend:'DSH', ...task(f.workspace, idempotencyKey, extra) });
+  const handoff = { context, backend:'DSH', idempotencyKey: 'coord', goal: '核对 API 执行回执', title: '核对执行回执',
     acceptance: 'Read the original receipt', cwd: f.workspace, permissionMode: 'read-only' };
   assert.deepEqual([(await mode()).coordinator_mode, (await mode()).ready], ['subscription', true]);
   assert.equal((await peer.call('start_sol_coordination', handoff)).status, 'not_dispatched');
@@ -1664,11 +2036,11 @@ test('console and project MCP share the verified Sol source and preserve origina
   const explicitDsh = await pool.call('resolve_layer_dispatch', { context: poolContext, backend: 'DSH' });
   assert.deepEqual([explicitDsh.source, explicitDsh.coordinator.server_name, explicitDsh.executor.backend],
     ['api', 'coordinator-for-this-project', 'dsh']);
-  assert.equal((await peer.call('resolve_layer_dispatch', { context })).executor.backend, 'dsh');
+  assert.equal((await peer.call('resolve_layer_dispatch', { context,backend:'DSH' })).executor.backend, 'dsh');
   assert.equal((await native('native-first')).task_id, nativeTask.task_id);
   await assert.rejects(native('new-native'), /selected protected API Sol/i);
   const legacyIdentity = { scope, session_id: child, source: 'subscription', context_ref: poolContext };
-  await assert.rejects(client.call('submit', legacyIdentity, task(f.workspace, 'legacy-new')), { code: 'SOL_API_SELECTED' });
+  await assert.rejects(client.call('submit', legacyIdentity, task(f.workspace, 'legacy-new',{requestedBackend:'dsh'})), { code: 'SOL_API_SELECTED' });
   assert.equal((await pool.call('resolve_layer_dispatch', { context: poolContext, backend: 'DSH', coordinatorMode: 'subscription' })).source, 'subscription');
   const once = await native('explicit-subscription', { coordinatorMode: 'subscription' });
   await eventually(() => f.active.has(once.task_id));

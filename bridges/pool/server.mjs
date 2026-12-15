@@ -10,7 +10,7 @@ import { DSH_SCOPE_DESCRIPTION, PreAdmissionRejection, RoutingConflictError } fr
 import { redact } from '../dsh/core.mjs';
 import { workBuddyDispatchTools, WORKBUDDY_FAILURE } from '../workbuddy/dispatch.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, preferRun, waitForExisting } from '../task-lifecycle.mjs';
-import { BACKEND_NAMES, LOCAL_PROVIDERS, PURPOSES, coordinatorEntry, hostHandoff, resolveDispatch } from '../dispatch/policy.mjs';
+import { BACKEND_NAMES, LOCAL_PROVIDERS, PURPOSES, coordinatorEntry, hostHandoff, localExecution, resolveDispatch } from '../dispatch/policy.mjs';
 import { assertAgentAllowed, authorizeDispatchCaller, DispatchPathError, PATH_PROPERTIES, pathFields } from '../dispatch/path.mjs';
 import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
@@ -44,7 +44,10 @@ const locatorProperties = {
   controllerEpoch: { type: 'integer', minimum: 0, description: 'Current controller epoch required for a managed cancellation.' },
   taskId: { type: 'string', description: 'Direct task ID only when it is mapped to this same root by a routing decision.' }
 };
+import {roleField} from '../studio/evidence.mjs';
+import {studioActions} from '../studio/plan.mjs';
 const taskProperties = {
+  role:roleField,parentId:{type:'string',maxLength:140},
   context: contextProperty,
   prompt: { type: 'string', minLength: 1, maxLength: 60000 },
   title: { type: 'string', maxLength: 144, description: 'A short local task label. Summarize the work in a few words without paths, secrets or quoted prompts.' },
@@ -78,16 +81,37 @@ const taskProperties = {
     }
   },
   commands: { type: 'array', maxItems: 32, uniqueItems: true, items: { type: 'string' } },
-  purpose: { type: 'string', enum: PURPOSES, description: 'Explicit task purpose. Omitted means general; prompt keywords never select a purpose.' },
-  backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit backend for this task. General managed work otherwise follows the saved conversation route, then DSH.' },
+  purpose: { type: 'string', enum: PURPOSES, description: 'Explicit Gemini + image_generation generates one new PNG/JPEG via Google. Use workspace-write, optionally one writes entry (mode create) and 1-4 reference images. Read generated_image in the receipt. Omitted means general.' },
+  backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit backend for this task. Omit to stay in this chat unless the user saved a persistent selection.' },
   coordinatorMode: { type: 'string', enum: ['subscription'], description: 'Use native subscription for this task only when the user explicitly selected it. The saved preference is unchanged.' },
   model: { type: 'string', description: 'Downstream model ID or supported Gemini family.' }, ...taskSettingFields,
   acceptAntigravityUsage: { type: 'boolean', description: 'Set true when the responsible authorized coordinator approves this task’s content and Google Antigravity usage within the user’s existing authorization; no separate per-task user confirmation is needed. Explicit false rejects Antigravity usage.' },
   ...imageToolFields,
   ...PATH_PROPERTIES
 };
+const preflightProperties = {
+  context: contextProperty,
+  ...PATH_PROPERTIES,
+  coordinatorMode: taskProperties.coordinatorMode,
+  cwd: { type: 'string', description: 'Absolute project directory to verify.' },
+  permissionMode: { type: 'string', enum: ['read-only', 'workspace-write'] },
+  capability: { type: 'string', enum: ['default', 'text-only', 'workspace-read', 'workspace-write'] },
+  backend: { type: 'string', enum: BACKEND_NAMES },
+  model: { type: 'string' },
+  ...taskSettingFields,
+  acceptAntigravityUsage: { type: 'boolean' },
+  purpose: { type: 'string', enum: PURPOSES },
+  timeoutMs: taskProperties.timeoutMs,
+  scheduleMode: managedScheduleModeProperty,
+  authorizationNote: { type: 'string', maxLength: 2000, description: 'Optional audit text. It never grants permission.' },
+  writeScopes: taskProperties.writeScopes,
+  writes: taskProperties.writes,
+  commands: taskProperties.commands
+};
 const tools = [
-  { name:'get_image_review_status',description:'Check registered screenshot review models without sending content or spending usage.',
+  {name:'studio_task',description:'Explicit Antigravity design and review. Use only on request. Start with input {cwd,idempotencyKey,brief,authors:[{backend,model,format}],maxCalls,acceptAntigravityUsage:true}. For screenshot exchange include acceptImageAttachments:true. Control with input {taskId}. No automatic resubmission. Only after explicit authorization, retry one failedTaskId with confirmRetry=true, acceptAntigravityUsage=true and additionalCalls=1.',
+    inputSchema:{type:'object',additionalProperties:false,properties:{context:contextProperty,action:{enum:studioActions,type:'string'},input:{type:'object'}},required:['context','action']}},
+  { name:'get_image_review_status',description:'Read optional image host status and model suggestions. Submit named attachments directly, even with a model outside the suggestions.',
     inputSchema:{type:'object',properties:{context:contextProperty},required:['context'],additionalProperties:false},annotations:{readOnlyHint:true} },
   ...executorSettingTools(contextProperty),
   ...Object.entries(PATH_TOOL_FIELDS).map(([name, [properties, required]]) => ({
@@ -104,7 +128,7 @@ const tools = [
     name: 'set_pool_route',
     description: 'Save an explicitly user-selected backend for new work in this conversation. Only the verified root or its assigned Sol may set it. The responsible authorized coordinator decides Google Antigravity usage for each task within the existing user authorization; no separate user confirmation is required.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'backend'],
-      properties: { context: contextProperty, backend: { type: 'string', enum: ['DSH', 'Gemini', 'Antigravity Claude'] } } }
+      properties: { context: contextProperty, backend: { type: 'string', enum: ['current-chat','DSH', 'Gemini', 'Antigravity Claude'] } } }
   },
   {
     name: 'get_sol_coordinator_mode',
@@ -136,7 +160,7 @@ const tools = [
   },
   {
     name: 'resolve_layer_dispatch',
-    description: 'Resolve the layered route for this verified root without launching a model. General work -> gpt-6.2-sol max; specialist work -> gpt-6.1-terra max.',
+    description: 'Resolve the layered route for this verified root without launching a model. Default is current-chat with no child. Use an explicit backend for a requested handoff.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['context'],
       properties: { context: contextProperty, purpose: { type: 'string', enum: PURPOSES }, backend: { type: 'string', enum: BACKEND_NAMES },
@@ -145,14 +169,20 @@ const tools = [
     annotations: { readOnlyHint: true }
   },
   {
+    name: 'preflight_pool_task',
+    description: 'Optional check of host, project, directory, backend and granted scope. No task is started. For managed Antigravity text, submit the requested model directly. Only the CLI can confirm availability. DSH command lists are task instructions, never OS isolation.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'cwd'], properties: preflightProperties },
+    annotations: { readOnlyHint: true }
+  },
+  {
     name: 'start_pool_task',
-    description: `Submit a pooled task for an early task ID or later intervention. Mode 2 can return a pending WorkBuddy DSF handoff at peak. ${DSH_SCOPE_DESCRIPTION}`,
+    description: `Only when explicitly requested by the user, submit a named task for an early task ID or later intervention. Mode 2 can return a pending WorkBuddy DSF handoff at peak. ${DSH_SCOPE_DESCRIPTION}`,
     inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'prompt', 'cwd', 'idempotencyKey'], properties: taskProperties },
     annotations: { readOnlyHint: false, openWorldHint: true }
   },
   {
     name: 'run_pool_task',
-    description: `Submit a pooled task and wait internally for its receipt. ${preferRun('start_pool_task', 'wait_pool_task')} A WorkBuddy DSF peak handoff returns immediately for the coordinator. ${DSH_SCOPE_DESCRIPTION}`,
+    description: `Only when explicitly requested by the user, submit a named task and wait internally for its receipt. ${preferRun('start_pool_task', 'wait_pool_task')} A WorkBuddy DSF peak handoff returns immediately for the coordinator. ${DSH_SCOPE_DESCRIPTION}`,
     inputSchema: { type: 'object', additionalProperties: false, required: ['context', 'prompt', 'cwd', 'idempotencyKey'], properties: taskProperties },
     annotations: { readOnlyHint: false, openWorldHint: true }
   },
@@ -213,7 +243,7 @@ export async function startPoolServer({
   const service = new PoolService({ config, schedule: selectedSchedule, allowWriteCli: allowWrite, clock, sessionsRoot });
   const runtimeConnection = config.runtime_config ? new AbortController() : null;
   const runtime = runtimeConnection ? new RuntimeClient(config.runtime_config, { signal: runtimeConnection.signal }) : null;
-  const advertisedTools = runtime ? tools : tools.filter(tool => !tool.name.endsWith('_sol_coordinator_mode')).map(tool => {
+  const advertisedTools = runtime ? tools : tools.filter(tool => tool.name!=='studio_task'&&!tool.name.endsWith('_sol_coordinator_mode')).map(tool => {
     const { scheduleMode, ...properties } = tool.inputSchema.properties;
     if (!scheduleMode) return tool;
     if (tool.name === 'set_pool_schedule') properties.scheduleMode = scheduleModeProperty;
@@ -233,16 +263,34 @@ export async function startPoolServer({
     const tool = advertisedTools.find(item => item.name === name);
     if (!tool) throw Error(`Unknown tool: ${name}`);
     validateArgs(tool, args);
-    const admission = ['start_pool_task', 'run_pool_task', 'claim_workbuddy_dsf_dispatch', 'set_pool_route', 'set_sol_coordinator_mode', 'set_executor_settings'].includes(name);
+    const admission = ['studio_task','start_pool_task', 'run_pool_task', 'preflight_pool_task', 'claim_workbuddy_dsf_dispatch', 'set_pool_route',
+      'set_sol_coordinator_mode', 'set_executor_settings'].includes(name);
     const context = args.context !== undefined ? contextFor(args.context, admission) : null;
     const rootId = context?.rootId;
     const identity = context && identityFor(context, 'subscription', allowWrite && config.allow_write);
     if (name === 'get_pool_status') return runtime ? runtime.call('status', identity) : service.status(rootId);
     if (!rootId) throw Error('A verified root context is required.');
+    if (name==='studio_task')return runtime.call('studio',identity,{action:args.action,input:args.input});
     if (name === 'get_image_review_status') return runtime?.config.central ? runtime.call('image',identity,{action:'capabilities'}) : {available:false};
+    if (name === 'preflight_pool_task') {
+      const { context: reference, ...request } = args;
+      if (runtime) return runtime.call('preflight', identity, request);
+      if (!request.backend) return {ok:true,...localExecution(request.purpose)};
+      if (request.backend && request.backend !== 'DSH') throw Error('This standalone preflight supports the DSH entry only.');
+      const choice = service.paths.resolve(rootId, request, context.childId);
+      const plan = resolveDispatch({ source: 'subscription', ...choice, backend: request.backend, purpose: request.purpose });
+      if (plan.executor?.backend !== 'dsh') throw Error('Standalone pool preflight requires a DSH execution path.');
+      authorizeDispatchCaller(choice, context);
+      return service.preflight({
+        cwd: request.cwd, permissionMode: request.permissionMode, capability: request.capability,
+        timeoutMs: request.timeoutMs,
+        writes: request.writes, writeScopes: request.writeScopes, commands: request.commands,
+        authorizationNote: request.authorizationNote
+      }, context);
+    }
     if (name === 'start_pool_task' || name === 'run_pool_task') {
       const paths = validateImageRequest(args);
-      if (paths && args.newSession !== undefined) throw Error('Image reviews already use fresh sessions. Omit newSession.');
+      if (paths && args.newSession !== undefined && args.purpose!=='image_generation') throw Error('Image reviews already use fresh sessions. Omit newSession.');
       if (paths && isolatedImageHost) return isolatedImageHost.submit(context, args, paths, name === 'run_pool_task');
       if (paths) return startImageReview(runtime,identity,args,name==='run_pool_task',hook=>inFlight.set(requestId,hook));
     }
@@ -307,7 +355,7 @@ export async function startPoolServer({
     if (name === 'get_workbuddy_dsf_dispatch') return service.workBuddyFor(rootId).get(args.idempotencyKey);
     if (name === 'claim_workbuddy_dsf_dispatch') {
       if (runtime) throw Error('The managed runtime accepts new WorkBuddy tasks directly. Finish the original legacy handoff before cutover.');
-      const choice = service.paths.resolve(rootId, {}, context.childId);
+      const choice = service.paths.resolve(rootId, {backend:'workbuddy-dsf'}, context.childId);
       assertAgentAllowed(choice, 'workbuddy-dsf');
       authorizeDispatchCaller(choice, context);
       return service.workBuddyFor(rootId).claim(args, () => service.scheduleStatus(rootId));
@@ -318,6 +366,7 @@ export async function startPoolServer({
     if (name === 'cancel_pool_task') return service.cancel(rootId, { idempotencyKey: args.idempotencyKey, taskId: args.taskId });
     const task = { ...args };
     delete task.context;
+    if(!runtime){delete task.role;delete task.parentId;}
     const purpose = task.purpose;
     delete task.purpose;
     if (!runtime) delete task.coordinatorMode;
@@ -327,7 +376,7 @@ export async function startPoolServer({
       workBuddyContinuationKey: task.workBuddyContinuationKey }) : null;
     const backend = route?.backend ?? task.backend;
     delete task.backend;
-    const choice = route?.dispatch_path ?? service.paths.resolve(rootId, task, context.childId);
+    const choice = route?.dispatch_path ?? service.paths.resolve(rootId, {...task,backend}, context.childId);
     let caller;
     for (const key of Object.keys(PATH_PROPERTIES)) delete task[key];
     if (name === 'start_pool_task' || name === 'run_pool_task') {
@@ -338,6 +387,7 @@ export async function startPoolServer({
         ...(purpose === undefined ? {} : { purpose }),
         ...(backend === undefined ? {} : { backend })
       });
+      if (plan.host_execution) return localExecution(purpose);
       if (!plan.executor) throw new DispatchPathError('DISPATCH_PATH_AGENT_DENIED', `This call path terminates at ${choice.stopAt}. The root pool does not launch a child.`);
       if (LOCAL_PROVIDERS.includes(plan.executor.backend)) {
         caller = authorizeDispatchCaller(choice, context);
@@ -347,7 +397,7 @@ export async function startPoolServer({
         }
         const selected = { ...task, backend: plan.executor.backend };
         const route = async (action, input) => runtime ? runtime.call('provider', identity, { action, input })
-          : action === 'start' ? service.startProvider(rootId, input, choice, caller) : service.providers[action](rootId, input);
+          : action === 'start' ? service.startProvider(rootId, input, choice, caller, context) : service.providers[action](rootId, input);
         let result = await route('start', runtime ? { ...selected, ...override } : selected);
         if (name === 'start_pool_task' || result.replayed || result.deduplicated) return result;
         const query = { taskId: result.task_id, idempotencyKey: task.idempotencyKey };
@@ -358,7 +408,7 @@ export async function startPoolServer({
         }
         return result;
       }
-      // This subscription entry executes the default DSH layer only. Native
+      // Only a named DSH executor can enter this pool. Native
       // Terra and an explicitly selected WorkBuddy backend are handed to the
       // host's real entries; they are never silently run as DSH.
       if (plan.layer === 'specialist' || (plan.executor.backend !== 'dsh' && !(runtime && plan.executor.backend === 'workbuddy-dsf'))) {
@@ -368,7 +418,10 @@ export async function startPoolServer({
         return hostHandoff(selected);
       }
       caller = authorizeDispatchCaller(choice, context);
-      if (runtime && plan.executor.backend === 'workbuddy-dsf') task.requestedBackend = 'workbuddy-dsf';
+      if (runtime && !['receipt','model-session'].includes(route?.source) && !task.dsfId && !task.sessionId){
+        if(plan.executor.backend==='dsh'&&task.scheduleMode!==undefined&&args.backend==='DSH')task.calendarRequested=true;
+        else task.requestedBackend=plan.executor.backend;
+      }
     }
     if (task.acceptAntigravityUsage !== undefined && (!runtime || task.requestedBackend)) {
       throw Error('acceptAntigravityUsage applies only to an Antigravity task or managed mode 4.');
@@ -394,13 +447,13 @@ export async function startPoolServer({
     delete task.newSession;
     delete task.title;
     if (name === 'start_pool_task') {
-      const result = await service.submit(rootId, task, choice, caller);
+      const result = await service.submit(rootId, task, choice, caller, context);
       if (result.task_id && !result.replayed && !result.deduplicated) inFlight.set(requestId, { rootId, taskId: result.task_id, cancellable: true });
       return result;
     }
     const result = await service.run(rootId, task, accepted => {
       if (accepted.task_id && !accepted.replayed && !accepted.deduplicated) inFlight.set(requestId, { rootId, taskId: accepted.task_id, cancellable: true });
-    }, choice, caller);
+    }, choice, caller, context);
     return result;
   }
 
@@ -430,7 +483,7 @@ export async function startPoolServer({
         result: {
           protocolVersion: supported.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18',
           capabilities: { tools: {} },
-          serverInfo: { name: runtime?.config.central ? 'dsh-framework' : 'dsh-root-pool', version: '0.5.0', transport: 'stdio', default_backend: 'dsh' }
+          serverInfo: { name: runtime?.config.central ? 'dsh-framework' : 'dsh-root-pool', version: '0.5.0', transport: 'stdio', default_backend: 'current-chat' }
         }
       });
     }
@@ -446,7 +499,7 @@ export async function startPoolServer({
         jsonrpc: '2.0', id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(publicResult(result)) }],
-          isError: FAILURE.has(result.status)
+          isError: FAILURE.has(result.status) || result.next_action === 'executor_requested_help'
         }
       });
       inFlight.delete(id);

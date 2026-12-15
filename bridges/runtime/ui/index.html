@@ -97,11 +97,16 @@
           </section>
 
           <aside class="sidebar" id="settings-pane" aria-label="额度与设置" tabindex="0">
+            <section class="side-section delivery-panel">
+              <h2>本对话执行 · 按需转交</h2>
+              <p>点名只用于当次。保存路线会持续生效。</p>
+              <div id="delivery-records" aria-live="polite"></div>
+            </section>
             <section class="side-section quota-section" aria-labelledby="accounts-heading">
               <div class="section-head">
                 <div>
                   <h2 id="accounts-heading">OpenCode Go</h2>
-                  <p id="opencode-meta">已用额度 · 自动更新</p>
+                  <p id="opencode-meta">已用额度 · 最近记录</p>
                 </div>
                 <button class="button small" id="add-account" type="button" disabled>添加账号</button>
               </div>

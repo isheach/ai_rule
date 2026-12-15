@@ -2,6 +2,9 @@ node_modules/
 /dist/DSH Console.exe
 /dist/AntigravityQuotaPty.exe
 /dist/DshRuntimeTaskHost.exe
+/bridges/provider/windows/DSH.ImageAttachmentReader.exe
+/bridges/provider/windows/VisionWorker.exe
+/bridges/provider/windows/vision-binaries.json
 /dist/.dsh-console-executing-*
 .env
 .env.*

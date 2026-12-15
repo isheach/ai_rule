@@ -1220,6 +1220,11 @@ dialog form { padding: 16px 18px 18px; }
   .message { right: 10px; bottom: 32px; max-width: calc(100vw - 20px); }
 }
 
+.delivery-panel { flex: none; }
+.delivery-panel p { margin: 5px 0; color: var(--muted); font-size: 12px; }
+#delivery-records { max-height: 170px; overflow: auto; }
+#delivery-records summary { cursor: pointer; padding: 6px 0; border-top: 1px solid var(--line); font-size: 12px; }
+#delivery-records pre { white-space: pre-wrap; font: 12px/1.55 system-ui; overflow-wrap: anywhere; margin: 4px 0 10px; }
 @media (max-height: 520px) {
   footer { display: none; }
   .session-toolbar { min-height: 40px; padding-top: 4px; padding-bottom: 4px; }

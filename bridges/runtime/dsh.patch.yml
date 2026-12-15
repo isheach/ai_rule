@@ -8,8 +8,10 @@
         baseURL: !!js process.env.AI_RULE_DSH_PROXY_URL
         apiKeyEnv: AI_RULE_DSH_PROXY_CAPABILITY
         # The broker validates the entire event stream before returning model text.
-        timeoutMs: 960000
-        streamIdleTimeoutMs: 960000
+        # Include up to 12 minutes of local meter recovery before inference.
+        # The original task deadline and cancellation still take precedence.
+        timeoutMs: 1680000
+        streamIdleTimeoutMs: 1680000
         retryPolicy:
           mode: normal
           maxRetries: 0
@@ -26,6 +28,11 @@
     reasoningEffort: max
 - id: credentials
   disabled: true
+# The protected OpenCode Go chat endpoint accepts text and tool calls only.
+# Image review is a separate attachment task on the selected visual backend.
+- id: tool-fs
+  config:
+    readImage: false
 - id: llm-deepseek
   disabled: true
 - id: llm-deepseek-account

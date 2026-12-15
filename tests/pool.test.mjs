@@ -200,7 +200,7 @@ test('pooled run CLI starts real mock DSH in root runtime and releases only afte
   const config = path.join(base, 'config.json');
   fs.writeFileSync(config, JSON.stringify({ pool_root: path.join(base, 'pool'), dsh_entry: path.join(rootDir, 'tests', 'mock-dsh.mjs'), schedule_config: schedule, workspace_root: workspace }));
   const input = path.join(base, 'input.json');
-  fs.writeFileSync(input, JSON.stringify({ action: 'run', prompt: 'pooled', cwd: workspace, idempotencyKey: 'pool-run-1', timeoutMs: 5000 }));
+  fs.writeFileSync(input, JSON.stringify({ action: 'run', backend:'DSH', prompt: 'pooled', cwd: workspace, idempotencyKey: 'pool-run-1', timeoutMs: 5000 }));
   const p = spawn(process.execPath, [path.join(rootDir, 'bridges', 'pool', 'exec.mjs'), '--config', config, '--input', input], {
     env: { ...process.env, CODEX_THREAD_ID: child, CODEX_HOME: base }, stdio: ['ignore', 'pipe', 'pipe']
   });

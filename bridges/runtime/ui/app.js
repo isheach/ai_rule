@@ -10,8 +10,8 @@
   const scheduleModes = Object.keys(modeNames).map(Number);
   const headerModeNames = { 1: '无峰谷', 2: '峰时 WorkBuddy', 3: '原峰谷', 4: '峰时 Gemini' };
   const stateNames = { active: '活动', running: '运行中', tools: '执行工具', starting: '启动中', idle: '闲置', archived: '已归档', unknown: '待确认', 'unknown-live': '待确认', unknown_after_disconnect: '待确认', queued: '排队中', wait_quota: '等待额度', stopping: '停止中', stopped: '已停止', completed: '已完成', cancelled: '已取消', timed_out: '已超时', failed: '失败', refused: '已拒绝', not_accepted: '未受理', schedule_stopped: '峰谷停止' };
-  const backendNames = { dsh: 'OpenCode Go DSF', gemini: 'Gemini', 'antigravity-claude': 'Antigravity Claude', claude: 'Claude Code', 'workbuddy-dsf': 'WorkBuddy DSF', hy4: 'HY4' };
-  const compactBackendNames = { dsh: 'DSF', 'antigravity-claude': '反重力 Claude', 'workbuddy-dsf': 'WorkBuddy' };
+  const backendNames = { 'current-chat':'本对话', dsh: 'OpenCode Go DSF', gemini: 'Gemini', 'antigravity-claude': 'Antigravity Claude', claude: 'Claude Code', 'workbuddy-dsf': 'WorkBuddy DSF', hy4: 'HY4' };
+  const compactBackendNames = { 'current-chat':'本对话', dsh: 'DSF', 'antigravity-claude': '反重力 Claude', 'workbuddy-dsf': 'WorkBuddy' };
   const settingLabels = { schedule: '峰谷', route: '下一执行者', source: 'Sol 来源' };
   const quotaNames = { ok: '正常', ready: '额度可用', stale: '读数过期', 'rate-limited': '额度或请求受限', unavailable: '读取失败', unverified: '额度待核实', 'invalid-key': '密钥无效', 'no-entitlement': '无订阅权限', 'balance-blocked': '余额计费已阻止' };
   const taskErrors = {
@@ -234,7 +234,8 @@
     const shortChannel = item.backend === 'antigravity-claude' ? '反重力' : channel;
     const executor = model && !model.toLowerCase().startsWith(channel.toLowerCase()) && shortChannel
       ? `${shortChannel} · ${model}` : model || shortChannel;
-    const status = item.kind === 'conversation' ? '<span class="badge neutral">仅设置</span>' : statusBadge(item.state);
+    const status = item.kind === 'conversation' ? '<span class="badge neutral">仅设置</span>' :
+      item.waiting_for_quota ? '<span class="badge waiting">核实额度中，原任务保留</span>' : statusBadge(item.state);
     return `<div class="session-name"><div class="session-status">${status}</div><h4 title="${escape(name)}">${escape(name)}</h4><span class="session-executor" title="${escape(fullExecutor)}">${escape(executor)}</span></div>`;
   }
   function sessionActionsMarkup(item) {
@@ -332,13 +333,13 @@
     const detailKey = `account:${account.id}`;
     const reading = account.quota_usage_at
       ? `${account.quota_usage_cached ? '<span class="data-freshness waiting">历史</span>' : ''}<span>最近成功 ${escape(formatReset(account.quota_usage_at))}</span>`
-      : '<span>等待自动更新</span>';
+      : '<span>暂无新记录</span>';
     const table = `${quotaHead('used')}${Object.entries(windowNames).map(([key, label]) => quotaLine(label, usage[key], 'used')).join('')}`;
     const began = new Date(account.usage_report?.from ?? NaN);
     const scope = Number.isNaN(began.getTime()) ? '本机累计（自首次记录）'
       : `本机累计 · 自 ${new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' }).format(began)} 起`;
     const accounting = `<div class="account-usage"><p>${escape(scope)}</p>${usageTiles(account.usage_report, 'account-metrics')}</div>`;
-    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || '未命名账号')}</strong>${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}</div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div><div class="account-caption">${reading}</div><div class="quota-table">${table}</div>${accounting}<details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号详情</summary><div class="account-detail-line">${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}${freshness.label === '待读取' ? '' : `<span class="data-freshness ${freshness.tone}">${freshness.label}</span>`}<span>${escape(account.quota_usage_at ? `最近成功 ${formatReset(account.quota_usage_at)}` : '等待自动更新')}</span></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}${reportDetails(account.usage_report) || usageBlock('账号累计', account.tokens)}</details></article>`;
+    return `<article class="account-row" data-account="${escape(account.id)}"><div class="account-top"><div class="account-name"><strong>${escape(account.name || '未命名账号')}</strong>${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}</div><button type="button" class="link-button" data-action="edit-account" data-id="${escape(account.id)}" data-focus-key="edit:${escape(account.id)}">编辑</button></div><div class="account-caption">${reading}</div><div class="quota-table">${table}</div>${accounting}<details class="task-details" data-detail-key="${escape(detailKey)}"${openDetails.has(detailKey) ? ' open' : ''}><summary data-focus-key="${escape(detailKey)}">账号详情</summary><div class="account-detail-line">${account.quota_status !== 'ready' ? `<span class="badge ${statusTone}">${escape(status)}</span>` : ''}${freshness.label === '待读取' ? '' : `<span class="data-freshness ${freshness.tone}">${freshness.label}</span>`}<span>${escape(account.quota_usage_at ? `最近成功 ${formatReset(account.quota_usage_at)}` : '暂无新记录')}</span></div>${meta ? `<p class="account-meta">${escape(meta)}</p>` : ''}${reportDetails(account.usage_report) || usageBlock('账号累计', account.tokens)}</details></article>`;
   }
   function scheduleValue(schedule) {
     if (schedule?.inherited) return 'inherit';
@@ -885,8 +886,19 @@
     updateEditorControls();
     for (const button of document.querySelectorAll('dialog button[type="submit"]')) button.disabled = !ok;
   }
+  let deliveryContent;
   function render() {
     if (!snapshot) { updateControls(); return; }
+    const delivery=document.getElementById('delivery-records');
+    if(delivery){
+      const records=[...(snapshot.studio_jobs??[]),...(snapshot.delivery_reports??[])].slice(0,15);
+      const html=records.map(r=>{
+        const title=r.authors?.map(a=>a.backend+' · '+a.format).join(' / ')??r.model??r.executor;
+        const detail=r.delivery_summary??[r.task_id,r.status,r.phase,r.error].filter(Boolean).join(' · ');
+        return '<details><summary>'+escape(title??'未确认')+' · '+escape(r.status)+'</summary><pre>'+escape(detail)+'</pre></details>';
+      }).join('')||'<p>暂无转交记录</p>';
+      if(deliveryContent!==html){delivery.innerHTML=html;deliveryContent=html;}
+    }
     const focused = document.activeElement;
     const focusKey = focused?.dataset?.focusKey;
     const dsfs = Array.isArray(snapshot.dsfs) ? snapshot.dsfs : [];
@@ -934,7 +946,7 @@
     }
     renderSchedule(refs.defaultSchedule, schedules.get('runtime'), 'global', '全局默认');
     renderOtherSchedule();
-    const accountHint = snapshot?.capabilities?.account_management === true ? '尚未登记 OpenCode Go 账号。在本机添加一次后，服务重启会自动读取额度。'
+    const accountHint = snapshot?.capabilities?.account_management === true ? '尚未登记 OpenCode Go 账号。在本机添加一次后，可在执行时读取额度。'
       : '尚无已登记的 OpenCode Go 账号，暂时无法读取额度。';
     updateMarkup(refs.accounts, accounts.length ? accounts.map(accountMarkup).join('') : `<p class="empty">${accountHint}</p>`);
     updateMarkup(refs.quotas, antigravityMarkup(Array.isArray(snapshot.antigravity_quotas) ? snapshot.antigravity_quotas : [], snapshot.antigravity_quota_status));

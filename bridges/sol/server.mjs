@@ -20,7 +20,9 @@ const text = { type: 'string' };
 const choices = (...values) => ({ type: 'string', enum: values });
 const source = choices(...COORDINATOR_MODES);
 const task = { idempotencyKey: text, taskId: text };
+import {roleField} from '../studio/evidence.mjs';
 const handoff = {
+  role:roleField,parentId:text,scheduleMode:managedScheduleModeProperty,
   ...task, dsfId: text, controllerEpoch: { type: 'integer', minimum: 0 }, coordinatorMode: source, backend: choices(...EXECUTION_BACKENDS), purpose: choices(...PURPOSES), goal: text, cwd: text,
   permissionMode: choices(...EXECUTION_PERMISSIONS), authorizationNote: text, constraints: text, contextSummary: text,
   acceptance: text, title: { type: 'string', description: 'Optional short, nonsecret name shown in the local task list.' },
@@ -40,7 +42,7 @@ const handoff = {
   commands: { type: 'array', items: text }
 };
 delete handoff.taskId;
-const requireHandoff = ['idempotencyKey', 'goal', 'cwd', 'permissionMode', 'acceptance'];
+const requireHandoff = ['idempotencyKey', 'goal', 'cwd', 'acceptance'];
 const tool = (name, description, properties = {}, required = [], readOnlyHint = false) => ({
   name, description, inputSchema: { type: 'object', properties: { context: text, ...properties }, required: ['context', ...required], additionalProperties: false },
   annotations: { readOnlyHint }
@@ -53,7 +55,7 @@ const TOOLS = [
   tool('set_sol_entry_structure', 'Set only the verified root’s entry structure for future work.', { entryStructure: PATH_PROPERTIES.entryStructure }, ['entryStructure']),
   tool('get_sol_coordinator_mode', 'Read the selected Sol source for this verified Codex root, without an API call.', {}, [], true),
   tool('set_sol_coordinator_mode', 'Set this verified Codex root’s source for future work only, without an API call.', { mode: source }, ['mode']),
-  tool('resolve_layer_dispatch', 'Resolve the layered model route for this root without a model call. Omit purpose for general/coordinating work; omit backend to use the purpose default (DSH or Terra).', {
+  tool('resolve_layer_dispatch', 'Resolve the layered model route for this root without a model call. Unassigned work stays with the current chat. Specify an authorized backend only when requested.', {
     purpose: choices(...PURPOSES), backend: choices(...EXECUTION_BACKENDS), ...PATH_PROPERTIES
   }, [], true),
   tool('transfer_sol_dsf_controller', 'Transfer a managed API Sol DSF to another verified Sol session.', { dsfId: text, controllerEpoch: { type: 'integer' }, targetContext: text, targetSource: source, commandId: text }, ['dsfId', 'controllerEpoch', 'targetContext', 'targetSource', 'commandId']),
@@ -170,6 +172,7 @@ export function startSolServer({ configPath, stdin = process.stdin, stdout = pro
     }
     const managed = runtime && (runtime.config.central || (!['Terra', 'Antigravity'].includes(original?.requested_backend)
       && (choice?.stopAt === 'sol' || ((args.purpose === undefined || args.purpose === 'general') && args.backend !== 'Terra'))));
+    if(!managed){delete taskArgs.role;delete taskArgs.parentId;}
     const started = managed ? await runtime.call('sol', identity, { action: 'start', input: taskArgs })
       : await service.start(rootId, taskArgs, { ...identity, hostContext: contextRecord });
     if (managed && name === 'run_sol_coordination' && started.status === 'running' && !started.replayed) {

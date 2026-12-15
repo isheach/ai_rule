@@ -18,7 +18,7 @@ const task = overrides => ({
   timeoutMs: 8000, ...overrides
 });
 const run = (approvedTask, options, source = 'subscription') => dispatchLayeredTask({
-  source, prompt: 'Coordinate the authorized task.', task: approvedTask
+  backend:'DSH', dispatchVia:'sol', source, prompt: 'Coordinate the authorized task.', task: approvedTask
 }, options);
 
 test('subscription Sol can dispatch both peers with the same frozen permissions and real receipts', async () => {

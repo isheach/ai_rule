@@ -53,7 +53,7 @@ const taskSchema = {
     workBuddyContinuationKey: { type: 'string', description: 'Continue a recorded WorkBuddy DSF session in the same workspace, only during a peak in mode 2.' },
     sessionId: { type: 'string', description: `Resume a DSH session recorded by ${scoped} from the SAME cwd; never use an invented or foreign ID.` },
     purpose: { type: 'string', enum: PURPOSES, description: 'Explicit task purpose. Omitted means general; prompt keywords never select a purpose.' },
-    backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit supported backend. Omit to use the purpose default (DSH for general, Terra for a specialist purpose).' },
+    backend: { type: 'string', enum: BACKEND_NAMES, description: 'Legacy dedicated DSH launcher. Use only on explicit DSH requests. No automatic specialist selection.' },
     ...pathArguments
   }
 };
@@ -106,7 +106,7 @@ async function call(name, args, requestId) {
   if (name === 'get_workbuddy_dsf_dispatch') return manager.workBuddy.get(args.idempotencyKey);
   if (name === 'claim_workbuddy_dsf_dispatch') {
     const caller = contextFor(args, true);
-    const choice = choiceFor(args, caller);
+    const choice = choiceFor({...args,backend:'workbuddy-dsf'}, caller);
     assertAgentAllowed(choice, 'workbuddy-dsf');
     if (caller || choice.entryStructure === 'sol') authorizeDispatchCaller(choice, caller);
     const { context, ...request } = args;
@@ -120,6 +120,8 @@ async function call(name, args, requestId) {
   let dispatchCaller;
   if (name === 'start_dsh_task' || name === 'run_dsh_task') {
     const caller = contextFor(args, true);
+    // This tool is the dedicated DSH endpoint, not a generic task submission.
+    args={...args,backend:args.backend??'DSH'};
     const plan = resolveDispatch({
       source: 'subscription',
       ...choiceFor(args, caller),

@@ -31,6 +31,10 @@ const scopes = { 'ai-rule-worker-text': ['ask_question'], 'ai-rule-worker-read':
   'ai-rule-worker-write': [...files, 'write_file', 'edit_file'] };
 const tools = gemini ? scopes[agent] : argument('--tools').split(',').filter(Boolean);
 if (gemini) {
+  if (model === 'gemini-fixture-rejected') {
+    process.stderr.write('Unknown model: ' + model + '\n');
+    process.exit(2);
+  }
   if (model === 'gemini-fixture-wrong-profile') tools.push('invoke_subagent');
   emit({ event: 'init', conversation_id: session, init: { cwd: process.cwd(), agent, model, tools, permission_mode: strict ? 'strict' : 'request-review' } });
 }

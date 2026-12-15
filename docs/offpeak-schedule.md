@@ -27,8 +27,8 @@
 - **全局默认**。点顶栏「全局峰谷」，选择模式 4 后点「应用」。独立设置过的会话沿用自身选择。只部署 DSF 的机器继续使用可用的模式。配置峰谷日历和符合要求的 Gemini 纯文本入口后才可选择模式 4。 [首次启用 Antigravity 文本](windows-framework-install.md#首次启用-antigravity-文本)
 - **MCP 和 CLI**。订阅用 `set_pool_schedule` 传 `scheduleMode: 4`，用 `get_pool_status` 读回。受保护入口用 `set_sol_schedule` 和 `get_sol_schedule`。中央池的 `bridges/pool/exec.mjs --config <注册配置>` 可从标准输入接收 `{"action":"set-schedule","scheduleMode":4}`，用 `{"action":"status"}` 读回。订阅 `start_pool_task` 和 `run_pool_task` 也可只在单次请求传 `scheduleMode: 4`。旧客户端仍显示原枚举时，在原任务收尾后按宿主方式重新连接。
 
-模式 4 对新的一般 DSH 任务使用实际受理时段。省略 `backend` 和普通提交的 `backend: "DSH"` 均进入日历调度。明确选择其他渠道、专门用途、已有任务及明确继续的会话沿用原入口。峰前停止接单窗口沿用谷时门禁。达到峰段起点后，获准的纯文本任务才走 Gemini。峰段结束时恢复谷时，继续按日历检查 DSF 预算。过了时段仍用原键查询或重放原任务，已受理的 Gemini 继续完成。
+模式 4 对新的一般 DSH 任务使用实际受理时段。仅明确授权调度的任务采用日历。普通任务在本对话完成，明确指定后端的任务不按旧日程切换。点名 OpenCode Go DSF 时传 `model:"deepseek-v4.1-flash"`，峰时受阻会直接报告。明确选择其他渠道、专门用途、已有任务及明确继续的会话沿用原入口。峰前停止接单窗口沿用谷时门禁。达到峰段起点后，获准的纯文本任务才走 Gemini。峰段结束时恢复谷时，继续按日历检查 DSF 预算。过了时段仍用原键查询或重放原任务，已受理的 Gemini 继续完成。
 
-峰时自动任务只使用获准分享的文字，例如 `prompt: "将随请求给出的短句译成中文：Daily run finished."`。提交时传 `capability: "text-only"` 和 `permissionMode: "read-only"`，并由获准的协调者就本次内容和 Google 用量传 `acceptAntigravityUsage: true`。自动 Gemini 不读取工作区，不执行写入和命令，也不接收图片。需要本机工具的任务可在 DSF 可接单时段提交。Gemini 不可用、派发路径无权限或内容未获同意时，调用按原门禁拒绝。受保护 Sol 仍执行原有 API 计费授权。
+峰时自动任务只使用获准分享的文字，例如 `prompt: "将随请求给出的短句译成中文：Daily run finished."`。提交时传 `capability: "text-only"`。未附文件、写入范围和命令时，继承的项目写权限自动收窄为 `read-only`。由获准的协调者就本次内容和 Google 用量传 `acceptAntigravityUsage: true`。自动 Gemini 不读取工作区，不执行写入和命令，也不接收图片。需要本机工具的任务可在 DSF 可接单时段提交。Gemini 不可用、派发路径无权限或内容未获同意时，调用按原门禁拒绝。受保护 Sol 仍执行原有 API 计费授权。
 
 Windows 托盘的菜单来自 EXE 内嵌界面。升级时重建托盘 EXE，先保存需要保留的编辑，再从系统托盘的 D 图标选择「退出面板」，然后从原快捷方式打开新版。窗口的关闭按钮会把它隐藏到托盘。 [Windows 安装与验收](windows-framework-install.md)

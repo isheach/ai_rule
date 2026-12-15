@@ -30,9 +30,9 @@ try {
   if (command === 'initialize') write(await initializeProtectedRuntime(client.config));
   else if (command === 'start') write(await client.ensure());
   else if (command === 'probe') {
-    const { protocol, pid } = await client.ping();
+    const { protocol, pid } = await client.probeForCall();
     const status = await client.request('snapshot');
-    write({ protocol, pid, active_count: status.active_count, queued_count: status.queued_count, unknown_count: status.unknown_count,
+    write({ protocol, pid, default_execution:status.default_execution, studio_active_count:status.studio_active_count??0, active_count: status.active_count, queued_count: status.queued_count, unknown_count: status.unknown_count,
       session_retention: status.session_retention, configured_accounts: status.accounts.length,
       provider_receipt_errors: status.provider_receipt_errors, sol_ready: status.sol_coordinator?.ready === true });
   }

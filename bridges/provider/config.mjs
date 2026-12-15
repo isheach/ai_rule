@@ -4,6 +4,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dispatchPath, PATH_PROPERTIES } from '../dispatch/path.mjs';
+import { textReplyOnly } from '../execution-permissions.mjs';
+export { textReplyOnly };
 import { redact } from '../dsh/core.mjs';
 import { canonicalDirectoryWithin, DENY_READ, isInside, normalizeTaskAuthorization, pathKey } from '../hy4/policy.mjs';
 import { DSH_TIMEOUT_MS } from '../task-lifecycle.mjs';
@@ -11,6 +13,9 @@ import { antigravityEnvironment, isAntigravityProxy } from './antigravity-networ
 
 const executables = Object.freeze({ gemini: 'agy', claude: 'claude', 'antigravity-claude': 'agy' });
 export const usesAntigravity = backend => executables[backend] === 'agy';
+// The managed text worker passes --model to AGY. Its installation list also
+// serves image registration and diagnostics, not live account availability.
+export const forwardsTextModel = (backend, config) => usesAntigravity(backend) && config?.strictTextOnly === true;
 const providerKeys = ['enabled', 'executable', 'model', 'version', 'capabilities'];
 const antigravityKeys = ['proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
 const capabilityKeys = ['readOnly', 'workspaceWrite', 'commands'];
@@ -54,7 +59,7 @@ const isObject = value => value && typeof value === 'object' && !Array.isArray(v
 const validFields = (value, keys) => isObject(value) && Object.keys(value).every(key => keys.includes(key));
 const safeString = (value, pattern) => typeof value === 'string' && pattern.test(value) && redact(value) === value;
 const validModel = (backend, value) => safeString(value, /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/)
-  && (backend !== 'gemini' || value.startsWith('gemini-'))
+  && (backend !== 'gemini' || /^gemini-[A-Za-z0-9]/.test(value))
   && (backend !== 'antigravity-claude' || /^claude-(?:sonnet|opus|haiku)-/.test(value));
 const basename = backend => executables[backend] + (process.platform === 'win32' ? '.exe' : '');
 
@@ -89,6 +94,23 @@ export function validateProviderConfig(providers = {}) {
       capabilities: Object.freeze({ readOnly: capabilities.readOnly !== false, workspaceWrite: capabilities.workspaceWrite === true,
         commands: capabilities.commands === true }) })];
   })));
+}
+
+// Resolve defaults from the selected worker and the verified caller. Explicit
+// writes must reach capability checking even if this worker is text-only.
+export function providerPermissions(input, config, allowWrite, previousMode) {
+  if (input.permissionMode === 'workspace-write' && textReplyOnly(input)) {
+    return { permissionMode: 'read-only', capability: 'text-only' };
+  }
+  const explicit = input.capability !== undefined && input.capability !== 'default';
+  const writeIntent = input.capability === 'workspace-write' ||
+    ['writes', 'writeScopes', 'commands'].some(key => Array.isArray(input[key]) && input[key].length > 0);
+  const textOnly = config?.strictTextOnly || input.backend === 'antigravity-claude';
+  const inherited = !explicit && !textOnly && allowWrite && config?.capabilities?.workspaceWrite;
+  const permissionMode = input.permissionMode ?? (writeIntent ? 'workspace-write' : previousMode ?? (inherited ? 'workspace-write' : 'read-only'));
+  const capability = explicit ? input.capability : permissionMode === 'workspace-write' ? 'workspace-write'
+    : textOnly ? 'text-only' : 'workspace-read';
+  return { permissionMode, capability };
 }
 
 export function normalizeProviderTask(input, workspaceRoot) {
@@ -338,7 +360,7 @@ export function checkAntigravityCatalog(providers, workspaceRoot) {
   });
 }
 
-export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsCache) {
+export function validateProviderAdmission(task, config, allowWrite) {
   const { backend, capability } = task;
   if (config?.enabled !== true) throw providerError('PROVIDER_NOT_CONFIGURED', `The ${backend} worker is not enabled in the local provider configuration.`);
   if ((usesAntigravity(backend) && task.acceptAntigravityUsage === false)
@@ -354,7 +376,15 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
   }
   if (task.commands.length && !config.capabilities.commands) throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'The local Claude worker has no command capability enabled.');
   const model = task.model ?? config.model ?? (backend === 'gemini' ? geminiDefault : null);
-  if (config.models && !config.models.includes(model)) throw providerError('PROVIDER_MODEL_UNAVAILABLE', 'Select a model allowed by this project’s Antigravity catalog.');
+  if (!forwardsTextModel(backend, config) && config.models && !config.models.includes(model)) {
+    throw providerError('PROVIDER_MODEL_UNAVAILABLE', 'Select a model allowed by this project’s Antigravity catalog.');
+  }
+  return model;
+}
+
+export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsCache) {
+  const { backend, capability } = task;
+  const model = validateProviderAdmission(task, config, allowWrite);
   const agy = usesAntigravity(backend);
   const { executable, env } = providerProcess(backend, config, workspaceRoot);
   const agent = agy ? geminiAgents[capability] : null;
@@ -378,13 +408,14 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
   }
   const tools = task.commands.length ? [...claudeTools[capability], 'Bash'] : claudeTools[capability];
   const scoped = task.commands.length || task.writes.length || task.writeScopes.length;
-  const settings = { disableAllHooks: !scoped, autoMemoryEnabled: false, permissions: {
+  const useHook = Boolean(scoped || task.hostWriteRules);
+  const settings = { disableAllHooks: !useHook, autoMemoryEnabled: false, permissions: {
     blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true, disableBypassPermissionsMode: 'disable',
     disableAutoMode: 'disable', deny: fileDenyRules
   } };
   const scope = { cwd: task.cwd, writes: task.writes, writeScopes: task.writeScopes, commands: task.commands };
-  if (scoped) {
-    env.AI_RULE_CLAUDE_SCOPE = JSON.stringify(scope);
+  if (useHook) {
+    env.AI_RULE_CLAUDE_SCOPE = JSON.stringify({ ...scope, hostWriteRules: task.hostWriteRules });
     settings.hooks = { PreToolUse: [{ matcher: 'Bash|Edit|Write', hooks: [{ type: 'command', command: process.execPath,
       args: [claudeScopeHook], onFailure: 'block', timeout: 5 }] }] };
   }

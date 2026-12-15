@@ -182,7 +182,7 @@ async function checkFilters(port) {
     await value('executor-filter','gemini','change'); await value('session-search','NeOn 交叉','input');
     assert.deepEqual(await evaluate(visible),['gemini-one']);
     geminiState='idle'; runtime.emit('change');
-    const end=Date.now()+5000;
+    const end=Date.now()+8500;
     while(Date.now()<end && (await evaluate(visible)).length) await delay(90);
     assert.deepEqual(await evaluate(visible),[]);
     assert.equal(await evaluate("document.getElementById('session-empty').hidden"),false);
@@ -366,11 +366,13 @@ async function exerciseTray() {
   fs.writeFileSync(path.join(state,'local-client.json'),JSON.stringify({schema:1,token:key,port,workspace_root:workspace,pool_config:pool}));
   assert.equal(readRuntimeToken(loadRuntimeConfig(runtimePath)),key);
   primary=launch(['--tray','--config',runtimePath]);primaryExit=once(primary,'exit');
-  await until('hidden panel login',()=>log.exchanges===1 && log.streams===1,35000);
+  await until('hidden panel login',()=>log.exchanges===1 && log.snapshots>=1,35000);
+  assert.equal(log.streams,0);
   const [initial]=windows();assert.ok(initial);firstHandle=initial[0];assert.equal(initial[1],0);
   if (mode4Only) {
     await checkFilters(port);
     assert.equal(log.mutations, 2);
+    assert.equal(log.streams,0);
     assert.equal(windows()[0][1], 0);
     console.log(JSON.stringify({ realWinFormsWebView: true, isolated: true, hidden: true, globalMode4Save: true, conversationMode4Save: true, commands: log.mutations }));
     return;
@@ -394,14 +396,17 @@ async function exerciseTray() {
   await again();await until('restore on a monitor after minimize',visibleOnMonitor);
   assert.deepEqual(windows('geometry')[0].slice(4),originalBounds);
   windows('close');await until('return to tray',()=>windows()[0]?.[1]===0);
+  const beforeExpiry = log.snapshots;
   clock+=13*3600000;runtime.emit('change');
-  await until('expired session renewed without reopening',()=>log.exchanges>=2 && log.streams>=2);
-  const oldStreams=log.streams, oldTickets=log.exchanges, before=ticks;
+  await until('expired session renewed without reopening',()=>log.exchanges>=2 && log.snapshots>beforeExpiry,85000);
+  assert.equal(log.streams,0);
+  const oldReads=log.snapshots, oldTickets=log.exchanges, before=ticks;
   await api.close();api=null;
   await delay(3600);
   assert.equal(windows()[0][0],firstHandle);
   await listen(port);
-  await until('same-window reconnection after outage',()=>log.exchanges>oldTickets && log.streams>oldStreams);
+  await until('same-window reconnection after outage',()=>log.exchanges>oldTickets && log.snapshots>oldReads,85000);
+  assert.equal(log.streams,0);
   assert.ok(ticks>before && windows().length===1 && windows()[0][0]===firstHandle);
   assert.equal(log.mutations, inspectBrowser ? 1 : 0);
   const activeApi = api;

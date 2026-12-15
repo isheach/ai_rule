@@ -139,19 +139,23 @@ function waitForStrictInit(start, task, launch, signal) {
     const child = start(launch.executable, launch.args, { cwd: task.cwd, env: launch.env, shell: false,
       windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let text = '', diagnostic = '', total = 0, ready = false, ended = false, closing = false, closed = false;
-    let failure, difference, reap;
+    let failure, difference, kill, reap;
     const stop = (code, cause) => {
       failure ??= code;
       difference ??= cause;
-      if (closing || closed) return;
-      closing = true;
-      // Opening the pipe permits the init frame. Only end it, with no payload.
-      child.stdin.end();
-      const kill = setTimeout(() => { if (!closed) child.kill(); }, 1200);
+      if (closed) return;
+      if (!closing) {
+        closing = true;
+        // EOF alone requests a zero-input exit. Keep the original overall deadline.
+        child.stdin.end();
+      }
+      if (!failure || kill) return;
+      kill = setTimeout(() => { if (!closed) child.kill(); }, 1200);
       kill.unref?.();
       reap = setTimeout(() => settle(failure ?? 'TIMEOUT'), 3200);
     };
     const parser = new ProviderStream(task, { ...launch, registeredToolsHash: registryHash }, {
+      verifyCatalog: true,
       onSession() {},
       onReady() { ready = true; stop(); },
       onScopeMismatch() { stop('INCOMPATIBLE'); }
@@ -175,6 +179,7 @@ function waitForStrictInit(start, task, launch, signal) {
       if (closed) return;
       closed = true;
       clearTimeout(deadline);
+      clearTimeout(kill);
       clearTimeout(reap);
       signal?.removeEventListener('abort', abort);
       if (code) reject(denied(code, difference ?? (!ready && code === 'INCOMPATIBLE' ? 'initialization' : undefined)));

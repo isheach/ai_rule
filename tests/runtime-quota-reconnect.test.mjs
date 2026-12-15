@@ -442,7 +442,8 @@ test('OpenCode Go reads ahead at the original expiry window and respects explici
   runtime.commit(next => { next.accounts[id] = account; });
   await runtime.quota.refresh(account);
   const first = runtime.snapshot().accounts[0];
-  f.advance(41999);
+  // A 22s local read deadline and a 5s scheduler tick fit before expiry.
+  f.advance(32999);
   await runtime.quota.refresh(account);
   assert.equal(calls, 1);
   f.advance(1);
@@ -456,7 +457,7 @@ test('OpenCode Go reads ahead at the original expiry window and respects explici
   assert.equal(runtime.quota.get(account, 1).read_status, 'unavailable');
   assert.equal(runtime.snapshot().accounts[0].quota_usage_cached, false);
   assert.equal(runtime.snapshot().accounts[0].quota_usage_at, first.quota_usage_at);
-  f.advance(18000);
+  f.advance(27000);
   assert.equal(runtime.quota.readyPool([account], account, 1), null);
   assert.equal(runtime.snapshot().accounts[0].quota_usage_cached, true);
   await Promise.resolve();

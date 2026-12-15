@@ -49,7 +49,9 @@ try {
     return runtime.call('provider', actor, { action, input: query });
   };
   let result;
-  if (input.action === 'run') {
+  if(input.action==='run'&&!input.backend&&!input.dsfId&&!input.sessionId&&!input.workBuddyContinuationKey){
+    result={status:'host_execution',backend:'current-chat',dispatched:false,model_call:false,task_created:false};
+  }else if (input.action === 'run') {
     if (input.backend !== undefined && input.backend !== 'DSH') fail('Use the pooled MCP to explicitly choose another backend.');
     const task = {
       prompt: input.prompt, cwd: input.cwd, idempotencyKey: input.idempotencyKey,
@@ -67,14 +69,16 @@ try {
       if (input.scheduleMode !== undefined || input.acceptAntigravityUsage !== undefined) fail('Use the managed runtime for per-task scheduling and Antigravity consent.');
       const reference = issueContext({ config }).context_ref;
       const context = resolveContext({ config, reference, inspectCaller: true });
-      const choice = service.paths.resolve(context.rootId, {}, context.childId);
-      result = await service.run(resolved.rootChatId, task, null, choice, authorizeDispatchCaller(choice, context));
+      const choice = service.paths.resolve(context.rootId, {backend:'dsh'}, context.childId);
+      result = await service.run(resolved.rootChatId, task, null, choice, authorizeDispatchCaller(choice, context), context);
     } else {
       for (const key of ['scheduleMode', 'acceptAntigravityUsage', 'title', 'dsfId', 'controllerEpoch',
         'model', 'reasoningEffort', 'settingsRef', 'newSession']) {
         if (input[key] !== undefined) task[key] = input[key];
       }
       if (input.imageAttachments !== undefined || input.acceptImageAttachments !== undefined) fail('Use the dedicated MCP image route for explicitly approved images.');
+      if(input.backend&&input.scheduleMode!==undefined)task.calendarRequested=true;
+      else if(input.backend)task.requestedBackend='dsh';
       result = await runtime.call('submit', actor, task);
       const deadline = Date.now() + task.timeoutMs + 5000;
       while (!result.replayed && (LIVE.has(result.status) || PENDING.has(result.status)) && Date.now() < deadline) {
@@ -97,6 +101,15 @@ try {
   const receipt = result.receipt ?? null;
   process.stdout.write(JSON.stringify({
     task_id: result.task_id, status: result.status, backend: result.backend,
+    ...(result.next_action ? { next_action: result.next_action, attempt_number: result.attempt_number, max_attempts: result.max_attempts } : {}),
+    ...(result.counts_toward_attempt_limit === false ? { counts_toward_attempt_limit:false, failure_origin:result.failure_origin,
+      dispatch_number:result.dispatch_number, executor_failures:result.executor_failures } : {}),
+    ...(result.image_projection ? { image_projection: result.image_projection } : {}),
+    ...(result.quota_wait ? { quota_wait: result.quota_wait } : {}),
+    ...(result.quota_recovery ? { quota_recovery: result.quota_recovery } : {}),
+    ...(result.history_projection ? { history_projection:result.history_projection } : {}),
+    ...(result.upstream_outcome ? { upstream_outcome:result.upstream_outcome,automatic_replay:false } : {}),
+    ...(result.error_code ? { error_code: result.error_code } : {}),
     ...(result.dsf_id ? { dsf_id: result.dsf_id, controller_epoch: result.controller_epoch,
       admitted_controller_epoch: result.admitted_controller_epoch } : {}),
     ...(result.dispatch_caller ? { dispatch_caller: result.dispatch_caller } : {}),
@@ -106,7 +119,7 @@ try {
     ...(['status', 'set-schedule'].includes(input.action) ? { schedule: result.schedule } : {})
   }) + '\n');
   await service?.close();
-  process.exitCode = input.action === 'run' && result.status !== 'completed' ? 2 : 0;
+  process.exitCode = input.action === 'run' && (result.status !== 'completed' || result.next_action === 'executor_requested_help') ? 2 : 0;
 } catch (error) {
   try { await service?.close(); } catch {}
   console.error(JSON.stringify({ error: redact(error.message), ...(error.code ? { error_code: error.code } : {}) }));

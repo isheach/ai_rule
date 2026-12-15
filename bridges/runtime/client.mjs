@@ -39,9 +39,17 @@ export class RuntimeClient {
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ method, identity, args }), signal });
     let payload;
-    try { payload = await response.json(); } catch { throw Error('The local runtime returned an invalid answer.'); }
-    if (!response.ok) throw new RuntimeError(payload.error?.code ?? 'RUNTIME_UNAVAILABLE',
-      payload.error?.message ?? 'The local runtime rejected this request.', response.status);
+    try { payload = await response.json(); } catch {
+      signal.throwIfAborted();
+      throw Error('The local runtime returned an invalid answer.');
+    }
+    if (!response.ok) {
+      const error = new RuntimeError(payload.error?.code ?? 'RUNTIME_UNAVAILABLE',
+        payload.error?.message ?? 'The local runtime rejected this request.', response.status);
+      if (payload.error?.admission_state === 'not_accepted') error.admission_state = 'not_accepted';
+      else if (response.status >= 500) error.admission_state = 'unknown';
+      throw error;
+    }
     return payload;
   }
 
@@ -68,9 +76,26 @@ export class RuntimeClient {
     return ready;
   }
 
+  async probeForCall(deadline = performance.now() + 8000) {
+    // A busy daemon may be persisting a checkpoint when another chat asks
+    // for a receipt. Only repeat this idempotent ping, never the RPC itself.
+    for (const ceiling of [1500, 6500]) {
+      this.signal?.throwIfAborted();
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) break;
+      try { return await this.ping(Math.min(ceiling, remaining)); }
+      catch (error) {
+        this.signal?.throwIfAborted();
+        if (error.name !== 'TimeoutError') throw error;
+      }
+    }
+    throw new RuntimeError('RUNTIME_PROBE_TIMEOUT',
+      'Local DSH readiness check timed out. This call was not sent. Check the original task by ID before taking further action.', 503);
+  }
+
   async start() {
     let last;
-    try { return await this.ping(); }
+    try { return await this.probeForCall(); }
     catch (error) {
       this.signal?.throwIfAborted();
       if (!startingError(error)) throw error;
@@ -84,7 +109,7 @@ export class RuntimeClient {
     const deadline = performance.now() + 8000;
     while (performance.now() < deadline) {
       try {
-        return await this.ping(Math.max(1, Math.min(1500, Math.ceil(deadline - performance.now()))));
+        return await this.probeForCall(deadline);
       } catch (error) {
         this.signal?.throwIfAborted();
         if (!startingError(error)) throw error;

@@ -1,7 +1,7 @@
-<!-- ai-rule-managed: 2026-12-02.dispatch-paths-r1 -->
+<!-- ai-rule-managed: 2026-12-12.executor-handoff -->
 # DSH 派发与日程
 
-DSH 是全新会话一般任务的默认执行层，由 GPT-6.2 Sol Max 协调，OpenCode Go DSF 执行。到 Astra 或 Sol 为止的任务直接由该层完成。明确 Astra 直派 DSH 时使用具有已验证上下文的根池。WorkBuddy DSF 用于明确选择或既有模式 2 的合格峰时交接。 [路径字段与示例](dispatch-paths.md)
+普通任务由本对话执行。用户点名 OpenCode Go DSF 后可直接使用 DSH。到 Astra 或 Sol 为止的任务直接由该层完成。明确 Astra 直派 DSH 时使用具有已验证上下文的根池。WorkBuddy DSF 用于明确选择或既有模式 2 的合格峰时交接。 [路径字段与示例](dispatch-paths.md)
 
 ## 选择入口
 
@@ -33,7 +33,7 @@ DSH 是全新会话一般任务的默认执行层，由 GPT-6.2 Sol Max 协调�
 ## 任务参数和恢复
 
 - 传 `prompt`、已批准的绝对 `cwd`、稳定的 `idempotencyKey`、适用的 `permissionMode` 和任务预算 `timeoutMs`。普通 DSH `timeoutMs` 省略时为 900000，上限 3600000。任务需要更长总时间时可由 Sol 规划有界阶段。
-- 普通 DSH 的默认预设为 `workspace-write`。已配置的 `--read-only`、根池 `allow_write: false` 和任务 `permissionMode: "read-only"` 按所选入口生效。根池或 ACP 组合入口收到 `writes`、`writeScopes`、`commands` 时，把它们带入实际 DSH 任务书。在兼容的 WorkBuddy 与 HY4 交接中使用结构化范围。根池的显式 `workspace-write` 能力需要 `authorizationNote`，可引用已有授权。DSH 按 cwd、原生权限预设、任务书和宿主边界执行。任务若要求桥逐文件或命令强制校验，报告 DSH 入口的能力限制。
+- 普通 DSH 的默认预设为 `workspace-write`。已配置的 `--read-only`、根池 `allow_write: false` 和任务 `permissionMode: "read-only"` 按所选入口生效。根池或 ACP 组合入口收到 `writes`、`writeScopes`、`commands` 时，把它们带入实际 DSH 任务书。在兼容的 WorkBuddy 与 HY4 交接中使用结构化范围。根池和 API Sol 收到非空文件、目录或命令范围且未指定能力时，自动按 `workspace-write` 核对宿主授权。显式只读限制优先。`authorizationNote` 只作可选备注。续跑已有只读 DSF 时，省略权限沿用原限制。DSH 按 cwd、原生权限预设、任务书和宿主边界执行。任务若要求桥逐文件或命令强制校验，报告 DSH 入口的能力限制。
 - 新任务由 DSH 生成会话 ID。继续 DSH 会话时使用原回执的 `session_id` 作为 `sessionId`，同 cwd、实例或根池 worker，使用新任务键。原实例仍占用时等待所有者。根池按原会话把请求路由到对应 worker。
 - 失联后先找所属根或实例的原回执、锁和进程。传统接口的查询以 task ID 为准。不同实例或非所有者连接不能接管子进程。复制 runtime、拿其他实例的 ID 或清锁重跑会破坏任务归属。
 
@@ -52,7 +52,7 @@ DSH 是全新会话一般任务的默认执行层，由 GPT-6.2 Sol Max 协调�
 
 - “关闭峰谷”选择 1，“开启峰谷”或“按原峰谷”选择 3。旧布尔选项 `false` 和 `true` 对应 1 和 3。每次只传当前 schema 支持的一种参数。
 - 根池用 `set_pool_schedule` 持久化已验证根的 `scheduleMode`，用 `get_pool_status` 查有效状态。API 路径用 `set_sol_schedule` 与 `get_sol_schedule` 操作所配根池。传统根池将更新应用于同根的运行中 DSH。常驻运行时按已受理时的日程完成原任务。
-- 模式 4 只在中央运行时和已配置的严格文本 Gemini 入口可用时可选。普通 `backend:"DSH"` 和省略后端的请求均按日历调度。峰时用 `capability:"text-only"`、`permissionMode:"read-only"`，不带文件、命令、写权限或图片。获准的 Sol 按现有用量委托和内容外发权限传 `acceptAntigravityUsage:true`。受保护 Sol 保留原 API 计费授权。工具工作按合格谷时提交。
+- 模式 4 只在中央运行时和已配置的严格文本 Gemini 入口可用时可选。明确授权使用调度模式的新任务才按日历调度。点名 OpenCode Go DSF 时传 `model:"deepseek-v4.1-flash"`，峰时受阻会直接报告。峰时自动派给 Gemini 的任务须为 `text-only`，只传获准的文字。纯文本请求继承的项目写权限自动收窄为 `read-only`。文件、命令和图片请求不能转为峰时文本任务。获准的协调者 按现有用量委托和内容外发权限传 `acceptAntigravityUsage:true`。受保护 Sol 保留原 API 计费授权。工具工作按合格谷时提交。
 - D 控制台的会话行点「峰谷」选模式 4 后「保存」。顶栏「全局峰谷」为继承全局的会话设默认。若旧 MCP 尚未加载新枚举，可用控制台，或从当前聊天的登记配置运行 `bridges/pool/exec.mjs --config <配置路径>`，从标准输入传 `{"action":"set-schedule","scheduleMode":4}`，用 `{"action":"status"}` 读回。
 - 传统入口把选择保存在会话，提交传 `scheduleMode`，用 `set_dsh_task_schedule` 和原 `taskId` 更新该会话仍在运行的任务。用 `get_dsh_schedule_status` 查看活动或预览指定模式。旧提交参数是 `scheduleEnabled`，更新参数是 `enabled`。
 - 独立 ACP 组合入口的 DSH 派发要求显式配置日历，使用原峰谷准入。独立传统 DSH 服务按已加载工具执行，其本身没有 HY4 适配器。

@@ -90,7 +90,7 @@ test('explicitly authorized write acceptance passes in workspace-write and prese
     envelope('accept_write_3', { name: FINISH_TOOL, args: { report: 'Accepted from the host receipt.' } })
   ]);
 
-  const receipt = await dispatchLayeredTask({
+  const receipt = await dispatchLayeredTask({ backend:'Terra',
     source: 'api',
     purpose: 'acceptance',
     prompt: 'Accept the completed local work.',
@@ -136,7 +136,7 @@ test('explicitly authorized read computer_operation is not judged by its default
     envelope('read_check_3', { name: FINISH_TOOL, args: { report: 'The read-only check passed.' } })
   ]);
 
-  const receipt = await dispatchLayeredTask({
+  const receipt = await dispatchLayeredTask({ backend:'Terra',
     source: 'api',
     purpose: 'computer_operation',
     prompt: 'Check the computer state without changing it.',
@@ -169,7 +169,7 @@ test('an explicitly write-declared acceptance is blocked before the factory with
   let factoryCalls = 0;
   let hostRuns = 0;
 
-  await assert.rejects(dispatchLayeredTask({
+  await assert.rejects(dispatchLayeredTask({ backend:'Terra',
     source: 'api',
     purpose: 'acceptance',
     prompt: 'Accept the completed local work.'
@@ -216,7 +216,7 @@ test('a receipt effect different from the authorized effect is rejected even whe
   ];
 
   for (const entry of cases) {
-    const plan = resolveDispatch({ source: 'api', purpose: entry.purpose });
+    const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: entry.purpose });
     await assert.rejects(runApiTerraTask({
       plan,
       prompt: 'Use the selected host capability.',
@@ -247,7 +247,7 @@ test('a receipt effect different from the authorized effect is rejected even whe
 });
 
 test('the authorized snapshot is taken before the factory and cannot be relaxed by it', async () => {
-  const plan = resolveDispatch({ source: 'api', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: 'acceptance' });
 
   await assert.rejects(runApiTerraTask({
     plan,
@@ -279,7 +279,7 @@ test('the authorized snapshot is taken before the factory and cannot be relaxed 
 });
 
 test('a missing local receipt is still rejected after an authorized action', async () => {
-  const plan = resolveDispatch({ source: 'api', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: 'acceptance' });
 
   await assert.rejects(runApiTerraTask({
     plan,

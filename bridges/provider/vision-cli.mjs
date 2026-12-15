@@ -10,6 +10,7 @@ import { once } from 'node:events';
 import { loadPoolConfig } from '../pool/service.mjs';
 import { loadSolConfig } from '../sol/config.mjs';
 import { issueContext } from '../pool/context.mjs';
+import { isGeminiGeneration, validateImageRequest } from './image-admission.mjs';
 
 const abort=()=>{throw Error('invalid');};
 async function run() {
@@ -23,21 +24,22 @@ async function run() {
     for await (const chunk of process.stdin) {s+=chunk;if(Buffer.byteLength(s)>128000)abort();}
     const args=JSON.parse(s.replace(/^\uFEFF/,''));
     if(!args||Array.isArray(args)||typeof args!=='object'||Object.hasOwn(args,'context'))abort();
-    if(['start','run'].includes(action) && (!Array.isArray(args.imageAttachments)||!args.imageAttachments.length))abort();
+    if(['start','run'].includes(action) && !validateImageRequest(args))abort();
     return args;
   })();
   req.context=issueContext({config:cfg,purpose:pool?'dsh-root-pool':'sol-coordinator'}).context_ref;
   const name=action==='status'?'get_image_review_status':action+(pool?'_pool_task':'_sol_coordination');
   const server=fileURLToPath(new URL('../'+entry+'/server.mjs',import.meta.url));
-  // This helper cannot grant write permission and never falls back to a text worker.
-  const child=spawn(process.execPath,[server,'--config',filename,...(pool?['--read-only']:[])],{windowsHide:true,stdio:['pipe','pipe','ignore']});
+  // Only a dedicated image-generation request uses the inherited workspace grant.
+  const render=pool && ['start','run'].includes(action) && isGeminiGeneration(req);
+  const child=spawn(process.execPath,[server,'--config',filename,...(pool&&!render?['--read-only']:[])],{windowsHide:true,stdio:['pipe','pipe','ignore']});
   const closed=once(child,'close').catch(()=>{});child.stdin.on('error',()=>{});
   let pending,seq=0;
   const lines=createInterface({input:child.stdout});
   lines.on('line',line=>{try{const v=JSON.parse(line);if(pending?.id===v.id)pending.done(v.result);}catch{}});
   const rpc=(method,params)=>new Promise((resolve,reject)=>{
     const id=++seq;
-    const timer=setTimeout(()=>reject(Error()),method==='initialize'?14000:180000);
+    const timer=setTimeout(()=>reject(Error()),method==='initialize'?14000:action==='run'?630000:180000);
     pending={id,done:value=>{clearTimeout(timer);resolve(value);}};
     child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
   });

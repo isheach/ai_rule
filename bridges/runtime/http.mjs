@@ -1,7 +1,10 @@
 import http from 'node:http';
+import { QUOTA_HOLD_MS } from './quota.mjs';
 import fs from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { RuntimeError } from './store.mjs';
+import { ExecutionPermissionError } from '../execution-permissions.mjs';
+import { DispatchPolicyError } from '../dispatch/policy.mjs';
 import { openAntigravityWindow } from './antigravity-window.mjs';
 import { ROUTE } from '../dsh/core.mjs';
 
@@ -18,6 +21,7 @@ const files = new Map([['/', ['index.html', 'text/html; charset=utf-8']], ['/ind
 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length &&
   /^[A-Za-z0-9_-]+$/.test(a) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+import {localExecution} from '../dispatch/policy.mjs';
 const browserError = (code, message, status) => new RuntimeError(code, message, status);
 
 async function readJson(req, limit) {
@@ -36,7 +40,9 @@ async function readJson(req, limit) {
   catch { throw browserError('MALFORMED_JSON', 'Send valid JSON.', 400); }
 }
 
+import {roles} from '../studio/evidence.mjs';
 function reply(res, status, value, type = 'application/json; charset=utf-8', headers = {}) {
+  if(status===200&&value?.task_id&&res.deliveryHook)value=res.deliveryHook(value);
   res.writeHead(status, { ...safeHeaders, 'content-type': type, ...headers });
   res.end(type.startsWith('application/json') && !Buffer.isBuffer(value) ? JSON.stringify(value) : value);
 }
@@ -118,14 +124,16 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     const auth = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/);
     const entry = auth && proxies.get(auth[1]);
     if (!entry || req.headers.origin || req.headers.cookie) throw browserError('INFERENCE_DENIED', 'Inference capability is unavailable.', 403);
-    const body = await readJson(req, 4 * 1024 * 1024);
+    // Old tool results can expand above the text limit before projection.
+    // The broker still applies its original byte limit to the projected request.
+    const body = await readJson(req, 24 * 1024 * 1024);
     if (!body || typeof body !== 'object' || Array.isArray(body) || body.model !== ROUTE.model || !Array.isArray(body.messages)
       || 'previous_response_id' in body || 'api_key' in body || 'base_url' in body) throw browserError('MODEL_DENIED', 'The worker requested an unsupported model or protocol.', 400);
     if (body.stream === true) body.stream_options = { ...body.stream_options, include_usage: true };
     const disconnected = new AbortController();
     const onClose = () => disconnected.abort();
     res.once('close', onClose);
-    const signal = AbortSignal.any([disconnected.signal, entry.control.abort.signal, AbortSignal.timeout(930000)]);
+    const signal = AbortSignal.any([disconnected.signal, entry.control.abort.signal, AbortSignal.timeout(930000 + QUOTA_HOLD_MS)]);
     if (res.destroyed) disconnected.abort();
     const streamHeaders = { ...safeHeaders, 'content-type': 'text/event-stream; charset=utf-8' };
     // The worker can keep its HTTP connection alive while the credential broker validates the full reply.
@@ -143,6 +151,10 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
       if (!result.ok || result.status !== 200 || typeof result.body !== 'string' || (res.headersSent && !streaming)) {
         const status = [400, 401, 403, 409, 429, 502, 503, 504].includes(result.status) ? result.status : 502;
         const messages = {
+          DSH_IMAGE_REVIEW_REQUIRED: '此 DSF 执行通道只接收文字。请将原图交给指定的看图通道，再把审阅结论交给 DSF。',
+          BROKER_POLICY_DENIED: '本机 Broker 拒绝请求，未发往上游。请检查原任务的请求格式和本机策略。',
+          BROKER_INPUT_LIMIT: '本机 Broker 拒绝过大的请求，未发往上游。',
+          BROKER_PROTOCOL: '本机 Broker 协议不匹配，未发往上游。',
           OPENCODE_GO_QUOTA_UNVERIFIED: '无法核实实时额度，本次推理未发送。',
           OPENCODE_GO_QUOTA_INVALID_KEY: 'OpenCode Go 拒绝了额度查询的密钥。',
           OPENCODE_GO_QUOTA_NO_ENTITLEMENT: '当前凭据无权查询 OpenCode Go 额度。',
@@ -175,6 +187,20 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     const body = await readJson(req, 256000);
     const { method, identity, args } = body ?? {};
     const caller = () => scoped ? verifyAdmission(identity, identity?.source) : identity;
+    if(method==='studio'){
+      if(!scoped||!runtime.studio)throw browserError('STUDIO_NOT_CONFIGURED','This entry needs the central workspace host.',409);
+      return reply(res,200,await runtime.studio.call(verifyAdmission(identity,'subscription'),args.action,args.input));
+    }
+    if(['image','submit','provider','get','wait','cancel','sol'].includes(method)&&identity?.scope){
+      const input=args?.input??args??{};
+      if(input.role!==undefined&&!Object.hasOwn(roles,input.role))throw browserError('ROLE_INVALID','Select a known task role.',400);
+      const assignment={...input};
+      delete input.role;delete input.parentId;
+      if(runtime.ledger)res.deliveryHook=value=>{
+        try{return runtime.ledger.record(identity.scope,assignment,value);}
+        catch{return {...value,delivery_error:'DELIVERY_LEDGER_UNAVAILABLE'};}
+      };
+    }
     if (method==='image') {
       if (!scoped || !runtime.images) throw browserError('PROVIDER_IMAGE_PROFILE_UNVERIFIED','The dedicated image host is not ready. No image was opened.',409);
       const result=await runtime.images.call(caller(),args.action,args.input);
@@ -213,7 +239,17 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     if (method === 'getSolMode') return reply(res, 200, await runtime.getSolMode(verifyAdmission(identity, identity?.source)));
     if (method === 'setSolMode') return reply(res, 200, await runtime.setSolMode(verifyAdmission(identity, identity?.source), args.mode));
     if (method === 'setSchedule') return reply(res, 200, await runtime.setSchedule(caller(), args.mode));
-    if (method === 'submit') return reply(res, 200, runtime.submit(verifyAdmission(identity, 'subscription'), args));
+    if (method === 'preflight') return reply(res, 200, runtime.preflight(verifyAdmission(identity, 'subscription'), args));
+    if (method === 'submit') {
+      const actor=verifyAdmission(identity,'subscription');
+      const scheduled=args.calendarRequested===true&&[1,2,3,4].includes(args.scheduleMode);
+      delete args.calendarRequested;
+      if(!scheduled&&!args.requestedBackend && !args.dsfId && !args.sessionId){
+        const route=runtime.taskRoute(actor,{idempotencyKey:args.idempotencyKey});
+        if(route.source!=='receipt')return reply(res,200,localExecution());
+      }
+      return reply(res,200,runtime.submit(actor,args));
+    }
     if (method === 'provider') {
       const stopped = new AbortController();
       res.once('close', () => stopped.abort());
@@ -289,10 +325,14 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     void serve(req, res).catch(error => {
       if (res.headersSent || res.destroyed) { if (!res.destroyed) res.end(); return; }
       const safe = error instanceof RuntimeError;
-      const structured = typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_|DISPATCH_PATH_|PROVIDER_|WORKSPACE_|CODEX_PROJECT_)[A-Z0-9_]+$/.test(error.code);
+      const policy = error instanceof ExecutionPermissionError || error instanceof DispatchPolicyError;
+      const structured = policy || error?.code === 'EXECUTOR_INTERVENTION_REQUIRED'
+        || typeof error?.code === 'string' && /^(?:DSH_|HY4_|WORKBUDDY_|DISPATCH_PATH_|PROVIDER_|WORKSPACE_|CODEX_PROJECT_)[A-Z0-9_]+$/.test(error.code);
+      const rejected = policy || structured && error?.admission_state === 'not_accepted';
       reply(res, safe ? error.status : structured ? 409 : 500, { error: {
         code: safe || structured ? error.code : 'RUNTIME_REQUEST_FAILED',
-        message: safe || error?.admission_state === 'not_accepted' && structured ? error.message
+        ...(rejected ? { admission_state: 'not_accepted' } : {}),
+        message: safe || rejected ? error.message
           : structured ? 'The executor could not accept this request.' : 'The local runtime could not complete this request.'
       } });
     });

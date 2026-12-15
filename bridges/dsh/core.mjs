@@ -107,11 +107,20 @@ export function discoverDsh(explicitEntry) {
   }
   throw Error('DSH not found. Install it separately or pass --dsh-entry <installed CLI .js/.mjs>. Existing profiles are not changed.');
 }
-function probe(cli, args) {
-  const result = spawnSync(cli.command, [...cli.prefix, ...args], {
+function probe(cli, args, stage) {
+  const run = () => spawnSync(cli.command, [...cli.prefix, ...args], {
     env: cli.env ?? executorEnvironment(), encoding: 'utf8', shell: false, windowsHide: true, timeout: 20000, maxBuffer: 8 * 1024 * 1024
   });
-  if (result.error || result.status !== 0) throw Error(`DSH probe failed: ${redact(result.error?.message || result.stderr || 'nonzero exit').slice(0, 2000)}`);
+  // Only retry the read-only environment probe, never the agent command.
+  let result = run();
+  // Windows can terminate a CLI at startup without an errno in stderr.
+  // Handle this only for --help. Successful but incompatible help is still
+  // checked below, and no task or configuration command is replayed here.
+  const helpExited = stage === 'headless_help' && !result.error && result.status !== 0 &&
+    !/\b(?:EACCES|EPERM|access denied|permission denied)\b/i.test(result.stderr ?? '');
+  if (helpExited || ['EBUSY','EAGAIN','ETIMEDOUT','EMFILE','ENFILE'].includes(result.error?.code) ||
+      (result.status !== 0 && /\b(?:EBUSY|EAGAIN|ETIMEDOUT|EMFILE|ENFILE)\b/.test(result.stderr ?? ''))) result = run();
+  if (result.error || result.status !== 0) throw Object.assign(Error(`DSH ${stage} probe failed: ${redact(result.error?.message || result.stderr || 'nonzero exit').slice(0, 2000)}`), { preflightStage: stage });
   return result.stdout;
 }
 export function configuredRoute(text) {
@@ -122,14 +131,17 @@ export function configuredRoute(text) {
   return { provider: get('provider'), model: get('model'), reasoningEffort: get('reasoningEffort') };
 }
 export function preflight(cli) {
-  const version = probe(cli, ['--version']).trim();
-  const help = probe(cli, ['--profile', 'headless', '--help']);
+  const version = probe(cli, ['--version'], 'version').trim();
+  const help = probe(cli, ['--profile', 'headless', '--help'], 'headless_help');
   for (const flag of ['--json', '--permission-mode', '--approval-policy']) {
-    if (!help.includes(flag)) throw Error(`Installed DSH does not advertise ${flag}; no automatic upgrade is performed.`);
+    if (!help.includes(flag)) throw Object.assign(Error(`Installed DSH does not advertise ${flag}.`), { preflightStage: 'headless_flags' });
   }
   const expected = cli.route ?? ROUTE;
-  const route = configuredRoute(probe(cli, ['--profile', 'headless', '--dump-config']));
-  for (const key of Object.keys(expected)) if (route[key] !== expected[key]) throw Error(`Headless ${key} mismatch: expected ${expected[key]}, got ${route[key] || '(absent)'}.`);
+  const config = probe(cli, ['--profile', 'headless', '--dump-config'], 'dump_config');
+  let route;
+  try { route = configuredRoute(config); }
+  catch (error) { throw Object.assign(error, { preflightStage: 'configured_route' }); }
+  for (const key of Object.keys(expected)) if (route[key] !== expected[key]) throw Object.assign(Error(`Headless ${key} mismatch: expected ${expected[key]}, got ${route[key] || '(absent)'}.`), { preflightStage: 'configured_route' });
   return { version, configured_route: route, actual_provider_attestation: 'not_available', billing_verification: 'not_available' };
 }
 export function validateTask(input, allowWrite = true) {
@@ -508,7 +520,7 @@ export class TaskManager {
       try { verified = this.check(this.cli); }
       catch (error) {
         if (error instanceof PreAdmissionRejection) throw error;
-        throw new PreAdmissionRejection(AdmissionCode.PREFLIGHT_FAILED, error.message, { details: { stage: 'preflight' } });
+        throw new PreAdmissionRejection(AdmissionCode.PREFLIGHT_FAILED, error.message, { details: { stage: error.preflightStage ?? 'preflight' } });
       }
       const id = crypto.randomUUID();
       const dir = path.join(this.runtime, id);

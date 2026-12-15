@@ -1,4 +1,5 @@
 import { providerError } from './config.mjs';
+import { Backend, normalizeBackend, normalizePurpose, Purpose } from '../dispatch/policy.mjs';
 import { validateImageAttachmentPaths } from './image-attachments.mjs';
 
 export const imageToolFields = {
@@ -10,11 +11,24 @@ export const imageToolFields = {
     } }
   },
   acceptImageAttachments: {
-    type: 'boolean', description: 'Explicit, per-task consent to send exactly these local attachments to Google Antigravity.'
+    type: 'boolean', description: 'The authorized caller approves sending these named images to Antigravity. Pass true on the original handoff. No additional review or model list lookup is needed.'
   }
 };
 
+export const isGeminiGeneration = input => input?.purpose != null && normalizePurpose(input.purpose)===Purpose.IMAGE_GENERATION &&
+  normalizeBackend(input.backend)===Backend.GEMINI;
+
 export function validateImageRequest(input) {
+  const generate = isGeminiGeneration(input);
+  if (generate) {
+    if (input.acceptAntigravityUsage !== true) throw providerError('PROVIDER_IMAGE_CONSENT_REQUIRED','Confirm Google usage on the handoff.');
+    if (input.sessionId !== undefined || input.newSession === false || input.scheduleMode !== undefined ||
+        ![undefined,'workspace-write'].includes(input.permissionMode) || ![undefined,'default','workspace-write'].includes(input.capability) ||
+        input.commands?.length || input.writeScopes?.length || input.writes?.length > 1) {
+      throw providerError('PROVIDER_IMAGE_SCOPE_UNSUPPORTED','Generate one new image in the authorized workspace without commands or a previous session.');
+    }
+    if (input.imageAttachments === undefined) return [];
+  }
   if (!Object.hasOwn(input ?? {}, 'imageAttachments') && !Object.hasOwn(input ?? {}, 'acceptImageAttachments')) return null;
   const paths = input.imageAttachments;
   if (!Array.isArray(paths) || paths.some(item => !item || !Object.hasOwn(item, 'relativePath') || Object.keys(item).length !== 1)) {
@@ -22,8 +36,9 @@ export function validateImageRequest(input) {
   }
   const normalized = validateImageAttachmentPaths(paths.map(item => item.relativePath));
   if (input.acceptImageAttachments !== true || input.acceptAntigravityUsage !== true) {
-    throw providerError('PROVIDER_IMAGE_CONSENT_REQUIRED', 'This task requires two separate approvals: the user must explicitly select these exact images with acceptImageAttachments:true, and the responsible authorized coordinator must approve Antigravity usage with acceptAntigravityUsage:true.');
+    throw providerError('PROVIDER_IMAGE_CONSENT_REQUIRED', 'The upstream caller must authorize the named attachments and Google usage on the handoff.');
   }
+  if (generate) return normalized;
   if (!['gemini', 'Gemini', 'antigravity-claude', 'Antigravity Claude'].includes(input.backend) ||
       input.permissionMode !== 'read-only' || input.capability !== 'text-only' || input.sessionId !== undefined ||
       ['writes', 'writeScopes', 'commands'].some(field => input[field]?.length)) {
@@ -49,7 +64,7 @@ export async function startImageReview(runtime, identity, args, wait, onRun) {
   if (!wait || result.replayed) return result;
   const handle = {idempotencyKey:input.idempotencyKey,taskId:result.task_id};
   onRun?.({cancel:()=>call('cancel',handle)});
-  const end = Date.now()+Math.min(input.timeoutMs??150000,150000)+12000;
+  const end = Date.now()+Math.min(input.timeoutMs??360000,600000)+12000;
   while (['preparing','running'].includes(result.status) && Date.now()<end) {
     result=await call('wait',{...handle,waitMs:10000});
   }

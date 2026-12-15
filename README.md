@@ -1,20 +1,6 @@
 # ai_rule
 
-全新 Codex 会话的一般任务默认走 Astra → 订阅 GPT-6.2 Sol Max → DSH/OpenCode Go DSF。可单独选择从哪里进入、在哪一层结束以及由谁派发执行者。“这次 Astra → Sol，到 Sol 为止”由 Sol 自己完成和验收，路径内只有 Astra 和 Sol。DSF、Gemini 或 Claude 可由 Astra 直接派发，也可由 Sol 派发和验收。规则见 [AGENTS.md](AGENTS.md) · [multi-agent-dispatch Skill](skills/multi-agent-dispatch/SKILL.md)。
-
-| 会话设置 | 全新会话默认 | 可选项 |
-|---|---|---|
-| 入口 `entryStructure` | `astra` | `astra`、`sol` |
-| 截止层 `stopAt` | `executor` | `astra`、`sol`、`executor` |
-| 执行者派发方 `dispatchVia` | `sol` | `sol`、`entry` |
-| 允许代理 `allowedAgents` | 全部 | 按任务需要限制下游代理 |
-| Sol 协调来源 | Codex 订阅 | 订阅、受保护 OpenAI Responses API |
-| 一般任务后端 `backend` | DSH/OpenCode Go DSF | DSH、WorkBuddy DSF、Gemini、Claude，以及原有订阅 A 与 HY4 入口 |
-| DSH 峰谷 | 1 无峰谷 | 1 无峰谷、2 峰时 WorkBuddy DSF、3 原峰谷、4 峰时 Gemini 谷时 DSF |
-
-“本会话以后到 Sol 为止”适用于后续新任务。“仅本次”使用单项覆盖。已受理任务沿用原路径、所有者、后端和回执。配置 Gemini 或 Claude 后，可以明确指定各自的官方 CLI。模式 4 在中央 DSH 的实际峰段接收已授权的 Gemini 纯文本任务，在谷时沿用 DSF 门禁。使用模式 4 需要峰谷日历和严格文本 Gemini 配置。 [会话指令](docs/session-modes.md) · [字段、MCP 和 CLI 示例](skills/multi-agent-dispatch/references/dispatch-paths.md)
-
-路径允许时，主机操作/验收、写作、绘图及图像生成与识别交 GPT-6.1 Terra Max，使用与 Sol 相同的已选来源。Sol 仅在路径允许时调 Terra 或 GPT-6 Luna Max 协作。订阅 Sol 到达截止层后使用宿主实际授权的工具。API Sol 到达截止层时只接受明确的只读文本任务。API 仅在明确选择和授权后使用。
+普通任务由当前 Codex 对话自行执行。只有用户明确要求协作时才使用 DSH。单次点名直达所选后端和档位，旧日程、账号和模型名不会自行触发转交。 [使用与升级](docs/bridge.md) · [本机规则](AGENTS.md) · [操作参考](skills/multi-agent-dispatch/SKILL.md)
 
 ## 常驻运行时和控制台
 
@@ -65,7 +51,7 @@ Sol、Terra 与 Luna API 共用同一 Windows 项目、broker 和每小时配额
 | 模式 3 中明确授权的 DSH → HY4 预准入回退 | [HY4 回退](docs/hy4-fallback.md) |
 | Terra 专家任务（主机操作/验收、写作、绘图/图像） | [Terra 受保护入口](docs/terra-api.md) |
 
-只部署 DSH 的电脑可以使用默认订阅 Sol → DSH、A、终止于 Sol 及所配日历的 DSH 时段。WorkBuddy 的注册检查在这类电脑上可以是 `false`。Gemini 和 Claude 分别按所需入口部署。项目入口的模板使用只读示例。已经批准读写或命令的研究项目按实际授权设置一次，同一项目的后续论文、数据、脚本与任务直接随派单更换。 [项目权限设置](docs/workbuddy-project-entry.md#项目配置)
+只部署 DSH 的电脑按用户明确选择使用已安装入口。WorkBuddy 的注册检查在这类电脑上可以是 `false`。Gemini 和 Claude 分别按所需入口部署。项目入口的模板使用只读示例。已经批准读写或命令的研究项目按实际授权设置一次，同一项目的后续论文、数据、脚本与任务直接随派单更换。 [项目权限设置](docs/workbuddy-project-entry.md#项目配置)
 
 ## 更新规则与回滚
 
@@ -85,6 +71,6 @@ $manage = Join-Path $sourceRoot 'scripts\manage.mjs'
 
 无入口选项时，预览只列当前有效的全局 AGENTS 和 `~/.agents/skills/multi-agent-dispatch` 中的 Skill 及其引用。非空 `AGENTS.override.md` 是合并目标。验证时应看到 `rules_current: true`，表示这些文件与当前源码相符。若需更新某个 MCP 注册，按对应入口文档预览并应用。Git 同步的内容在各机器上分别安装，本机配置、凭据、会话及运行目录各自保留。
 
-会话内继续已有工作时，让 Astra 与原 Sol 显式重读已安装规则。现有任务先保留原进程和权限。更新桥接源码或注册后，在任务取得终态时通过宿主支持的方式加载相关服务一次，再确认工具可见。同一已批准项目里的任务输入变更直接随派单传入。
+会话内继续已有工作时，让当前对话重读已安装规则。现有任务先保留原进程和权限。更新桥接源码或注册后，在任务取得终态时通过宿主支持的方式加载相关服务一次，再确认工具可见。同一已批准项目里的任务输入变更直接随派单传入。
 
 应用命令输出本机备份 `manifest.json`，可用 `node $manage --rollback $manifest` 回滚，传入该 manifest 的绝对路径。安装后又修改过的目标需按哈希冲突提示核对并合并。备份留在本机。离线回归用 `npm.cmd --prefix $sourceRoot test`。 [实现边界与验收](docs/implementation.md)

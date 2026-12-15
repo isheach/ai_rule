@@ -40,7 +40,7 @@ const terraRound = (id, tool) => ({
 
 test('policy matrix: both sources, every purpose, fixed model/effort pairs', () => {
   for (const source of ['subscription', 'api']) {
-    const general = resolveDispatch({ source, purpose: 'general' });
+    const general = resolveDispatch({ backend:'DSH', dispatchVia:'sol', source, purpose: 'general' });
     assert.equal(general.layer, 'coordinator');
     assert.equal(general.coordinator.model, SOL_MODEL);
     assert.equal(general.coordinator.reasoning_effort, SOL_REASONING_EFFORT);
@@ -48,11 +48,11 @@ test('policy matrix: both sources, every purpose, fixed model/effort pairs', () 
     assert.equal(general.executor.backend, 'dsh');
     assert.equal(general.executor.model, DSH_MODEL);
     assert.equal(general.executor.reasoning_effort, DSH_REASONING_EFFORT);
-    assert.equal(general.backend_source, 'default');
+    assert.equal(general.backend_source, 'explicit');
     assert.deepEqual(general.capabilities.required, []);
 
     for (const purpose of SPECIALISTS) {
-      const plan = resolveDispatch({ source, purpose });
+      const plan = resolveDispatch({ backend:'Terra', source, purpose });
       assert.equal(plan.layer, 'specialist', purpose);
       assert.equal(plan.coordinator, null, purpose);
       assert.equal(plan.executor.backend, 'terra', purpose);
@@ -65,7 +65,7 @@ test('policy matrix: both sources, every purpose, fixed model/effort pairs', () 
   }
   assert.equal(resolveDispatch({}).source, 'subscription');
   assert.equal(resolveDispatch({}).purpose, 'general');
-  assert.equal(resolveDispatch({}).executor.backend, 'dsh');
+  assert.equal(resolveDispatch({}).executor, null);
 });
 
 test('native tasks terminate at the chosen entry or Sol and choose Gemini or Claude under either parent', async () => {
@@ -93,7 +93,7 @@ test('native tasks terminate at the chosen entry or Sol and choose Gemini or Cla
   assert.deepEqual(events.splice(0), ['astra', 'sol', 'sol']);
   for (const backend of ['gemini', 'claude']) {
     await submit({ backend, dispatchVia: 'entry' });
-    await submit({ backend });
+    await submit({ backend, dispatchVia:'sol' });
     await submit({ backend, entryStructure: 'sol' });
     assert.deepEqual(events.splice(0), [backend, 'sol', backend, 'sol', backend]);
   }
@@ -102,9 +102,21 @@ test('native tasks terminate at the chosen entry or Sol and choose Gemini or Cla
   assert.deepEqual(events, []);
 });
 
-test('explicit backend: WorkBuddy selectable, omitted stays DSH, incompatible choices fail closed', () => {
+test('direct subscription Sol checks the reported family and effort across versions', async () => {
+  const receipt = { status: 'completed', task_id: 'verified', model: SOL_MODEL, returned_model: 'gpt-12.10-sol', reasoning_effort: 'max' };
+  const run = () => dispatchLayeredTask({ prompt: 'respond', entryStructure: 'sol', stopAt: 'sol' },
+    { nativeDirectSol: { async coordinate() { return receipt; } } });
+  assert.equal((await run()).status, 'completed');
+  receipt.returned_reasoning_effort = 'high';
+  assert.equal((await run()).error_code, 'DISPATCH_DIRECT_SOL_EVIDENCE');
+  receipt.returned_reasoning_effort = 'max';
+  receipt.returned_model = 'gpt-12.10-astra';
+  assert.equal((await run()).error_code, 'DISPATCH_DIRECT_SOL_EVIDENCE');
+});
+
+test('explicit backend: WorkBuddy selectable, omitted stays in this chat, incompatible choices fail closed', () => {
   const defaulted = resolveDispatch({ purpose: 'general' });
-  assert.equal(defaulted.executor.backend, 'dsh');
+  assert.equal(defaulted.executor, null);
   const explicitDsh = resolveDispatch({ purpose: 'general', backend: 'DSH' });
   assert.equal(explicitDsh.executor.backend, 'dsh');
   assert.equal(explicitDsh.backend_source, 'explicit');
@@ -116,8 +128,8 @@ test('explicit backend: WorkBuddy selectable, omitted stays DSH, incompatible ch
 
   // A prompt keyword is not part of the resolver and cannot change the route.
   const keyword = resolveDispatch({ purpose: 'general', prompt: 'Draw an image and recognize the screenshot, then write a novel.' });
-  assert.equal(keyword.executor.backend, 'dsh');
-  assert.equal(keyword.layer, 'coordinator');
+  assert.equal(keyword.executor, null);
+  assert.equal(keyword.layer, 'entry');
 
   assert.throws(() => resolveDispatch({ purpose: 'writing', backend: 'DSH' }), error => {
     assert.ok(error instanceof DispatchPolicyError);
@@ -171,7 +183,7 @@ test('public dispatch routes general work through the Sol coordinator before the
   };
 
   const general = await dispatchLayeredTask({
-    purpose: 'general', prompt: 'Please draw an image and write a report.'
+    backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'Please draw an image and write a report.'
   }, { coordinator, dsh });
   assert.equal(general.selected_backend, 'dsh');
   assert.equal(general.model, DSH_MODEL, 'the actual executor model is preserved');
@@ -182,7 +194,7 @@ test('public dispatch routes general work through the Sol coordinator before the
 
   events.length = 0;
   const explicit = await dispatchLayeredTask({
-    purpose: 'general', backend: 'WorkBuddy DSF', prompt: 'General coordination with a drawing keyword.'
+    dispatchVia:'sol', purpose: 'general', backend: 'WorkBuddy DSF', prompt: 'General coordination with a drawing keyword.'
   }, { coordinator, workbuddy });
   assert.equal(explicit.selected_backend, 'workbuddy-dsf');
   assert.equal(explicit.model, WORKBUDDY_MODEL);
@@ -192,7 +204,7 @@ test('public dispatch routes general work through the Sol coordinator before the
 
   let rawCalls = 0;
   const rawDsh = { async submit() { rawCalls++; return { status: 'completed' }; } };
-  await assert.rejects(dispatchLayeredTask({ purpose: 'general', prompt: 'no coordinator' }, { dsh: rawDsh }), error => {
+  await assert.rejects(dispatchLayeredTask({ backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'no coordinator' }, { dsh: rawDsh }), error => {
     assert.ok(error instanceof DispatchBlockedError);
     assert.equal(error.code, 'DISPATCH_COORDINATOR_MISSING');
     assert.deepEqual(error.missing_adapters, ['sol_coordinator']);
@@ -200,14 +212,14 @@ test('public dispatch routes general work through the Sol coordinator before the
   });
   assert.equal(rawCalls, 0, 'raw DSH is never invoked when Sol coordination is missing');
 
-  await assert.rejects(dispatchLayeredTask({ purpose: 'general', prompt: 'no selected backend' }, { coordinator }), error => {
+  await assert.rejects(dispatchLayeredTask({ backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'no selected backend' }, { coordinator }), error => {
     assert.equal(error.code, 'DISPATCH_EXECUTOR_UNAVAILABLE');
     assert.deepEqual(error.missing_adapters, ['dsh']);
     return true;
   });
 
   await assert.rejects(dispatchLayeredTask({
-    purpose: 'general', prompt: 'raw adapter is not Sol'
+    backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'raw adapter is not Sol'
   }, { coordinator: rawDsh, dsh: rawDsh }), error => {
     assert.equal(error.code, 'DISPATCH_COORDINATOR_INVALID');
     assert.deepEqual(error.missing_adapters, ['sol_coordinator']);
@@ -226,7 +238,7 @@ test('subscription Terra uses only a real native host adapter and reports missin
     }
   };
   const writing = await dispatchLayeredTask({
-    source: 'subscription', purpose: 'writing', prompt: 'Write a short handoff.'
+    source: 'subscription', backend:'Terra', purpose: 'writing', prompt: 'Write a short handoff.'
   }, { nativeTerra });
   assert.equal(writing.text, 'native terra text');
   assert.equal(writing.model, TERRA_MODEL);
@@ -235,7 +247,7 @@ test('subscription Terra uses only a real native host adapter and reports missin
   assert.equal(requests[0].model, TERRA_MODEL);
   assert.equal(requests[0].reasoning_effort, 'max');
 
-  await assert.rejects(dispatchLayeredTask({ source: 'subscription', purpose: 'writing', prompt: 'x' }), error => {
+  await assert.rejects(dispatchLayeredTask({ source: 'subscription', backend:'Terra', purpose: 'writing', prompt: 'x' }), error => {
     assert.ok(error instanceof DispatchBlockedError);
     assert.equal(error.code, 'DISPATCH_NATIVE_TERRA_MISSING');
     assert.deepEqual(error.missing_adapters, ['native_terra_host_adapter']);
@@ -244,7 +256,7 @@ test('subscription Terra uses only a real native host adapter and reports missin
 
   const limitedHost = { capabilities: [], async dispatch() { throw Error('must not run'); } };
   await assert.rejects(dispatchLayeredTask({
-    source: 'subscription', purpose: 'image_recognition', prompt: 'Inspect the provided opaque image reference.'
+    source: 'subscription', backend:'Terra', purpose: 'image_recognition', prompt: 'Inspect the provided opaque image reference.'
   }, { nativeTerra: limitedHost }), error => {
     assert.equal(error.code, 'DISPATCH_CAPABILITY_MISSING');
     assert.deepEqual(error.missing_capabilities, ['image_recognition']);
@@ -253,7 +265,7 @@ test('subscription Terra uses only a real native host adapter and reports missin
 
   // Raw image data is not exposed by default, even to a capability-bearing host.
   await assert.rejects(dispatchLayeredTask({
-    source: 'subscription', purpose: 'image_recognition', prompt: 'Inspect.', task: { imageData: 'base64-not-forwarded' }
+    source: 'subscription', backend:'Terra', purpose: 'image_recognition', prompt: 'Inspect.', task: { imageData: 'base64-not-forwarded' }
   }, { nativeTerra }), error => {
     assert.equal(error.code, 'DISPATCH_MEDIA_FORBIDDEN');
     return true;
@@ -275,7 +287,7 @@ test('API Terra invokes the protected client path, returns usable text, and neve
     }
   };
   const writing = await dispatchLayeredTask({
-    source: 'api', purpose: 'writing', prompt: 'Write the final text.'
+    source: 'api', backend:'Terra', purpose: 'writing', prompt: 'Write the final text.'
   }, {
     terraFactory({ actions }) {
       assert.deepEqual(actions, []);
@@ -289,7 +301,7 @@ test('API Terra invokes the protected client path, returns usable text, and neve
 
   let factoryCalls = 0;
   await assert.rejects(dispatchLayeredTask({
-    source: 'api', purpose: 'image_generation', prompt: 'Generate an image.'
+    source: 'api', backend:'Terra', purpose: 'image_generation', prompt: 'Generate an image.'
   }, { terraFactory() { factoryCalls++; return writingClient; } }), error => {
     assert.equal(error.code, 'DISPATCH_CAPABILITY_MISSING');
     assert.deepEqual(error.missing_capabilities, ['image_generation']);
@@ -299,7 +311,7 @@ test('API Terra invokes the protected client path, returns usable text, and neve
   assert.equal(seen.length, 1);
 
   await assert.rejects(dispatchLayeredTask({
-    source: 'api', purpose: 'image_generation', prompt: 'Generate an image.'
+    source: 'api', backend:'Terra', purpose: 'image_generation', prompt: 'Generate an image.'
   }, {
     capabilities: { image_generation: { effect: 'write', run: async () => ({ ok: true }) } },
     terraFactory() { return writingClient; }
@@ -310,7 +322,7 @@ test('API Terra invokes the protected client path, returns usable text, and neve
 
   let actionRan = null;
   const acceptance = await dispatchLayeredTask({
-    source: 'api', purpose: 'acceptance', prompt: 'Accept the reported local work.'
+    source: 'api', backend:'Terra', purpose: 'acceptance', prompt: 'Accept the reported local work.'
   }, {
     capabilities: { acceptance: { effect: 'read', run: async () => { actionRan = 'local receipt'; return { ok: true, checked: true }; } } },
     terraFactory({ actions }) {
@@ -361,7 +373,7 @@ function makeSolFixture() {
   return { base, workspace, config: loadSolConfig(configFile) };
 }
 
-test('Sol API entry: omitted backend resolves DSH, specialist Terra needs consent, capabilities are named, replay keeps owner', async t => {
+test('Sol API entry: explicit backend, specialist Terra needs consent, capabilities are named, replay keeps owner', async t => {
   const f = makeSolFixture();
   t.after(() => fs.rmSync(f.base, { recursive: true, force: true }));
   let factoryCalls = 0;
@@ -389,7 +401,7 @@ test('Sol API entry: omitted backend resolves DSH, specialist Terra needs consen
   });
   const rootId = '00000000-0000-4000-8000-000000000701';
   await service.setMode(rootId, 'api');
-  const base = { idempotencyKey: 'writing', purpose: 'writing', goal: 'Write the requested note.', cwd: f.workspace,
+  const base = { idempotencyKey: 'writing', backend:'Terra', purpose: 'writing', goal: 'Write the requested note.', cwd: f.workspace,
     permissionMode: 'read-only', acceptance: 'Return usable text.' };
 
   const denied = await service.start(rootId, base);
@@ -472,12 +484,12 @@ test('actual DSH MCP subscription entry: resolver works, specialist/WorkBuddy ha
   const peer = await mcpPeer(path.join(root, 'bridges', 'dsh', 'server.mjs'), ['--dsh-entry', mock, '--runtime', runtime, '--read-only']);
   t.after(() => peer.close());
 
-  const plan = await peer.call('resolve_layer_dispatch', { purpose: 'image_generation' });
+  const plan = await peer.call('resolve_layer_dispatch', { purpose: 'image_generation',backend:'Terra' });
   assert.equal(plan.layer, 'specialist');
   assert.equal(plan.executor.model, TERRA_MODEL);
 
   const specialist = await peer.call('start_dsh_task', {
-    prompt: 'Generate an image.', cwd, idempotencyKey: 'specialist', purpose: 'image_generation'
+    prompt: 'Generate an image.', cwd, idempotencyKey: 'specialist', backend:'Terra', purpose: 'image_generation'
   });
   assert.equal(specialist.status, 'native_handoff');
   assert.equal(specialist.selected_backend, 'terra');
@@ -503,7 +515,7 @@ test('actual DSH MCP subscription entry: resolver works, specialist/WorkBuddy ha
 
 test('public resolver CLI is read-only and rejects unsupported choices', () => {
   const cli = path.join(root, 'bridges', 'dispatch', 'cli.mjs');
-  const ok = spawnSync(process.execPath, [cli, 'resolve', '--source', 'api', '--purpose', 'writing'], { encoding: 'utf8' });
+  const ok = spawnSync(process.execPath, [cli, 'resolve', '--source', 'api', '--purpose', 'writing', '--backend', 'Terra'], { encoding: 'utf8' });
   assert.equal(ok.status, 0, ok.stderr);
   const plan = JSON.parse(ok.stdout);
   assert.equal(plan.purpose, 'writing');

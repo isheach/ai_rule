@@ -104,7 +104,7 @@ test('real TerraClient writing result has no top-level reasoning_effort and keep
   assert.deepEqual(raw.rounds.map(round => round.reasoning_effort),
     [TERRA_REASONING_EFFORT, TERRA_REASONING_EFFORT]);
 
-  const plan = resolveDispatch({ source: 'api', purpose: 'writing' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: 'writing' });
   const receipt = await runApiTerraTask({
     plan,
     prompt: 'Write the complete text.',
@@ -134,7 +134,7 @@ const NON_WRITING = [
 for (const [purpose, actionName, allowWrite] of NON_WRITING) {
   test(`a model-only finish is rejected for ${purpose}`, async () => {
     let capabilityRuns = 0;
-    const plan = resolveDispatch({ source: 'api', purpose });
+    const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose });
     const mock = transport([
       envelope(`finish_${purpose}_1`, { name: CONFIRM_TOOL, args: { result: 'ready' } }),
       envelope(`finish_${purpose}_2`, { name: FINISH_TOOL, args: { report: 'I finished without acting.' } })
@@ -172,7 +172,7 @@ for (const [purpose, actionName, allowWrite] of NON_WRITING) {
       capability: purpose,
       evidence: { receipt: `${purpose}-receipt`, checked: [1, 2, 3] }
     };
-    const plan = resolveDispatch({ source: 'api', purpose });
+    const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose });
     const mock = transport([
       envelope(`action_${purpose}_1`, { name: CONFIRM_TOOL, args: { result: 'ready' } }),
       envelope(`action_${purpose}_2`, { name: ACTION_TOOL, args: { action: actionName } }),
@@ -214,7 +214,7 @@ for (const [purpose, actionName, allowWrite] of NON_WRITING) {
 
 test('round evidence rejects missing confirmation, route mismatches, duplicate IDs and false action evidence', async () => {
   const { result: valid } = await acceptanceProducerResult();
-  const plan = resolveDispatch({ source: 'api', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: 'acceptance' });
   const capabilities = { acceptance: { run: async () => ({ ok: true }) } };
 
   const cases = [
@@ -259,7 +259,7 @@ test('round evidence rejects missing confirmation, route mismatches, duplicate I
 
 test('a true TerraClient action failure is propagated and never reported as completion', async () => {
   let capabilityRuns = 0;
-  const plan = resolveDispatch({ source: 'api', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'api', purpose: 'acceptance' });
   const mock = transport([
     envelope('fail_1', { name: CONFIRM_TOOL, args: { result: 'ready' } }),
     envelope('fail_2', { name: ACTION_TOOL, args: { action: 'inspect_acceptance' } })
@@ -289,7 +289,7 @@ test('a true TerraClient action failure is propagated and never reported as comp
 });
 
 test('native Terra preserves actual model, effort, capabilities and local action results', async () => {
-  const plan = resolveDispatch({ source: 'subscription', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'subscription', purpose: 'acceptance' });
   const seen = [];
   const nativeTerra = {
     capabilities: ['acceptance'],
@@ -334,7 +334,7 @@ function nativeTerraResultActions() {
 }
 
 test('native Terra fails closed on missing identity, capabilities and action evidence', async () => {
-  const plan = resolveDispatch({ source: 'subscription', purpose: 'acceptance' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'subscription', purpose: 'acceptance' });
   let calls = 0;
   const valid = {
     status: 'completed',
@@ -384,7 +384,7 @@ test('native Terra fails closed on missing identity, capabilities and action evi
 });
 
 test('native Terra writing returns the complete text without fabricated actions', async () => {
-  const plan = resolveDispatch({ source: 'subscription', purpose: 'writing' });
+  const plan = resolveDispatch({ backend:'Terra', source: 'subscription', purpose: 'writing' });
   const completeText = 'Complete native text.\n' + 'x'.repeat(3000);
   const receipt = await runNativeTerraTask({
     plan,
@@ -445,7 +445,7 @@ test('generic dispatch requires a Sol coordinator for both sources and hands it 
   };
 
   const api = await dispatchLayeredTask({
-    source: 'api', purpose: 'general', prompt: 'Coordinate the API task.'
+    source: 'api', backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'Coordinate the API task.'
   }, { coordinator, dsh });
   assert.deepEqual(events, [['coordinator', 'api', 'dsh'], 'dsh']);
   assert.equal(dshCalls.length, 1);
@@ -457,7 +457,7 @@ test('generic dispatch requires a Sol coordinator for both sources and hands it 
 
   events.length = 0;
   const subscription = await dispatchLayeredTask({
-    source: 'subscription', purpose: 'general', backend: 'WorkBuddy DSF',
+    source: 'subscription', purpose: 'general', dispatchVia:'sol', backend: 'WorkBuddy DSF',
     prompt: 'Coordinate the subscription task.'
   }, { coordinator, workbuddy });
   assert.deepEqual(events, [['coordinator', 'subscription', 'workbuddy-dsf'], 'workbuddy']);
@@ -485,7 +485,7 @@ test('generic dispatch fails closed without a coordinator, selected backend, or 
 
   for (const options of [{ dsh }, { dsh, coordinator: undefined }, {}]) {
     await assert.rejects(dispatchLayeredTask({
-      purpose: 'general', prompt: 'No coordinator.'
+      backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'No coordinator.'
     }, options), error => {
       assert.equal(error.code, 'DISPATCH_COORDINATOR_MISSING');
       assert.deepEqual(error.missing_adapters, ['sol_coordinator']);
@@ -495,7 +495,7 @@ test('generic dispatch fails closed without a coordinator, selected backend, or 
   assert.equal(dshCalls, 0);
 
   await assert.rejects(dispatchLayeredTask({
-    purpose: 'general', prompt: 'No selected backend.'
+    backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'No selected backend.'
   }, { coordinator }), error => {
     assert.equal(error.code, 'DISPATCH_EXECUTOR_UNAVAILABLE');
     assert.deepEqual(error.missing_adapters, ['dsh']);
@@ -504,7 +504,7 @@ test('generic dispatch fails closed without a coordinator, selected backend, or 
   assert.equal(coordinatorCalls, 0);
 
   await assert.rejects(dispatchLayeredTask({
-    purpose: 'general', prompt: 'Raw adapter is not Sol.'
+    backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'Raw adapter is not Sol.'
   }, { coordinator: dsh, dsh }), error => {
     assert.equal(error.code, 'DISPATCH_COORDINATOR_INVALID');
     assert.deepEqual(error.missing_adapters, ['sol_coordinator']);
@@ -534,7 +534,7 @@ test('a lower adapter is accepted only when it actually implements the coordinat
   };
 
   const receipt = await dispatchLayeredTask({
-    source: 'subscription', purpose: 'general', prompt: 'Owner entry task.'
+    source: 'subscription', backend:'DSH', dispatchVia:'sol', purpose: 'general', prompt: 'Owner entry task.'
   }, { coordinator: owner, dsh: owner });
   assert.deepEqual(calls, ['coordinate', 'submit']);
   assert.equal(receipt.model, DSH_MODEL);

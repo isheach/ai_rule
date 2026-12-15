@@ -14,6 +14,7 @@ import { DSH_TIMEOUT_MS, WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { allowsAgent, assertAgentAllowed } from '../dispatch/path.mjs';
 import { DispatchPaths } from '../dispatch/path-store.mjs';
 import { ProviderTasks, validateProviderConfig } from '../provider/tasks.mjs';
+import { executionScope, hostExecutionGrant, localExecutionGrant, narrowExecutionGrant, requestedCapability, requestedPermissionMode, workspaceHookRules } from '../execution-permissions.mjs';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'schedule_stopped', 'refused', 'not_accepted']);
 const FAILURE = new Set(['failed', 'timed_out', 'cancelled', 'schedule_stopped', 'refused', 'unknown', 'unknown_after_disconnect', 'not_accepted']);
@@ -93,7 +94,7 @@ function routingView(decision) {
   };
 }
 
-export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
+export function preparePoolTask({ workspaceRoot, allowWrite, executionGrant = null, previousMode }, args, rootId) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Task arguments must be an object.');
   const allowed = new Set(['prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability', 'authorizationNote', 'sessionId', 'workBuddyContinuationKey', 'writes', 'writeScopes', 'commands']);
   for (const key of Object.keys(args)) if (!allowed.has(key)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, `Unknown task field: ${key}`);
@@ -109,16 +110,21 @@ export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
   if (!fs.statSync(cwd).isDirectory() || !isInside(workspaceRoot, cwd)) {
     throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'cwd is outside the approved workspace root.');
   }
-  const capability = args.capability ?? 'default';
-  const permissionMode = args.permissionMode ?? (capability === 'default' && allowWrite ? 'workspace-write' : 'read-only');
-  if (!['read-only', 'workspace-write'].includes(permissionMode)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'permissionMode must be read-only or workspace-write.');
+  const capability = requestedCapability(args);
   if (!['default', 'text-only', 'workspace-read', 'workspace-write'].includes(capability)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'Invalid capability.');
-  const wantsWrite = permissionMode === 'workspace-write' || capability === 'workspace-write';
-  if (wantsWrite && !allowWrite) {
-    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'This DSH pool is configured read-only.');
-  }
   if (args.authorizationNote !== undefined && (typeof args.authorizationNote !== 'string' || args.authorizationNote.length > 2000)) {
     throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'authorizationNote must be a string of at most 2000 characters.');
+  }
+  // The verified host grant is the only source that can enable writes. A local
+  // bridge configuration grant is used only when no host chain was supplied.
+  // authorizationNote remains audit metadata and never changes this decision.
+  const verifiedWrite = executionGrant ? executionGrant.write === true : allowWrite === true;
+  const permissionMode = requestedPermissionMode(args, verifiedWrite, previousMode);
+  if (!['read-only', 'workspace-write'].includes(permissionMode)) throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'permissionMode must be read-only or workspace-write.');
+  const wantsWrite = permissionMode === 'workspace-write' || capability === 'workspace-write';
+  if (wantsWrite && !verifiedWrite) {
+    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED,
+      executionGrant ? `The verified ${executionGrant.source} grant is read-only for this project.` : 'This DSH pool is configured read-only.');
   }
   if (capability === 'workspace-write' && permissionMode !== 'workspace-write') {
     throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'workspace-write capability requires permissionMode workspace-write.');
@@ -126,17 +132,27 @@ export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
   if (permissionMode === 'workspace-write' && !['default', 'workspace-write'].includes(capability)) {
     throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, 'This capability requires read-only permission.');
   }
-  if (capability === 'workspace-write' && !args.authorizationNote?.trim()) {
-    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'Explicit workspace-write capability requires a per-task authorizationNote.');
+  if (executionGrant && executionGrant.cwd !== cwd) {
+    throw new PreAdmissionRejection(AdmissionCode.PERMISSION_REFUSED, 'The execution grant does not match the requested working directory.');
   }
   let authorization;
   try {
-    authorization = normalizeTaskAuthorization({
-      cwd, permissionMode, capability,
-      writes: args.writes, writeScopes: args.writeScopes, commands: args.commands
-    });
+    if (executionGrant) {
+      const scoped = executionScope(executionGrant, {
+        backend: 'dsh', permissionMode, capability,
+        writes: args.writes, writeScopes: args.writeScopes, commands: args.commands,
+        authorizationNote: args.authorizationNote
+      });
+      authorization = { writes: scoped.writes, writeScopes: scoped.writeScopes, commands: scoped.commands };
+    } else {
+      authorization = normalizeTaskAuthorization({
+        cwd, permissionMode, capability,
+        writes: args.writes, writeScopes: args.writeScopes, commands: args.commands
+      });
+    }
   } catch (error) {
-    throw new PreAdmissionRejection(AdmissionCode.INVALID_PARAMS, error.message);
+    throw new PreAdmissionRejection(error.code === 'EXECUTION_PERMISSION_REFUSED' ? AdmissionCode.PERMISSION_REFUSED : AdmissionCode.INVALID_PARAMS,
+      error.message, { details: error.details ?? {} });
   }
   const timeoutMs = args.timeoutMs ?? DSH_TIMEOUT_MS.default;
   if (!Number.isInteger(timeoutMs) || timeoutMs < DSH_TIMEOUT_MS.minimum || timeoutMs > DSH_TIMEOUT_MS.maximum) {
@@ -160,7 +176,8 @@ export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
   if (capability !== 'default') task.capability = capability;
   const options = {
     sessionMode: 'DSH', taskCapability: capability,
-    allowWorkspaceWrite: allowWrite && wantsWrite
+    allowWorkspaceWrite: verifiedWrite && wantsWrite,
+    executionGrant: executionGrant ?? null
   };
   const metadata = safeWriteMetadata(task);
   const requestIdentity = {
@@ -176,7 +193,8 @@ export function preparePoolTask({ workspaceRoot, allowWrite }, args, rootId) {
   const legacyHash = args.permissionMode === undefined && permissionMode === 'workspace-write'
     ? sha256(JSON.stringify({ ...requestIdentity, permissionMode: 'read-only' }))
     : null;
-  return { task, options, requestHash, legacyHash, key: task.idempotencyKey };
+  return { task, options, requestHash, legacyHash, key: task.idempotencyKey,
+    authorizationSource: executionGrant?.source ?? 'bridge_config' };
 }
 
 export class PoolService {
@@ -287,8 +305,39 @@ export class PoolService {
     return entry;
   }
 
-  _prepare(args, rootId) {
-    return preparePoolTask(this, args, rootId);
+  executionGrant(args, host = null) {
+    if (!args || typeof args !== 'object' || typeof args.cwd !== 'string') throw Error('cwd is required to verify execution permission.');
+    if (host) {
+      const inherited = hostExecutionGrant(host, { projectRoot: this.workspaceRoot, cwd: args.cwd });
+      return narrowExecutionGrant(inherited, { write: this.allowWrite && inherited.write === true });
+    }
+    return localExecutionGrant({ workspaceRoot: this.workspaceRoot, cwd: args.cwd, write: this.allowWrite, source: 'local_pool_config' });
+  }
+
+  _prepare(args, rootId, host = null) {
+    return preparePoolTask({ workspaceRoot: this.workspaceRoot, allowWrite: this.allowWrite,
+      executionGrant: this.executionGrant(args, host) }, args, rootId);
+  }
+
+  // Model-free preflight for CLI/MCP callers. It runs the same directory,
+  // capability, scope and provider-shape checks as admission but creates no
+  // task, reservation or routing receipt and never starts a provider process.
+  preflight(args, host = null) {
+    const prepared = this._prepare({ prompt: 'local preflight', idempotencyKey: 'preflight', ...args }, host?.rootId ?? null, host);
+    return {
+      ok: true, model_call: false, task_created: false,
+      project_root: this.workspaceRoot, cwd: prepared.task.cwd,
+      backend: 'dsh', permission_mode: prepared.task.permissionMode,
+      capability: prepared.options.taskCapability,
+      authorization_source: prepared.authorizationSource,
+      scope_handling: 'task_instructions',
+      exact_file_enforcement: false,
+      exact_command_enforcement: false,
+      note_authority: 'audit_only',
+      writes: prepared.task.writes.length,
+      write_scopes: prepared.task.writeScopes.length,
+      commands: prepared.task.commands.length
+    };
   }
 
   _decisionPath(rootId, key) {
@@ -402,11 +451,11 @@ export class PoolService {
     };
   }
 
-  async submit(rootId, args, frozenPath, caller) {
+  async submit(rootId, args, frozenPath, caller, host = null) {
     if (this.config.runtime_config) throw Error('Managed DSH tasks use the local runtime client.');
     if (this.closing) throw Error('pool server is shutting down; no new tasks are admitted');
-    const prepared = this._prepare(args, rootId);
-    prepared.dispatchPath = frozenPath ?? this.paths.resolve(rootId);
+    const prepared = this._prepare(args, rootId, host);
+    prepared.dispatchPath = frozenPath ?? this.paths.resolve(rootId,{backend:'dsh'});
     prepared.dispatchCaller = caller;
     const mapKey = `${rootId}:${prepared.key}`;
     const pending = this.inflight.get(mapKey);
@@ -421,13 +470,17 @@ export class PoolService {
     try { return await work; } finally { if (this.inflight.get(mapKey) === entry) this.inflight.delete(mapKey); }
   }
 
-  startProvider(rootId, args, choice, caller) {
+  startProvider(rootId, args, choice, caller, host) {
     assertAgentAllowed(choice, args.backend);
     const { idempotencyKey: key } = args;
     if (this._readDecision(rootId, key) || this.workBuddyFor(rootId).lookup(key)) {
       throw new RoutingConflictError('This task key is already owned by the DSH pool.');
     }
-    return this.providers.start(rootId, { ...args, dispatchPath: choice }, caller);
+    const grant = this.executionGrant(args, host);
+    return this.providers.start(rootId, { ...args, dispatchPath: choice }, caller, { allowWrite: grant.write, hostWriteRules: workspaceHookRules(grant),
+      checkWorkspaceGrant: task => {
+        if (task.backend === 'claude') executionScope(grant, task);
+      } });
   }
 
   _writeProof(rootId, key, requestHash, taskId, worker, caller) {
@@ -622,8 +675,8 @@ export class PoolService {
     }
   }
 
-  async run(rootId, args, onAccepted = null, frozenPath, caller) {
-    const started = await this.submit(rootId, args, frozenPath, caller);
+  async run(rootId, args, onAccepted = null, frozenPath, caller, host = null) {
+    const started = await this.submit(rootId, args, frozenPath, caller, host);
     if (started.workbuddy_dispatch) return started;
     if (typeof onAccepted === 'function' && started.task_id) onAccepted(started);
     if (started.replayed) return started;
@@ -733,7 +786,7 @@ export class PoolService {
     const binding = workers.length ? { ...workers[0], workers } : null;
     const schedule = this.scheduleStatus(rootId);
     return {
-      server: 'pooled-dsh', transport: 'stdio', backend_default: 'dsh', pool_scope: 'root-chat',
+      server: 'pooled-dsh', transport: 'stdio', backend_default: 'current-chat', pool_scope: 'root-chat',
       binding_cap: list.binding_cap, running_cap: list.concurrency, running: list.running,
       bindings: new Set(list.bindings.map(item => item.root_id)).size, worker_bindings: list.bindings.length, root: binding,
       schedule: {

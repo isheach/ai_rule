@@ -1,6 +1,6 @@
 # Sol 协调器
 
-部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。达到执行层的一般任务默认使用 DSH/OpenCode Go DSF，也可显式选择 WorkBuddy DSF、Gemini、Antigravity Claude 或普通 Claude Code。截止在 Sol 时由 Sol 自行完成。Terra 专家任务和 Sol 的 Terra/Luna 协作使用已选来源，并服从当前路径。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md) · [路径设置与例子](../skills/multi-agent-dispatch/references/dispatch-paths.md)
+部署本机 `sol-coordinator` 后，可在 Codex 会话内选择订阅或受保护 OpenAI Responses API。普通任务在本对话完成。用户可明确选择 DSH/OpenCode Go DSF、 WorkBuddy DSF、Gemini、Antigravity Claude 或普通 Claude Code。截止在 Sol 时由 Sol 自行完成。Terra 专家任务和 Sol 的 Terra/Luna 协作使用已选来源，并服从当前路径。 [调度 Skill](../skills/multi-agent-dispatch/SKILL.md) · [路径设置与例子](../skills/multi-agent-dispatch/references/dispatch-paths.md)
 
 ## 执行宿主与目标机
 
