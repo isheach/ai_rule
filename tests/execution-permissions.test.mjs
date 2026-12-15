@@ -154,7 +154,7 @@ test('central pooled admission uses the verified grant, never the note, for writ
     permissionMode: 'workspace-write', capability: 'workspace-write', authorizationNote: 'looks approved'
   }, 'root-thread'), { code: 'DSH_PERMISSION_REFUSED' });
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rule-other-'));
+  const other = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ai-rule-other-'));
   t.after(() => fs.rmSync(other, { recursive: true, force: true }));
   assert.throws(() => preparePoolTask({ workspaceRoot: other, allowWrite: true, executionGrant: grant }, {
     prompt: 'wrong project', cwd: other, idempotencyKey: 'grant-cwd-mismatch', permissionMode: 'workspace-write'

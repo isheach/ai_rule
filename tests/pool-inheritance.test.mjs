@@ -8,7 +8,7 @@ import { preparePoolTask } from '../bridges/pool/service.mjs';
 function tempWorkspace(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-rule-pool-inherit-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return fs.realpathSync(dir);
+  return fs.realpathSync.native(dir);
 }
 
 test('preparePoolTask inherits host workspace-write without requiring authorizationNote and avoids downgrade', t => {
