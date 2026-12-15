@@ -262,7 +262,7 @@ if ($upgradeRequested) {
     $applyCommandBriefRestart = ('& {0} -ExpectedRevision {1} {2}{3} -AllowBriefRestart -Apply' -f $quotedEntry, $ExpectedRevision, $enableArgument, $quotaArgument)
     $preview = [ordered]@{
         operation = $operation
-        opencode_route = if ($opencodeGo) { @{ current = $currentRoute; requested = $sourcePlan.status.opencode_route } }
+        opencode_route = $(if ($opencodeGo) { @{ current = $currentRoute; requested = $sourcePlan.status.opencode_route } })
         expected_revision = $sourcePlan.status.revision
         source_bundle_sha256 = $sourcePlan.status.source_bundle_sha256
         source_files = $sourcePlan.status.source_files

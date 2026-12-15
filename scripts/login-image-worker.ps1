@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference='Stop'
 $Host.UI.RawUI.WindowTitle='DSH 看图登录  |  Google Antigravity'
 $base=Join-Path $env:USERPROFILE '.ai-rule-framework-recovery\vision-login-47831\build'
