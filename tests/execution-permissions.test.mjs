@@ -118,12 +118,15 @@ test('model-free preflight validates central backend, capability and AGY text is
   assert.throws(() => preparePoolTask(pool, { ...textRequest, commands: ['npm test'] }, 'root'));
   assert.throws(() => preparePoolTask(pool, { ...write, capability: 'workspace-read' }, 'root'));
 
-  const strict = { enabled: true, strictTextOnly: true, version: '1.5.25', executable: 'C:\\bin\\agy.exe',
+  const strict = { enabled: true, strictTextOnly: true, version: '1.5.25', executable: path.join(f.root, 'bin', 'agy.exe'),
     capabilities: { readOnly: false, workspaceWrite: false, commands: false } };
   const text = preflightExecution({ grant, backend: 'gemini', providerConfig: strict,
     permissionMode: 'read-only', capability: 'text-only' });
   assert.equal(text.ok, true);
   assert.equal(text.task.scope_handling, 'strict_text_only');
+  assert.throws(() => preflightExecution({ grant, backend: 'gemini',
+    providerConfig: { ...strict, executable: 'agy' }, permissionMode: 'read-only', capability: 'text-only' }),
+    { code: 'PROVIDER_CLI_PIN_UNVERIFIED' });
 
   assert.throws(() => preflightExecution({ grant, backend: 'gemini', providerConfig: strict,
     permissionMode: 'workspace-write', capability: 'workspace-write' }), error => error.code === 'PROVIDER_SCOPE_UNSUPPORTED'

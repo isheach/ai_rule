@@ -267,7 +267,11 @@ test('scope disagreements and configured absences reject before even probing a C
   assert.throws(() => tasks.start(scope, start('gemini', 'outside', 'try', { cwd: base })), { code: 'PROVIDER_INVALID_PARAMS' });
   assert.throws(() => tasks.start(scope, start('claude', 'missing', 'try')), { code: 'PROVIDER_CLI_UNAVAILABLE' });
   fs.writeFileSync(path.join(agents, 'ai-rule-worker-read.md'), 'different profile');
-  assert.throws(() => tasks.start(scope, start('gemini', 'modified-profile', 'try', { cwd })), { code: 'PROVIDER_PROFILE_UNVERIFIED' });
+  assert.throws(() => tasks.start(scope, start('gemini', 'modified-read-profile', 'try',
+    { cwd, permissionMode: 'read-only', capability: 'workspace-read' })), { code: 'PROVIDER_PROFILE_UNVERIFIED' });
+  fs.writeFileSync(path.join(agents, 'ai-rule-worker-write.md'), 'different profile');
+  assert.throws(() => tasks.start(scope, start('gemini', 'modified-write-profile', 'try', { cwd })),
+    { code: 'PROVIDER_PROFILE_UNVERIFIED' });
   assert.deepEqual(calls('agy'), []);
   assert.deepEqual(calls('claude'), []);
 });
