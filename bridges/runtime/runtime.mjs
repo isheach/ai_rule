@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { AdmissionCode, PreAdmissionRejection } from '../dsh/routing.mjs';
 import { attemptReceipt, continuationAttempt, declaredInability, infrastructureFailure, managedAttempt } from '../dispatch/attempts.mjs';
-import { prepareDsfChat, boundDsfHistory } from './dsf-chat.mjs';
+import { prepareDsfChat, boundDsfHistory, currentToolDiagnostic } from './dsf-chat.mjs';
 import { redact } from '../dsh/core.mjs';
 import { ScheduleMode, managedScheduleSnapshot, schedulePolicySnapshot } from '../dsh/schedule.mjs';
 import { forwardsTextModel, normalizeProviderTask, providerError, providerPermissions, textReplyOnly, usesAntigravity, validateProviderAdmission } from '../provider/config.mjs';
@@ -1427,14 +1427,10 @@ export class DshRuntime extends EventEmitter {
     control.requests++;
     let response;
     let inferenceStarted, sentImages=0;
-    // Preserve the category of an actual tool failure, even when the
-    // inference following that tool later times out. Never save its contents.
-    if(!task.tool_diagnostic && body?.messages?.some?.(m=>m.role==='tool' &&
-        /SetNamedSecurityInfoW failed \(Win32 5\): grantWrite\(/.test(typeof m.content==='string'?m.content:
-          Array.isArray(m.content)?m.content.map(p=>p?.text).join('') : ''))){
-      this.commit(next=>{next.tasks[task.id].tool_diagnostic='WINDOWS_WORKSPACE_ACL_DENIED';});
-    }
     try {
+      const diagnostic=currentToolDiagnostic(body?.messages);
+      if(diagnostic && task.tool_diagnostic!==diagnostic)
+        this.commit(next=>{next.tasks[task.id].tool_diagnostic=diagnostic;});
       if(task.image_paths && !control.attachments){
         try {
           if(!this.images?.readAttachments) throw providerError('PROVIDER_IMAGE_READER_UNAVAILABLE','Missing reader.');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {prepareDsfChat} from '../bridges/runtime/dsf-chat.mjs';
+import {prepareDsfChat,currentToolDiagnostic} from '../bridges/runtime/dsf-chat.mjs';
 import {providerDiagnostic} from '../bridges/provider/provider-outcome.mjs';
 import {providerPermissions,validateProviderAdmission} from '../bridges/provider/config.mjs';
 import {ProviderStream} from '../bridges/provider/protocol.mjs';
@@ -12,6 +12,14 @@ import {resolveSettings} from '../bridges/model-settings.mjs';
 const img={type:'image_url',image_url:{url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}};
 const tools=['read_image','future_tool'].map(name=>({type:'function',function:{name}}));
 const msg={role:'user',content:'test'};
+test('a replayed failure cannot mask a current file permission error',()=>{
+  const old={role:'tool',content:'Error: SetNamedSecurityInfoW failed (Win32 5): grantWrite(project)'};
+  const denied={role:'tool',content:[{type:'text',text:'PermissionError: [Errno 13] Permission denied'}]};
+  assert.equal(currentToolDiagnostic([msg,old]),'WINDOWS_WORKSPACE_ACL_DENIED');
+  assert.equal(currentToolDiagnostic([old,msg]),null);
+  assert.equal(currentToolDiagnostic([old,msg,denied]),'FILE_ACCESS_DENIED');
+  assert.equal(currentToolDiagnostic([msg,old,{role:'user',content:[{type:'text',text:'Attached image(s) from tool result:'},img]}]),'WINDOWS_WORKSPACE_ACL_DENIED');
+});
 test('the current turn carries pixels and the installed tool registry unmodified',()=>{
   const body={tools,tool_choice:tools[0],messages:[msg,{role:'tool',content:[img]},{role:'tool',content:'done'}]};
   const before=structuredClone(body);

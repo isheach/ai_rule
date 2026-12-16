@@ -85,6 +85,23 @@ export function boundDsfHistory(body,{recover=false}={}) {
     sent_bytes:Buffer.byteLength(JSON.stringify(next)),output_limit:next.max_completion_tokens??next.max_tokens??null}};
 }
 
+// Only classify the current turn. An old failed command can stay in native
+// history for many subsequent successful turns.
+export function currentToolDiagnostic(messages) {
+  if(!Array.isArray(messages))return null;
+  for(let i=messages.length-1;i>=0;i--){
+    const m=messages[i];
+    if(m?.role==='user'&&!toolFrame(m))break;
+    if(m?.role!=='tool')continue;
+    const text=typeof m.content==='string'?m.content:
+      Array.isArray(m.content)?m.content.map(p=>p?.text).join(''):'';
+    if(/SetNamedSecurityInfoW failed \(Win32 5\): grantWrite\(/.test(text))return 'WINDOWS_WORKSPACE_ACL_DENIED';
+    if(/PermissionError: \[Errno 13\] Permission denied|UnauthorizedAccessException|Access to the path .+ is denied/.test(text))
+      return 'FILE_ACCESS_DENIED';
+  }
+  return null;
+}
+
 export function prepareDsfChat(body, attachments=[]) {
   if (!Array.isArray(body?.messages)) return {body, omitted:0, images:0};
   const current=body.messages.findLastIndex(m=>m.role==='user' && !toolFrame(m));

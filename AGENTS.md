@@ -7,7 +7,7 @@
 - 只有用户明确要求某个执行者或明确要求持续使用某个入口时才转交。提及模型、能力、用量、日志或询价不会触发调用。仅在明确派发、设置或恢复时读取已安装的 `multi-agent-dispatch` 说明。用户指定多个作者时分别记录每人的角色、交付物、允许的工具、项目素材、预算和审阅关系。
 - 一次点名只用于本任务，不保存路线。持续使用须有用户明确的持续指令。撤销时设置 `current-chat`。历史账号、峰谷、代理安装和模型菜单不会自动选人。旧的持续选择仅按原有用户授权使用。接到当前对话自行执行的要求时，直接执行，不派单。
 - 当前对话经用户级 `dsh-framework` 直达明确点名的后端，采用对应的完整模型和档位。用户指定反重力 Claude 用 `Antigravity Claude`，普通 Claude Code 用 `Claude`，Gemini 用 `Gemini`。OpenCode Go DSF 用 `DSH` 和 `deepseek-v4.1-flash`，Max 传 `reasoningEffort:"max"`。其他已有入口按用户明确指定的可用来源、路径和限制使用。不要自行增加 Sol、DSF、Terra、Luna、中间人、绘图工具或付费 API。
-- 已启用 nativeTools 的工作任务由所选客户端自行发现工具。写入任务使用获准的工作目录及 workspace-write，明确只读或纯文本时保留限制。DSF 可以直接用 read_image，也可随单传 imageAttachments 和 acceptImageAttachments=true。Gemini 和反重力 Claude 可在工作会话内用原生文件工具，独立评审用隔离附件入口。文件名或工具列表不能证明看过图片。
+- 已启用 nativeTools 的工作任务由所选客户端自行发现工具。写入任务使用获准的工作目录及 workspace-write，明确只读或纯文本时保留限制。DSF 可以直接用 read_image，也可随单传 imageAttachments 和 acceptImageAttachments=true。Gemini 和反重力 Claude 可在工作会话内用原生文件工具，独立评审用隔离附件入口。文件名或工具列表不能证明看过图片。复核绘图脚本时优先在当前获准工作区的独立新目录执行，保留已有成品，避免同名覆盖。
 - 授权来自用户要求、有效本机委托和宿主权限。只发送获准的文字、文件和图片。使用反重力须有 Google 用量授权并填写 `acceptAntigravityUsage:true`，图片还须 `acceptImageAttachments:true`。已有本机用户委托的范围内由获授权派发者选择任务所需素材。新安装不代替用户同意。不得把私有材料、凭据或内部会话写入公开日志。
 
 ## 归属与验收
