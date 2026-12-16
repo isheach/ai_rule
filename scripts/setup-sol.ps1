@@ -220,7 +220,8 @@ if ($upgradeRequested) {
         $providerProperty = if ($null -ne $goStatus) { $goStatus.PSObject.Properties['provider'] } else { $null }
         $roleAlreadyEnabled = $null -ne $readyProperty -and $readyProperty.Value -eq $true -and
             $null -ne $provisionProperty -and $provisionProperty.Value -eq $true -and
-            $null -ne $providerProperty -and $providerProperty.Value -ceq 'opencode-go'
+            $null -ne $providerProperty -and $providerProperty.Value -ceq 'opencode-go' -and
+            $null -ne $goStatus.PSObject.Properties['inline_images'] -and $goStatus.inline_images -eq $true
     }
     $quotaChange = if ($installed -and $quotaRequested -and $null -eq $installedRequestsPerHour) {
         $null

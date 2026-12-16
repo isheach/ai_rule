@@ -474,7 +474,7 @@ namespace AiRule.Sol.Windows
                 if (hasReference != hasVersion) return Protocol.Error("BROKER_POLICY_DENIED");
                 if (!hasReference)
                     return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
-                        { "ready", true }, { "credential_provisioning", true }, { "provider", "opencode-go" },
+                        { "ready", true }, { "credential_provisioning", true }, { "provider", "opencode-go" }, { "inline_images", true },
                         { "model", OpenCodeGo.Model }, { "inference_protocol", OpenCodeGo.ChatProtocol },
                         { "usage_protocol", OpenCodeGo.UsageProtocol }
                     });
@@ -485,7 +485,7 @@ namespace AiRule.Sol.Windows
                 OpenCodeGo.ValidateAccountVersion(reference, (int)rawVersion);
                 key = state.OpenCodeGoKey(reference, (int)rawVersion);
                 return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
-                    { "ready", key != null }, { "credential_provisioning", true }, { "provider", "opencode-go" },
+                    { "ready", key != null }, { "credential_provisioning", true }, { "provider", "opencode-go" }, { "inline_images", true },
                     { "model", OpenCodeGo.Model }, { "inference_protocol", OpenCodeGo.ChatProtocol },
                     { "usage_protocol", OpenCodeGo.UsageProtocol }, { "credential_ref", reference }, { "version", rawVersion }
                 });
@@ -499,7 +499,7 @@ namespace AiRule.Sol.Windows
         private static byte[] OpenCodeGoProvisioned(string accountRef, int version)
         {
             return Protocol.SuccessGo(new Dictionary<string, object>(StringComparer.Ordinal) {
-                { "ready", true }, { "provider", "opencode-go" }, { "model", OpenCodeGo.Model },
+                { "ready", true }, { "provider", "opencode-go" }, { "inline_images", true }, { "model", OpenCodeGo.Model },
                 { "protocol", OpenCodeGo.CredentialProtocol }, { "credential_ref", accountRef }, { "version", version }
             });
         }
