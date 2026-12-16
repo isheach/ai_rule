@@ -20,7 +20,7 @@ namespace AiRule.Sol.Windows
         internal const int MaxRequestBytes = MaxInputBytes + 128;
         // OpenCode Go carries a larger chat-completions envelope. Keep its cap
         // separate so the existing Sol Responses request limit does not change.
-        internal const int MaxGoInputBytes = 2 * 1024 * 1024;
+        internal const int MaxGoInputBytes = 24 * 1024 * 1024;
         internal const int MaxGoRequestBytes = MaxGoInputBytes + 512;
         internal const int MaxResponseBytes = 1200000;
         internal const int MaxReplyBytes = MaxResponseBytes + 512;

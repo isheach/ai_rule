@@ -161,7 +161,7 @@ namespace AiRule.Sol.Windows
             Protocol.Fields(message, new[] { "role" }, "content", "name", "tool_call_id", "tool_calls", "refusal", "reasoning_content");
             string role = message["role"] as string;
             if (!Roles.Contains(role)) throw new InvalidDataException();
-            if (message.ContainsKey("content") && message["content"] != null) ValidateContent(message["content"]);
+            if (message.ContainsKey("content") && message["content"] != null) ValidateContent(message["content"], role == "user");
             else if (message.ContainsKey("content") && role != "assistant") throw new InvalidDataException();
             else if (role != "assistant") throw new InvalidDataException();
             if (message.ContainsKey("name") && !ValidFunctionName(message["name"] as string)) throw new InvalidDataException();
@@ -187,7 +187,39 @@ namespace AiRule.Sol.Windows
             }
         }
 
-        private static void ValidateContent(object content)
+        // This adapter forwards inline pixels only. Never let an image block cause
+        // a network fetch, local path lookup or model/credential override.
+        private static void ValidateInlineImage(Dictionary<string, object> part)
+        {
+            Protocol.Fields(part, new[] { "type", "image_url" });
+            var image = Protocol.Object(part["image_url"]);
+            Protocol.Fields(image, new[] { "url" }, "detail");
+            if (image.ContainsKey("detail") && !new[] { "auto", "low", "high" }.Contains(image["detail"] as string))
+                throw new InvalidDataException();
+            var url = image["url"] as string;
+            if (url == null) throw new InvalidDataException();
+            int comma = url.IndexOf(',');
+            if (comma < 0 || comma > 32) throw new InvalidDataException();
+            string mime = url.Substring(0, comma);
+            if (!new[] { "data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64", "data:image/gif;base64" }.Contains(mime))
+                throw new InvalidDataException();
+            if (url.Length - comma - 1 > 16 * 1024 * 1024) throw new BodyTooLargeException();
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(url.Substring(comma + 1)); }
+            catch (FormatException) { throw new InvalidDataException(); }
+            try
+            {
+                if (bytes.Length < 12) throw new InvalidDataException();
+                bool valid = mime == "data:image/png;base64" ? bytes.Take(8).SequenceEqual(new byte[] {137,80,78,71,13,10,26,10})
+                    : mime == "data:image/jpeg;base64" ? bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255
+                    : mime == "data:image/gif;base64" ? new[] { "GIF87a", "GIF89a" }.Contains(Encoding.ASCII.GetString(bytes,0,6))
+                    : Encoding.ASCII.GetString(bytes,0,4) == "RIFF" && Encoding.ASCII.GetString(bytes,8,4) == "WEBP";
+                if (!valid) throw new InvalidDataException();
+            }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
+        }
+
+        private static void ValidateContent(object content, bool allowImages)
         {
             if (content is string)
             {
@@ -199,6 +231,11 @@ namespace AiRule.Sol.Windows
             foreach (object rawPart in parts)
             {
                 var part = Protocol.Object(rawPart);
+                if (allowImages && "image_url".Equals(Protocol.Get(part, "type")))
+                {
+                    ValidateInlineImage(part);
+                    continue;
+                }
                 Protocol.Fields(part, new[] { "type", "text" });
                 if (!"text".Equals(part["type"]) || !ShortString(part["text"], Protocol.MaxGoInputBytes)) throw new InvalidDataException();
             }
