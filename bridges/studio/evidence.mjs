@@ -16,10 +16,12 @@ export function evidence(receipt={},assignment={}){
   const selected=short(receipt.selected_model??receipt.configured_model??receipt.executor_settings?.model??assignment.model);
   const role=assignment.role??(receipt.purpose==='image_generation'?'bitmap':receipt.attachments?'vision':'discussion');
   const sent=receipt.dispatched===true;
-  const img=done&&sent&&receipt.generated_image?.sha256&&['gemini','antigravity-claude'].includes(provider);
+  const img=done&&sent&&receipt.purpose==='image_generation'&&
+    /^[a-f0-9]{64}$/.test(receipt.generated_image?.sha256??'')&&receipt.generated_image.bytes>0&&
+    ['image/png','image/jpeg'].includes(receipt.generated_image.mime_type)&&['gemini','antigravity-claude'].includes(provider);
   const answer=receipt.answer??receipt.receipt?.answer;
   const text=done&&receipt.dispatched!==false&&typeof answer==='string'&&!!answer.trim();
-  const seen=sent&&receipt.attachments>0&&text;
+  const seen=sent&&receipt.attachments>0&&text&&receipt.purpose!=='image_generation';
   const steps=[];
   if(img)steps.push(actor+' 调用 Google generate_image 生成位图');
   else if(seen)steps.push(actor+' 收到图片并返回文字');
