@@ -56,7 +56,7 @@ function read(file) {
         if(key==='reference_handoff' && ['matched','unconfirmed','omitted','mismatch','none'].includes(value))continue;
         if(state.safe.error_code==='PROVIDER_IMAGE_GENERATION_FAILED') {
           if(key==='reason_source' && ['tool_event','model_report','none'].includes(value))continue;
-          if(key==='generation_reason' && ['rate_limit','content_policy','reference_path','input_size','authentication','permission',
+          if(key==='generation_reason' && ['region_unavailable','rate_limit','content_policy','reference_path','input_size','authentication','permission',
             'timeout','network','service_unavailable','invalid_request','not_reported'].includes(value))continue;
         }
       }

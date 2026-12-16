@@ -125,7 +125,7 @@ $goSetup = Join-Path $repo 'scripts\setup-opencode-go.ps1'
 & $goSetup -ExpectedRevision $revision -Apply
 ```
 
-已有支持 OpenCode Go 的 Broker 直接沿用。旧版缺少该能力时，用 `setup-sol.ps1 -ExpectedRevision $revision -EnableOpenCodeGo` 预览升级，确认后加 `-Apply`，并按其原维护流程处理在途任务。先在 [OpenCode Go 账户](https://opencode.ai/docs/console/go/) 关闭 Extra Usage，再由你本人在 D 控制台账户表单录入自己的 OpenCode Go 密钥。等控制台出现新鲜的账号额度和就绪状态，再通过该路线执行任务。
+先按[原生工具更新](native-tools.md)核对 Broker 的 inline_images 标记。已有该标记的 Broker 直接沿用。旧版缺少该能力时，用 `setup-sol.ps1 -ExpectedRevision $revision -EnableOpenCodeGo` 预览升级，确认后加 `-Apply`，并按其原维护流程处理在途任务。先在 [OpenCode Go 账户](https://opencode.ai/docs/console/go/) 关闭 Extra Usage，再由你本人在 D 控制台账户表单录入自己的 OpenCode Go 密钥。等控制台出现新鲜的账号额度和就绪状态，再通过该路线执行任务。
 
 ### 受保护 Responses API
 

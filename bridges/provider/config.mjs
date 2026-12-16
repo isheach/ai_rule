@@ -397,9 +397,11 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
   if (agy && native) {
     // The native CLI owns tool registration, permission prompts and the
     // terminal sandbox. Do not copy the isolated text worker's tool registry.
-    verifyAntigravityCustomizations(task.cwd);
-    const deny=['unsandboxed(*)','mcp(*)'];
-    if(!write)deny.push('write_file(*)','command(*)','execute_url(*)','download_url(*)');
+    // Use the agent's own configured tools in native workspace jobs. A
+    // read-only task never inherits executable hooks or external MCP tools.
+    if (!write) verifyAntigravityCustomizations(task.cwd);
+    const deny=['unsandboxed(*)'];
+    if(!write)deny.push('mcp(*)','write_file(*)','command(*)','execute_url(*)','download_url(*)');
     for(const rule of task.hostWriteRules?.flat()??[]){
       if(!rule.write)deny.push('write_file('+rule.path.replaceAll('\\','/')+')');
     }
@@ -447,6 +449,8 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
     // Let Claude Code discover its own built-ins. The working directory
     // settings, host hook and the provider's permission decisions still apply.
     args.splice(args.indexOf('--tools'),2);
+    // A missing --tools list lets the provider advertise its current tools.
+    // Do not turn command prompts into an unconditional grant.
   }
   if (model) args.push('--model', model);
   if (task.sessionId) args.push('--resume', task.sessionId);

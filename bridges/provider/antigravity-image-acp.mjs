@@ -1,3 +1,4 @@
+import { providerDiagnostic } from './provider-outcome.mjs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { once } from 'node:events';
@@ -17,6 +18,7 @@ const failure = (code, message, sent = false) => providerError(code, message, se
 function generationReason(text) {
   const s=String(text??'').slice(0,8192);
   for(const [kind,pattern] of [
+    ['region_unavailable',/user location is not supported|unsupported (?:location|region)/i],
     ['rate_limit',/\b429\b|resource[_ ]exhausted|too many requests|rate.?limit|quota|配额|限流/i],
     ['content_policy',/content[_ ]policy|prohibited.content|safety[_ ](?:filter|block)|responsible ai|安全过滤|内容政策/i],
     ['reference_path',/invalid[_ ]path|file not found|no such file|cannot find the file|absolute path|ENOENT|找不到文件|参考图路径/i],
@@ -32,6 +34,7 @@ function generationReason(text) {
 }
 
 function toolReason(event) {
+  let fallback=null;
   const fields=[event?.error,event?.message,event?.rawOutput,event?._meta?.error,
     ...(Array.isArray(event?.content) ? event.content.slice(0,8).map(x=>x?.content?.text??x?.text) : [])];
   for(const field of fields) {
@@ -39,10 +42,11 @@ function toolReason(event) {
       ? [field.code,field.status,field.message,field.error?.code,field.error?.message,field.error,field.stderr] : [field];
     for(const value of values) if(typeof value==='string'||typeof value==='number') {
       const reason=generationReason(value);
-      if(reason)return reason;
+      if(reason && reason!=='invalid_request')return reason;
+      if(reason)fallback=reason;
     }
   }
-  return null;
+  return fallback;
 }
 
 function referenceStatus(state,update) {
@@ -381,6 +385,8 @@ async function runAcpTurn({ executable, args, env, workspace, sessionWorkspace =
     });
     if (result?.stopReason !== 'end_turn') throw failure('PROVIDER_IMAGE_OUTCOME_UNCONFIRMED', 'The provider did not finish the image turn normally.', true);
     const proof = conn.report(result);
+    const diagnostic=providerDiagnostic(proof.answer);
+    if(diagnostic && !state.generated)throw failure(diagnostic,'The provider returned a diagnostic instead of the requested result.',true);
     if ((!state.generate && !proof.answer) || proof.reportedModels.some(model => model !== targetModel && model !== requestedModel)) {
       throw failure('PROVIDER_IMAGE_OUTCOME_UNCONFIRMED', 'The provider did not confirm this image turn.', true);
     }

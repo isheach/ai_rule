@@ -16,7 +16,7 @@ import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 import { executorSettingTools, taskSettingFields, withExecutorSettings } from '../model-settings.mjs';
 import { LIVE, PENDING } from '../runtime/runtime.mjs';
-import { imageToolFields, startImageReview, isDsfAttachment, validateImageRequest } from '../provider/image-admission.mjs';
+import { imageToolFields, startImageReview, isDsfAttachment, nativeFileTask, validateImageRequest } from '../provider/image-admission.mjs';
 
 const FAILURE = new Set([...WORKBUDDY_FAILURE, 'schedule_stopped', 'unknown', 'unknown_after_disconnect', 'not_accepted', 'blocked']);
 const safeText = value => redact(value).replace(/[A-Za-z]:\\[^\s"']+/g, '<local-path>');
@@ -289,6 +289,16 @@ export async function startPoolServer({
       }, context);
     }
     if (name === 'start_pool_task' || name === 'run_pool_task') {
+      // A bare request with named attachments is an isolated review. A
+      // workspace grant is never inferred from the mere presence of a file.
+      if(args.imageAttachments && ['Gemini','Antigravity Claude'].includes(args.backend) &&
+          !args.purpose?.includes('generation') && !args.permissionMode &&
+          [undefined,'default','text-only'].includes(args.capability) &&
+          !args.sessionId && !['commands','writes','writeScopes'].some(k=>args[k]?.length)) {
+        args={...args,permissionMode:'read-only',capability:'text-only'};
+      }
+      const nativeFiles=nativeFileTask(args);
+      if(nativeFiles) args=nativeFiles;
       const paths = isDsfAttachment(args) ? null : validateImageRequest(args);
       if (paths && args.newSession !== undefined && args.purpose!=='image_generation') throw Error('Image reviews already use fresh sessions. Omit newSession.');
       if (paths && isolatedImageHost) return isolatedImageHost.submit(context, args, paths, name === 'run_pool_task');
@@ -368,6 +378,7 @@ export async function startPoolServer({
     delete task.context;
     if(!runtime){delete task.role;delete task.parentId;}
     const purpose = task.purpose;
+    if(runtime && purpose==='image_generation' && !task.role) task.role='bitmap';
     delete task.purpose;
     if (!runtime) delete task.coordinatorMode;
     const override = pathFields(task);

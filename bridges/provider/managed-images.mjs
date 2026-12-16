@@ -189,6 +189,8 @@ export function createManagedImages(runtime,config,transport) {
       }))};
     },
     capabilities(){return {schema:1,transport:'agy-acp',model_selection:'provider',catalog_exhaustive:false,
+      workspace_tools:Object.entries(config.pool.providers).filter(([,v])=>v.enabled&&v.nativeTools).map(([k])=>k),
+      dsf:{transport:'openai-chat-completions',file_tool:'read_image',inline_attachments:true,output:'provider-tools'},
       models:[...new Set([...GEMINI_CATALOG,...claudes,...Object.values(config.pool.providers).flatMap(p=>p.models??[])])].filter(m=>
       config.pool.providers[m.startsWith('gemini-')?'gemini':'antigravity-claude']?.enabled),
       per_task_consent:true,structured_ui_review:!transport.answerImages,visual_answers:!!transport.answerImages,

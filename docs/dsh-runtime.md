@@ -21,7 +21,7 @@ Windows 构建需要 Rust MSVC、Python 3.12 或更新版本，以及已注册�
 
 ## 托管 DSF 的图片与故障恢复
 
-OpenCode Go DSF 的本机文字接口不接收图片。托管客户端关闭 `read_image`。旧会话续接时只在发送前把工具产生的图片替换成未收到像素的提示，保留工具文字、本地原图与原会话。回执的 `image_projection` 给出单次移除的最大张数、处理过的请求数和 `pixels_forwarded:false`。直接传入的用户图片会返回 `DSH_IMAGE_REVIEW_REQUIRED`。按用户授权先交给指定看图模型，将文字结论交给 DSF 实施，终审另行提交真实新截图。
+OpenCode Go 的托管 DSF 直接使用客户端的 read_image，也支持中央入口随单传图。新版 Broker 支持内联图片。回执用 image_transport 记录实际图片请求，用 image_projection 区分未重复发送的旧图片。请参阅 [原生工具与更新步骤](native-tools.md)。
 
 本机环境探测遇到临时资源错误时只再探测一次。运行中额度暂不可查时，在原任务内保留待发送的请求，受原截止时间和取消信号约束，单次最多等待 12 分钟。回执通过 `quota_wait` 显示等待，通过 `quota_recovery` 显示恢复次数和上次等待时间。Windows 上游查询超时为 15 秒，本地进程和通信合计留出 22 秒。同一凭据共享刷新，排队和运行中的任务对暂不可用的查询采用最长 15 秒的退避间隔。密钥错误、限流、余额限制等仍按原策略停止。不会因此重发已经提交的模型请求。
 
@@ -47,15 +47,15 @@ DSF 发出的单次请求达到 256 KiB 后，框架只缩短较早的长工具�
 
 若工作进程已结束且有实际推理超时或响应中断的记录，框架标明 `upstream_outcome:unknown`。上游可能已产生用量。核对原任务、活动状态和落盘进度后，按用户授权沿原会话接续未完成的工作。不能自动重发原请求，也不把它算作执行者放弃。仍在运行或状态未知时继续观察原任务。
 
-### Gemini 生图与图片交付
+### 反重力生图与图片交付
 
-中央订阅入口收到 Gemini 独立生图或按图重绘请求，直接调用 `start_pool_task`。使用 `backend:"Gemini"`、`purpose:"image_generation"`、`capability:"workspace-write"`、`permissionMode:"workspace-write"`、`acceptAntigravityUsage:true` 和指定型号。按原路径派发，保留 `cwd`、`prompt`、新任务键和原调用方。不必先查模型菜单或做预检。可用 `writes:[{mode:"create",path:"D:\\project\\cover.png"}]` 指向工作区内新文件，省略时自动命名。支持 PNG 和 JPEG。按图重绘时另传 1 至 4 张已授权的 `imageAttachments` 与 `acceptImageAttachments:true`。不传旧会话、命令或目录写入范围。每次生成一张。成功须有 `dispatched:true`、`status:"completed"` 及 `generated_image`，按 `cwd` 下的 `relative_path` 核对文件和 `sha256`。Gemini 提供绘图说明不等于已生图。
+中央订阅入口收到 Gemini 或反重力 Claude 工具生图或按图重绘请求，直接调用 `start_pool_task`。使用指定的 `backend:"Gemini"` 或 `backend:"Antigravity Claude"`、`purpose:"image_generation"`、`capability:"workspace-write"`、`permissionMode:"workspace-write"`、`acceptAntigravityUsage:true` 和指定型号。按原路径派发，保留 `cwd`、`prompt`、新任务键和原调用方。不必先查模型菜单或做预检。可用 `writes:[{mode:"create",path:"D:\\project\\cover.png"}]` 指向工作区内新文件，省略时自动命名。支持 PNG 和 JPEG。按图重绘时另传 1 至 4 张已授权的 `imageAttachments` 与 `acceptImageAttachments:true`。不传旧会话、命令或目录写入范围。每次生成一张。成功须有 `dispatched:true`、`status:"completed"` 及 `generated_image`，按 `cwd` 下的 `relative_path` 核对文件和 `sha256`。模型提供绘图说明不等于已生图。
 
 旧聊天如果缓存了只支持 Terra 生图的 MCP 进程，先用原任务键核对是否已受理。仅在明确未投送时，使用本机注册的 Node 和同一套 `bridges/provider/vision-cli.mjs pool start --config <原 pool.local.json 绝对路径>`，从标准输入传不含 `context` 的同一 JSON 请求。原键、原模型与授权不变。用同一入口 `pool get` 或 `pool wait` 查询。投送后不重复发送。
 
-生图工具只运行在独立的 Google 会话内。中央服务核实工具完成事件，从同一会话的临时目录读取成图，按输出扩展名编码，并在项目授权内新建文件。原看图进程、反重力 Claude 和普通文本路径的工具权限保持不变。文件已存在时请换新文件名。
+生图工具只运行在独立的 Google 会话内。中央服务核实工具完成事件，从同一会话的临时目录读取成图，按输出扩展名编码，并在项目授权内新建文件。调用者与实际生图的 Google 图片模型分开署名。文件已存在时请换新文件名。
 
-生图回执的 `attachments` 与 `attachment_sizes` 分别记录交给 Gemini 的附件数和实际尺寸。`reference_handoff` 反映生图工具参数中的参考图路径是否与暂存副本相符。`matched` 表示路径和顺序一致，`unconfirmed` 表示上游未返回可核对的参数，`mismatch` 或 `omitted` 时不要宣称工具严格使用了这些参考图。该字段不决定是否派发。
+生图回执的 `attachments` 与 `attachment_sizes` 分别记录交给 Google 的附件数和实际尺寸。`reference_handoff` 反映生图工具参数中的参考图路径是否与暂存副本相符。`matched` 表示路径和顺序一致，`unconfirmed` 表示上游未返回可核对的参数，`mismatch` 或 `omitted` 时不要宣称工具严格使用了这些参考图。该字段不决定是否派发。
 
 Google 生图工具返回失败时，DSH 在原会话短暂等候补充说明，不再发起调用。`generation_reason` 是经过筛选的错误分类。`reason_source` 为 `tool_event` 时来自工具回执，`model_report` 仅代表模型的解释，`none` 表示未取得具体原因。遇到 `not_reported` 不推断为额度、网络或内容问题。失败后不自动补发。
 

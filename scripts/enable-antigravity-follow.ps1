@@ -3,8 +3,9 @@
 param(
     [Parameter(Mandatory)][string]$RuntimeConfig,
     [Parameter(Mandatory)][ValidatePattern('^gemini-[a-z0-9_.:-]{1,110}$')][string]$GeminiModel,
-    [Parameter(Mandatory)][ValidatePattern('^claude-(sonnet|opus|haiku)-[a-z0-9_.:-]{1,100}$')][string]$ClaudeModel,
+    [Parameter(Mandatory)][ValidatePattern('^claude-[a-z0-9][a-z0-9_.:-]{0,110}$')][string]$ClaudeModel,
     [string]$Proxy,
+    [switch]$EnableNativeTools,
     [switch]$Apply,
     [switch]$AcceptLocalLoginGeneration
 )
@@ -121,7 +122,7 @@ function Set-PoolConfiguration([IO.FileInfo]$File, $Original, $Configuration) {
 
 try {
     if ($Apply -and !$AcceptLocalLoginGeneration) { throw 'LOGIN_GENERATION_CONSENT_REQUIRED' }
-    if ($GeminiModel -cnotmatch '^gemini-[a-z0-9_.:-]{1,110}$' -or $ClaudeModel -cnotmatch '^claude-(sonnet|opus|haiku)-[a-z0-9_.:-]{1,100}$') {
+    if ($GeminiModel -cnotmatch '^gemini-[a-z0-9_.:-]{1,110}$' -or $ClaudeModel -cnotmatch '^claude-[a-z0-9][a-z0-9_.:-]{0,110}$') {
         throw 'INVALID_MODEL_SLUG'
     }
     if ($Proxy) {
@@ -200,6 +201,12 @@ try {
                     capabilities = @{ readOnly = $false; workspaceWrite = $false; commands = $false } }
                 if ($Proxy) { $settings.proxy = $Proxy }
                 $providers | Add-Member -NotePropertyName $route[0] -NotePropertyValue $settings
+            }
+            Set-PoolConfiguration $poolFile $pool.bytes $pool.value
+        }
+        elseif ($EnableNativeTools) {
+            foreach ($provider in @($gemini,$claude)) {
+                $provider | Add-Member -NotePropertyName nativeTools -NotePropertyValue $true -Force
             }
             Set-PoolConfiguration $poolFile $pool.bytes $pool.value
         }

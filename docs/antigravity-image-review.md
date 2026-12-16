@@ -4,6 +4,8 @@ This repository includes the image bridge, native sources and isolated tests. Th
 
 The managed runtime is the sole admission point. A host must provision an isolated AppContainer with a dedicated Google login, a verified Windows native reader, and the fixed single-process worker. The original text routes, per-chat source, project trust checks and context verification remain in place. The two standard MCP entries share one installation. The optional second Codex home is restricted to projects trusted by both registries.
 
+The [native workspace guide](native-tools.md) covers file-tool jobs, DSF inline input and the separate Google image tool. Both Gemini and Antigravity Claude can request the image tool on this transport. A Google tool receipt does not identify the selected chat model as a native bitmap generator.
+
 ## Calling a review
 
 Use a fresh context from the registered pool or Sol helper. The authorized upstream caller selects the files and records its decisions on the handoff. Follow the local user's delegation for attachments and Google usage. Only send those named files. Use a fresh task key. Keep image bytes and local paths out of the prompt. The optional status tool reports suggestions. Submit the requested model even if absent from those suggestions. The official ACP server selects the model and effort. A rejected selection or a conflicting response is returned to the caller without switching models.

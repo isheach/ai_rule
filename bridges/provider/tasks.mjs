@@ -250,7 +250,7 @@ export class ProviderTasks extends EventEmitter {
 
   configuredProviders() {
     return Object.entries(this.config).filter(([, config]) => config.enabled).map(([backend, config]) => ({
-      backend, transport: usesAntigravity(backend) ? 'agy-cli' : 'claude-cli',
+      backend, ...(config.nativeTools?{tool_policy:'native'}:{}), transport: usesAntigravity(backend) ? 'agy-cli' : 'claude-cli',
       ...(config.model ? { configured_model: config.model } : {}),
       ...(forwardsTextModel(backend, config) ? { model_selection: 'provider' } : config.models ? { allowed_models: config.models } : {}),
       ...(config.version ? { configured_cli_version: config.version } : {}),

@@ -727,6 +727,7 @@ export class DshRuntime extends EventEmitter {
     const quotaCheck = task.quota_check ? { quota_check: task.quota_check } : {};
     const stage = task.preflight_stage ? { preflight_stage: task.preflight_stage } : {};
     return { status, ...attemptReceipt(managedAttempt(task, this.state.tasks)), backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
+      ...(task.tool_diagnostic?{tool_diagnostic:task.tool_diagnostic}:{}),
       ...(task.image_transport || task.image_paths ? {attachments:task.image_transport?.count??0,
         dispatched:task.image_transport?.accepted??false, image_transport:task.image_transport??null} : {}),
       ...(task.image_projection ? { image_projection: task.image_projection } : {}),
@@ -1395,6 +1396,7 @@ export class DshRuntime extends EventEmitter {
       }
       record.receipt = result.receipt ?? null;
       delete record.input;
+      delete record.image_paths;
       if (result.receipt?.session_id) dsf.harness_session_id = result.receipt.session_id;
       dsf.last_activity_at = record.finished_at;
       dsf.checkpoint = { task_id: taskId, at: record.finished_at, session_id: dsf.harness_session_id ?? null, run_epoch: record.run_epoch ?? null };
@@ -1425,6 +1427,13 @@ export class DshRuntime extends EventEmitter {
     control.requests++;
     let response;
     let inferenceStarted, sentImages=0;
+    // Preserve the category of an actual tool failure, even when the
+    // inference following that tool later times out. Never save its contents.
+    if(!task.tool_diagnostic && body?.messages?.some?.(m=>m.role==='tool' &&
+        /SetNamedSecurityInfoW failed \(Win32 5\): grantWrite\(/.test(typeof m.content==='string'?m.content:
+          Array.isArray(m.content)?m.content.map(p=>p?.text).join('') : ''))){
+      this.commit(next=>{next.tasks[task.id].tool_diagnostic='WINDOWS_WORKSPACE_ACL_DENIED';});
+    }
     try {
       if(task.image_paths && !control.attachments){
         try {

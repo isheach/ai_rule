@@ -1632,7 +1632,7 @@ test('formal MCP persists per-root routes and tracks DSF plus both AGY providers
     await assert.rejects(submit('mode4-provider-no-consent'), /authorized coordinator/i);
     await assert.rejects(submit('mode4-provider-no-tools', { capability: 'workspace-read', acceptAntigravityUsage: true }), /read-only, text-only/i);
     await assert.rejects(submit('mode4-provider-no-image', { acceptAntigravityUsage: true, acceptImageAttachments: true,
-      imageAttachments: [{ relativePath: 'sample.png' }] }), /read-only Antigravity session/i);
+      imageAttachments: [{ relativePath: 'sample.png' }] }), /OpenCode Go executor explicitly/i);
     const anotherRootContext = contextFor(anotherRoot);
     const mode4Hold = 'mode4-dsh-only';
     await peer.call('hold_dispatch_path', { context: anotherRootContext, holdId: mode4Hold, allowedAgents: ['dsh'] });

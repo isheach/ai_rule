@@ -9,7 +9,8 @@ import { sanitizeProviderText } from './protocol.mjs';
 import { deliverGeneratedImage, ensureNewOutput } from './image-generation.mjs';
 
 const running = new Set(['preparing', 'running']);
-const safeCodes = new Set(['PROVIDER_CANCELLED', 'PROVIDER_TIMEOUT', 'PROVIDER_IMAGE_PROFILE_UNVERIFIED', 'PROVIDER_IMAGE_UNSUPPORTED',
+const safeCodes = new Set(['PROVIDER_REGION_UNAVAILABLE','PROVIDER_REMOTE_ERROR','PROVIDER_RATE_LIMIT','PROVIDER_AUTH_REQUIRED','PROVIDER_PERMISSION_DENIED',
+  'PROVIDER_CANCELLED', 'PROVIDER_TIMEOUT', 'PROVIDER_IMAGE_PROFILE_UNVERIFIED', 'PROVIDER_IMAGE_UNSUPPORTED',
   'PROVIDER_IMAGE_OUTPUT_EXISTS','PROVIDER_IMAGE_OUTPUT_MISSING','PROVIDER_IMAGE_GENERATION_MISSING','PROVIDER_IMAGE_GENERATION_FAILED','PROVIDER_IMAGE_OUTPUT_FAILED',
   'PROVIDER_SELECTION_UNCONFIRMED','PROVIDER_CONFIG_OPTION_UNAVAILABLE','PROVIDER_EFFORT_UNAVAILABLE',
   'PROVIDER_IMAGE_INPUT_INVALID', 'PROVIDER_IMAGE_INPUT_LIMIT', 'PROVIDER_IMAGE_READ_REFUSED', 'PROVIDER_IMAGE_READER_UNAVAILABLE',
@@ -97,7 +98,7 @@ export function createIsolatedImageHost({ entry, stateDirectory, authorize, laun
       const outcome = { admission: unknown ? 'unknown' : task.sent ? 'accepted' : 'not_accepted',
         status: unknown ? 'unknown_after_disconnect' : error.code === 'PROVIDER_CANCELLED' ? 'cancelled' : 'failed',
         safe: { error_code: safeCodes.has(error.code) ? error.code : 'PROVIDER_IMAGE_OUTCOME_UNCONFIRMED',
-          ...(task.generate && task.sent ? {selected_model:grant.model} : {}),
+          ...(task.sent ? {selected_model:grant.model} : {}),
           ...(task.generate && task.sent && deliveredSizes ? {attachment_sizes:deliveredSizes} : {}),
           ...(error.referenceStatus ? {reference_handoff:error.referenceStatus} : {}),
           ...(error.generationReason ? {generation_reason:error.generationReason,reason_source:error.reasonSource} : {}),

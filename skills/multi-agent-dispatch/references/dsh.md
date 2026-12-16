@@ -5,7 +5,7 @@
 
 ## 选择入口
 
-桥接器启动 DSH headless，预检查固定配置 `opencode-go / deepseek-v4.1-flash / max`。OpenCode Go 只提供推理服务及额度。DSH 任务由其原生工具循环完成。
+桥接器启动 DSH headless，预检查固定配置 `opencode-go / deepseek-v4.1-flash / max`。OpenCode Go 只提供推理服务及额度。DSH 任务由其原生工具循环完成。DSF 可以直接调用 read_image，或在中央入口随单传 imageAttachments、acceptImageAttachments=true 和 purpose=image_recognition。此时使用 OpenCode Go，无需 Google 用量。确认 image_transport.accepted、附件数和实际回答。生图任务若由 DSF 编程绘制，分别标注源码作者和渲染者。不得自动改派。
 
 | 入口 | 适用情况 | 提交和找回 |
 |---|---|---|

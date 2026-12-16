@@ -1,3 +1,4 @@
+import { providerDiagnostic } from './provider-outcome.mjs';
 import { createHash } from 'node:crypto';
 import { redact } from '../dsh/core.mjs';
 import { PROVIDER_SESSION_ID, sameProviderPath, usesAntigravity } from './config.mjs';
@@ -213,6 +214,8 @@ export class ProviderStream {
     if (this.pending) this.line(this.pending);
     const end = this.terminal;
     const diagnostic = `${this.stderr}\n${end?.error ?? ''}`;
+    const upstream=usesAntigravity(this.task.backend) &&
+      (providerDiagnostic(end?.answer)??providerDiagnostic(end?.error)??providerDiagnostic(end?.error?.message)??providerDiagnostic(this.stderr));
     const failure = authorization.test(diagnostic) ? ['PROVIDER_AUTH_REQUIRED', 'The native CLI requires a valid local sign-in.']
       : badModel.test(diagnostic) ? ['PROVIDER_MODEL_UNAVAILABLE', 'The native CLI did not accept the configured provider model.'] : null;
     const textDelivered = this.nativeTextOnly && this.initialized && end?.status === 'completed'
@@ -224,6 +227,10 @@ export class ProviderStream {
     if (this.scopeMismatch) {
       errorCode = 'PROVIDER_SCOPE_MISMATCH';
       message = 'The provider stream did not confirm the original session, workspace or allowed tools. Inspect the original receipt.';
+    } else if (upstream) {
+      status='failed';
+      errorCode=upstream;
+      message='The provider returned a diagnostic, not a task result.';
     } else if (failure && !this.initialized) {
       status = 'not_accepted';
       [errorCode, message] = failure;
@@ -245,7 +252,7 @@ export class ProviderStream {
         [errorCode, message] = failure ?? ['PROVIDER_CLI_FAILED', 'The native CLI reported a non-success outcome.'];
       }
     }
-    const verified = !this.malformed && !this.scopeMismatch && end;
+    const verified = !this.malformed && !this.scopeMismatch && !upstream && end;
     const cumulativeUsage = verified ? end.cumulativeUsage : null;
     const usage = !verified ? null : this.task.backend === 'claude' ? end.usage
       : this.task.sessionId ? usageDelta(cumulativeUsage, previous?.cumulative_usage) : cumulativeUsage;

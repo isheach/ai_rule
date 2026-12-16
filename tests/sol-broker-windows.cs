@@ -542,6 +542,12 @@ namespace AiRule.Sol.Windows
             byte[] key = OpenCodeGo.CredentialBytes(keyText);
             byte[] second = OpenCodeGo.CredentialBytes(otherKey);
             byte[] payload = OpenCodeGo.ValidateChatRequest(Parse(chat), key, session);
+            const string png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            string visual = chat.Replace("\"test phrase\"", "[{\"type\":\"text\",\"text\":\"test phrase\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + png + "\"}}]");
+            Check(System.Text.Encoding.UTF8.GetString(OpenCodeGo.ValidateChatRequest(Parse(visual),key,session)).Contains(png), "Go must forward inline pixels.");
+            foreach(var bad in new[] { "file:///tmp/a.png", "https://example.invalid/a.png", png.Replace("png","jpeg"), "data:image/png;base64,AAAA" })
+                Reject(() => OpenCodeGo.ValidateChatRequest(Parse(visual.Replace(png,bad)), key, session), "Only well-formed inline images are supported.");
+            Reject(() => OpenCodeGo.ValidateChatRequest(Parse(visual.Replace("\"user\"","\"system\"")), key, session), "System frames cannot import images.");
             Reject(() => OpenCodeGo.ValidateChatRequest(Parse(chat.Replace("deepseek-v4.1-flash", "another-model")), key, session), "Go must enforce its fixed model.");
             Reject(() => OpenCodeGo.ValidateChatRequest(Parse(chat.Replace("test phrase", keyText)), key, session), "Go must reject its credential in a model prompt.");
             string credentials = Path.Combine(directory, "opencode-go-test");

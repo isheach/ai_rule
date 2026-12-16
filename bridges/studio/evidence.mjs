@@ -26,6 +26,12 @@ export function evidence(receipt={},assignment={}){
   if(img)steps.push(actor+' 调用 Google generate_image 生成位图');
   else if(seen)steps.push(actor+' 收到图片并返回文字');
   else if(text)steps.push(actor+' 返回文字');
+  const tools=Object.entries(receipt.tool_requests??{}).filter(([n,count])=>short(n)&&Number.isSafeInteger(count)&&count>0);
+  if(tools.length)steps.push('客户端工具 '+tools.map(([n,count])=>n+' × '+count).join('，'));
+  const calls=receipt.receipt?.native_tool_calls;
+  if(Number.isSafeInteger(calls)&&calls>0)steps.push('原生工具调用 '+calls+' 次');
+  if(receipt.tool_diagnostic)steps.push(receipt.tool_diagnostic);
+  if(receipt.error_code)steps.push('错误 '+receipt.error_code);
   const verified=!!(role==='bitmap'?img:role==='vision'?seen:
     ['discussion','advice','review','prompt'].includes(role)?text:false);
   return {requested:short(assignment.backend)??provider??null,role,deliverable:roles[role],entry:assignment.entry??'dsh-framework',
