@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { RuntimeError } from './store.mjs';
-import { antigravityEnvironment } from '../provider/antigravity-network.mjs';
+import { antigravityEnvironment, googleProxy } from '../provider/antigravity-network.mjs';
 import { verifyAntigravityCustomizations } from '../provider/config.mjs';
 import { parseAntigravityUsageJson } from './antigravity-quota.mjs';
 
@@ -68,7 +68,7 @@ const removeEmpty = directory => { try { fs.rmdirSync(directory); } catch { /* N
 const asksForNewVersion = (payload, diagnostic = '') => versionErrorCodes.has(payload?.error?.code) || versionErrorCodes.has(payload?.status)
   || obsoleteVersion.test(diagnostic);
 
-export function createAntigravityQuotaReader({ proxy, executable: configured, version, expectedGroups,
+export function createAntigravityQuotaReader({ proxy, followWindowsVpn, executable: configured, version, expectedGroups,
   programPin, readUsageJson, readLegacy, clock = Date.now } = {}) {
   if (!programPin && !officialCli(configured)) return undefined;
   const quotaError = code => {
@@ -128,7 +128,7 @@ export function createAntigravityQuotaReader({ proxy, executable: configured, ve
     try { cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-official-antigravity-quota-')); }
     catch { throw quotaError('ANTIGRAVITY_QUOTA_UNAVAILABLE'); }
     let env;
-    try { env = { ...cliEnvironment(proxy), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }; }
+    try { env = { ...cliEnvironment(googleProxy({proxy,followWindowsVpn})), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }; }
     catch {
       removeEmpty(cwd);
       throw quotaError('ANTIGRAVITY_QUOTA_UNAVAILABLE');
@@ -195,7 +195,7 @@ export function createAntigravityQuotaReader({ proxy, executable: configured, ve
   };
 }
 
-export function openAntigravityWindow({ proxy, executable: configured } = {}) {
+export function openAntigravityWindow({ proxy, followWindowsVpn, executable: configured } = {}) {
   const unavailable = () => new RuntimeError('ANTIGRAVITY_CLI_UNAVAILABLE', '未找到可打开的 Windows Antigravity CLI。请在已打开的 Antigravity 中输入 /usage。', 409);
   const executable = officialCli(configured);
   if (!regularFile(executable)) throw unavailable();
@@ -207,7 +207,7 @@ export function openAntigravityWindow({ proxy, executable: configured } = {}) {
     + "$app=Start-Process -FilePath $env:AI_RULE_QUOTA_CLI -WorkingDirectory $env:AI_RULE_QUOTA_DIRECTORY -WindowStyle Normal -PassThru; "
     + "[Console]::WriteLine('opened'); $app.WaitForExit() "
     + "} finally { try { [System.IO.Directory]::Delete($env:AI_RULE_QUOTA_DIRECTORY,$false) } catch {} }";
-  const env = cliEnvironment(proxy);
+  const env = cliEnvironment(googleProxy({proxy,followWindowsVpn}));
   Object.assign(env, { AI_RULE_QUOTA_CLI: executable, AI_RULE_QUOTA_DIRECTORY: scratch });
   const child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
     cwd: path.dirname(powershell), env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']

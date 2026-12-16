@@ -9,7 +9,7 @@ export { textReplyOnly };
 import { redact } from '../dsh/core.mjs';
 import { canonicalDirectoryWithin, DENY_READ, isInside, normalizeTaskAuthorization, pathKey } from '../hy4/policy.mjs';
 import { DSH_TIMEOUT_MS } from '../task-lifecycle.mjs';
-import { antigravityEnvironment, isAntigravityProxy } from './antigravity-network.mjs';
+import { antigravityEnvironment, googleProxy, isAntigravityProxy } from './antigravity-network.mjs';
 
 const executables = Object.freeze({ gemini: 'agy', claude: 'claude', 'antigravity-claude': 'agy' });
 export const usesAntigravity = backend => executables[backend] === 'agy';
@@ -17,7 +17,7 @@ export const usesAntigravity = backend => executables[backend] === 'agy';
 // serves image registration and diagnostics, not live account availability.
 export const forwardsTextModel = (backend, config) => usesAntigravity(backend) && config?.strictTextOnly === true;
 const providerKeys = ['nativeTools', 'enabled', 'executable', 'model', 'version', 'capabilities'];
-const antigravityKeys = ['proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
+const antigravityKeys = ['followWindowsVpn', 'proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
 const capabilityKeys = ['readOnly', 'workspaceWrite', 'commands'];
 const taskKeys = ['backend', 'prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability',
   'writes', 'writeScopes', 'commands', 'sessionId', 'newSession', 'authorizationNote', 'model', 'parentIdempotencyKey', 'dispatchPath', 'acceptAntigravityUsage'];
@@ -75,6 +75,8 @@ export function validateProviderConfig(providers = {}) {
       invalid(`executable must be the absolute path of the native ${basename(backend)} program.`);
     }
     if (value.model !== undefined && !validModel(backend, value.model)) invalid('model must be a non-secret provider model slug.');
+    if (value.followWindowsVpn !== undefined && (typeof value.followWindowsVpn!=='boolean' || (value.followWindowsVpn && value.proxy!==undefined)))
+      invalid('Select either Windows VPN routing or a fixed proxy.');
     if (value.proxy !== undefined && !isAntigravityProxy(value.proxy)) invalid('proxy must be an approved loopback HTTP proxy.');
     if (value.requireUsageConsent !== undefined && typeof value.requireUsageConsent !== 'boolean') invalid('requireUsageConsent must be boolean.');
     if (value.strictTextOnly !== undefined && typeof value.strictTextOnly !== 'boolean') invalid('strictTextOnly must be boolean.');
@@ -317,7 +319,7 @@ function providerProcess(backend, config, workspaceRoot) {
   const executable = resolveExecutable(backend, config, workspaceRoot);
   const env = childEnvironment();
   if (config.pinnedTextProgram) env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
-  return { executable, env: usesAntigravity(backend) ? antigravityEnvironment(env, config.proxy) : env };
+  return { executable, env: usesAntigravity(backend) ? antigravityEnvironment(env, googleProxy(config)) : env };
 }
 
 export function bindAgyProgramPin(backend, configured, pin) {

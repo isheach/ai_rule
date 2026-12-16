@@ -31,3 +31,9 @@ Google 入口传 acceptAntigravityUsage=true，随单图片另传 acceptImageAtt
 3. 按 [Windows 安装说明](windows-framework-install.md) 核对空闲，更新中央源码和托管规则，重启中央任务后用 probe 核对。旧聊天的 MCP 进程需要重连才会读取新工具说明。回滚时恢复原提交与配置并重启中央任务，保留原任务账本。
 
 4. 如果回执含 WINDOWS_WORKSPACE_ACL_DENIED，表示原生工具在 Windows 写入准备时实际遇到拒绝。先确认目标是用户独立拥有的工作目录。scripts/repair-dsh-workspace.ps1 -Workspace <绝对目录> 只预览。用户明确授权该目录时加 -Apply，备份后仅给当前所有者补目录本身的 TakeOwnership，不继承，不改拒绝规则。恢复用相同目录与 -Restore <备份路径>。原生客户端首次开启写入环境可能另行设置工作目录下的权限，因此不要对混合多项目的父目录套用。服务从不自动修改项目权限。若只有已有文件报 FILE_ACCESS_DENIED，请在原授权工作目录新建独立输出目录并保留原件。不要复用其他工具生成的同名旧文件，也不要把历史权限错误归入新任务。
+
+## Windows 上按连接选择反重力网络
+
+可在本机的两个反重力入口设置 followWindowsVpn=true，并移除固定的 proxy 字段。此选项仅供同时使用快连驱动模式与 v2rayN 系统代理的 Windows 用户选择，不会启动、停止或切换任一 VPN。DSH 在启动新的 Google 客户端时读取本机状态，短期缓存三秒。快连主程序、网络子进程和活动默认路由同时存在时优先使用快连。两种出口同时启用时会先检查快连能否访问 Google 的公开服务。快连未连接或该检查失败时，只使用 Windows 已启用且由 v2rayN 或其子进程监听的本机代理端口。没有合适出口时不投送，不自动重发或改变账号。Google 的地区和额度限制仍适用。
+
+独立图片进程需要 Windows 允许该应用容器访问本机代理。回环权限可覆盖其他本机端口，必须单独授权，不应对所有应用开放。去掉 followWindowsVpn 并恢复原代理配置即可还原网络策略。OpenCode Go 继续遵循自己的路由。

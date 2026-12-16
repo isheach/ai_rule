@@ -52,7 +52,7 @@ export async function startDaemon(config, { broker, worker, clock, installMigrat
   let antigravityProgramPin = fixedProgram;
   let providerAccountKey = createAgyLoginEvidence(config);
   const agyProxy = agyProvider?.proxy ?? config.pool.providers?.gemini?.proxy ?? config.pool.providers?.['antigravity-claude']?.proxy;
-  const agyConnection = { proxy: agyProxy, executable: agyProvider?.executable, version: agyProvider?.version,
+  const agyConnection = { proxy: agyProxy, followWindowsVpn:agyProvider?.followWindowsVpn, executable: agyProvider?.executable, version: agyProvider?.version,
     ...(agyGroups.length ? { expectedGroups: agyGroups } : {}) };
   const http = createRuntimeHttp({ port: config.port, clock, verifyAdmission, scoped: Boolean(policy),
     launchAntigravity: () => openAntigravityWindow(agyConnection) });

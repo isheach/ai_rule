@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { providerError, SAFE_PROVIDER_KEY } from './config.mjs';
+import { googleProxy } from './antigravity-network.mjs';
 import { readImageAttachments } from './image-attachments.mjs';
 import { createIsolatedImageHost,studioSource } from './isolated-image-host.mjs';
 import { isAntigravityGeneration, validateImageRequest } from './image-admission.mjs';
@@ -52,7 +53,7 @@ export function createNativeVision(config) {
     launch(grant){
       recover();
       verified(bin,'VisionWorker.exe',pin.worker);verified(bin,'DSH.ImageAttachmentReader.exe',pin.reader);
-      const configured=config.pool.providers[grant.backend].proxy;
+      const configured=googleProxy(config.pool.providers[grant.backend]);
       const sessionWorkspace=path.join(base,'data','workspace');
       const mode=grant.output ? {args:['generate'],
         stageImages:(images,signal)=>stageReferences(sessionWorkspace,images,readerPath,signal),

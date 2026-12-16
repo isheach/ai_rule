@@ -7,6 +7,7 @@ import {ProviderStream} from '../bridges/provider/protocol.mjs';
 import {validateImageRequest,nativeFileTask,dsfAttachmentPaths} from '../bridges/provider/image-admission.mjs';
 import {resolveDispatch} from '../bridges/dispatch/policy.mjs';
 import {evidence} from '../bridges/studio/evidence.mjs';
+import {chooseWindowsVpn,googleProxy} from '../bridges/provider/antigravity-network.mjs';
 import {resolveSettings} from '../bridges/model-settings.mjs';
 
 const img={type:'image_url',image_url:{url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}};
@@ -89,4 +90,15 @@ test('bitmap attribution requires a successful Google tool record, not the selec
   assert.equal(receipt.returned_model,null);
   assert.equal(evidence({...r,status:'failed'}).output,null);
   assert.equal(evidence({...r,generated_image:{sha256:'a'.repeat(64)}}).output,null);
+});
+
+test('Windows VPN preference applies only to opted-in Google clients',()=>{
+  const both={tunnelReady:true,proxyEnabled:true,localPort:10808,ownedByV2rayN:true};
+  assert.equal(chooseWindowsVpn(both),undefined);
+  const backup={...both,tunnelReady:false};
+  assert.equal(chooseWindowsVpn(backup),'http://127.0.0.1:10808');
+  for (const bad of [{ownedByV2rayN:false},{proxyEnabled:false},{localPort:65536},{localPort:0}])
+    assert.throws(()=>chooseWindowsVpn({...backup,...bad}),{code:'PROVIDER_IMAGE_NETWORK_UNAVAILABLE'});
+  assert.equal(googleProxy({}),undefined);
+  assert.equal(googleProxy({proxy:'http://127.0.0.1:9090'}),'http://127.0.0.1:9090');
 });
