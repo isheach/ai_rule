@@ -7,7 +7,7 @@ import { publishImage, readImageAttachments, validateImageAttachmentPaths } from
 
 export function outputPlan(workspace, args, id) {
   const writes = args.writes === undefined || (Array.isArray(args.writes) && !args.writes.length)
-    ? [{mode:'create',path:path.join(workspace.cwd,'gemini-'+id+'.png')}] : args.writes;
+    ? [{mode:'create',path:path.join(workspace.cwd,(/claude/i.test(args.backend)?'claude-':'gemini-')+id+'.png')}] : args.writes;
   const task=imageOutputScope(workspace.grant,{...args,writes});
   const file=task.writes[0].path;
   const [relative]=validateImageAttachmentPaths([path.relative(workspace.cwd,file)]);

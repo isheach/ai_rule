@@ -75,7 +75,7 @@ export class ProviderStream {
     this.onScopeMismatch = onScopeMismatch;
     this.onReady = onReady;
     this.nativeTextOnly = task.capability === 'text-only' && (launch.permissionMode === 'strict' || task.backend === 'claude');
-    this.checkCatalog = verifyCatalog || !this.nativeTextOnly;
+    this.checkCatalog = !launch.nativeTools && (verifyCatalog || !this.nativeTextOnly);
     this.pending = '';
     this.stderr = '';
     this.initialized = false;
@@ -129,7 +129,7 @@ export class ProviderStream {
     if (this.checkCatalog && !verifiedInitTools(value.tools, this.launch)) return this.forbid('tool_registry');
     if (usesAntigravity(this.task.backend)) {
       if (this.checkCatalog && !this.launch.tools.every(tool => value.tools.includes(tool))) return this.forbid('tool_registry');
-      if (value.agent !== this.launch.agent) return this.forbid('agent');
+      if (!this.launch.nativeTools && value.agent !== this.launch.agent) return this.forbid('agent');
       if (value.permission_mode !== expectedMode) return this.forbid('permission_mode');
       if (value.model !== this.launch.model) return this.forbid('model');
     } else {
@@ -144,7 +144,9 @@ export class ProviderStream {
   }
 
   tool(name) {
-    if (!this.launch.tools.includes(name)) return this.forbid();
+    if (this.launch.nativeTools) {
+      if(typeof name!=='string'||!/^[a-zA-Z0-9_.:-]{1,128}$/.test(name))return this.forbid('tool_name');
+    } else if (!this.launch.tools.includes(name)) return this.forbid();
     this.toolRequests.set(name, (this.toolRequests.get(name) ?? 0) + 1);
   }
 
@@ -162,7 +164,7 @@ export class ProviderStream {
     if (event.event === 'init') this.init(event.init, event.conversation_id, this.launch.permissionMode ?? 'request-review');
     if (event.event === 'step_update') {
       const step = event.step_update;
-      if (step?.subagent_info) return this.forbid();
+      if (step?.subagent_info && !this.launch.nativeTools) return this.forbid();
       const name = step?.tool_name ?? step?.tool_info?.name;
       if (this.launch.permissionMode === 'strict' && step?.step_type === 'tool' && typeof name === 'string'
         && !this.launch.tools.includes(name)) return this.forbid();

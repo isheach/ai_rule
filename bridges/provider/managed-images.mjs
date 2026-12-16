@@ -5,8 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { providerError, SAFE_PROVIDER_KEY } from './config.mjs';
+import { readImageAttachments } from './image-attachments.mjs';
 import { createIsolatedImageHost,studioSource } from './isolated-image-host.mjs';
-import { isGeminiGeneration, validateImageRequest } from './image-admission.mjs';
+import { isAntigravityGeneration, validateImageRequest } from './image-admission.mjs';
 import { collectGeneratedImage, ensureNewOutput, outputPlan, stageReferences } from './image-generation.mjs';
 import { normalizeBackend } from '../dispatch/policy.mjs';
 import { pathFields, authorizeDispatchCaller, assertAgentAllowed } from '../dispatch/path.mjs';
@@ -101,9 +102,9 @@ export function createManagedImages(runtime,config,transport) {
     runtime.emit?.('change');
   }
   function plan(actor,args,workspace,id) {
-    const provider=config.pool.providers?.gemini;
+    const provider=config.pool.providers?.[normalizeBackend(args.backend)];
     if (actor.source!=='subscription' || !transport.generation || !provider?.enabled ||
-        !provider.strictTextOnly || !provider.requireUsageConsent || !isGeminiGeneration(args)) unavailable();
+        !provider.strictTextOnly || !provider.requireUsageConsent || !isAntigravityGeneration(args)) unavailable();
     validateImageRequest(args);
     return outputPlan(workspace,args,id);
   }
@@ -112,10 +113,10 @@ export function createManagedImages(runtime,config,transport) {
     const {scope,session_id:owner,source,hostContext:ctx}=actor;
     if(scope!==ctx.rootId || owner!==ctx.childId || !['subscription','api'].includes(source)) unavailable();
     const backend=normalizeBackend(args.backend), key=args.idempotencyKey;
-    const generate=isGeminiGeneration(args);
+    const generate=isAntigravityGeneration(args);
     if(!validKey(key)||!['gemini','antigravity-claude'].includes(backend) ||
       ['dsfId','controllerEpoch','workBuddyContinuationKey','providerChildren','sessionId'].some(k=>args[k]!==undefined) ||
-      (!generate && (['writes','commands','writeScopes'].some(k=>args[k]!==undefined) || (args.purpose!==undefined && args.purpose!=='general'))) ||
+      (!generate && (['writes','commands','writeScopes'].some(k=>args[k]!==undefined) || (args.purpose!==undefined && !['general','image_recognition'].includes(args.purpose)))) ||
       (args.coordinatorMode!==undefined && args.coordinatorMode!==source)) invalid();
     const prompt=source==='api'?args.goal:args.prompt;
     if(typeof prompt!=='string'||!prompt.trim()||redact(prompt)!==prompt||Buffer.byteLength(prompt)>38000||
@@ -170,10 +171,14 @@ export function createManagedImages(runtime,config,transport) {
     preflight(actor,args,workspace) {
       const output=plan(actor,args,workspace,'preview');
       if (args.writes?.length) ensureNewOutput(output);
-      const model=runtime.workerSettings(actor.scope,'gemini',args).model;
+      const backend=normalizeBackend(args.backend);
+      const model=backend==='gemini'?runtime.workerSettings(actor.scope,backend,args).model:args.model??config.pool.providers[backend].model;
       return {ok:true,schema:workspace.grant.schema,model_call:false,task_created:false,purpose:'image_generation',
-        backend:'gemini',configured_model:model,model_availability:'not_checked',transport:'agy-acp-generate-image',
+        backend,configured_model:model,model_availability:'not_checked',transport:'agy-acp-generate-image',
         project_root:workspace.root,cwd:workspace.cwd,task:output.task,output_auto_named:!args.writes?.length};
+    },
+    readAttachments(options) {
+      return readImageAttachments({...options,readerPath:transport.readerPath});
     },
     snapshot(scope){
       const tasks=[...activity.values()].filter(t=>scope===undefined||scope===t.scope);
@@ -187,7 +192,7 @@ export function createManagedImages(runtime,config,transport) {
       models:[...new Set([...GEMINI_CATALOG,...claudes,...Object.values(config.pool.providers).flatMap(p=>p.models??[])])].filter(m=>
       config.pool.providers[m.startsWith('gemini-')?'gemini':'antigravity-claude']?.enabled),
       per_task_consent:true,structured_ui_review:!transport.answerImages,visual_answers:!!transport.answerImages,
-      image_generation:transport.generation ? {backend:'Gemini',purpose:'image_generation',reference_images:[0,4],formats:['png','jpeg'],
+      image_generation:transport.generation ? {backends:['Gemini','Antigravity Claude'],purpose:'image_generation',reference_images:[0,4],formats:['png','jpeg'],
         output:'generated_image',permissionMode:'workspace-write',tool:'generate_image',
         diagnostics:['generation_reason','reason_source','reference_handoff']} : false,
       max_images:4,active:hosts.pool.active()+hosts.sol.active()};},

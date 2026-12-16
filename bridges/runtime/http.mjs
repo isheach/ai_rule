@@ -124,8 +124,7 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
     const auth = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/);
     const entry = auth && proxies.get(auth[1]);
     if (!entry || req.headers.origin || req.headers.cookie) throw browserError('INFERENCE_DENIED', 'Inference capability is unavailable.', 403);
-    // Old tool results can expand above the text limit before projection.
-    // The broker still applies its original byte limit to the projected request.
+    // Bound the full inline image and tool envelope before parsing.
     const body = await readJson(req, 24 * 1024 * 1024);
     if (!body || typeof body !== 'object' || Array.isArray(body) || body.model !== ROUTE.model || !Array.isArray(body.messages)
       || 'previous_response_id' in body || 'api_key' in body || 'base_url' in body) throw browserError('MODEL_DENIED', 'The worker requested an unsupported model or protocol.', 400);
@@ -151,7 +150,8 @@ export function createRuntimeHttp({ port, rpcToken, preview = false, scoped = fa
       if (!result.ok || result.status !== 200 || typeof result.body !== 'string' || (res.headersSent && !streaming)) {
         const status = [400, 401, 403, 409, 429, 502, 503, 504].includes(result.status) ? result.status : 502;
         const messages = {
-          DSH_IMAGE_REVIEW_REQUIRED: '此 DSF 执行通道只接收文字。请将原图交给指定的看图通道，再把审阅结论交给 DSF。',
+          DSH_IMAGE_MESSAGE_INVALID: 'DSF requires inline image content within the authorized turn.',
+          PROVIDER_IMAGE_READ_REFUSED: 'Could not read an authorized image attachment.',
           BROKER_POLICY_DENIED: '本机 Broker 拒绝请求，未发往上游。请检查原任务的请求格式和本机策略。',
           BROKER_INPUT_LIMIT: '本机 Broker 拒绝过大的请求，未发往上游。',
           BROKER_PROTOCOL: '本机 Broker 协议不匹配，未发往上游。',

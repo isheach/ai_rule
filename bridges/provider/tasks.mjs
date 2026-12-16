@@ -387,6 +387,7 @@ export class ProviderTasks extends EventEmitter {
     try {
       lock = lockSession(directory, task, taskId);
       ({ previous, attempt } = this.previous(directory, scope, task));
+      if (this.config[task.backend]?.nativeTools && task.capability!=='text-only') textWorkspace=undefined;
       if (textWorkspace && (!strict || !usesAntigravity(task.backend) || task.capability !== 'text-only')) {
         reject('PROVIDER_SCOPE_UNSUPPORTED', 'The central runtime uses the strict text-only Antigravity profile.');
       }
@@ -399,7 +400,7 @@ export class ProviderTasks extends EventEmitter {
       const pair = resolveWorkerSettings?.({ model, reasoningEffort, settingsRef }, previous?.configured_model);
       const selectedModel = pair?.model ?? task.model ?? (task.backend === 'gemini' ? previous?.configured_model : undefined);
       workerTask = { ...task, cwd: workerCwd, ...(selectedModel ? { model: selectedModel } : {}) };
-      if (task.backend === 'claude' && task.permissionMode === 'workspace-write' && hostWriteRules) workerTask.hostWriteRules = hostWriteRules;
+      if ((task.backend === 'claude'||this.config[task.backend]?.nativeTools) && task.permissionMode === 'workspace-write' && hostWriteRules) workerTask.hostWriteRules = hostWriteRules;
       const configuration = bindAgyProgramPin(task.backend, this.config[task.backend], this.antigravityProgramPin);
       const launchRoot = workerCwd === textWorkspace ? textWorkspace : workspaceRoot;
       launch = prepareLaunch(workerTask, configuration, launchRoot, allowWrite, this.versionCache);
@@ -437,7 +438,7 @@ export class ProviderTasks extends EventEmitter {
       ...(textWorkspace ? { workspace_root: workspaceRoot, worker_cwd: workerCwd } : {}),
       ...(caller ? { dispatch_caller: caller } : {}),
       dispatch_path: task.dispatchPath ?? null, parent_idempotency_key: task.parentIdempotencyKey ?? null,
-      configured_model: launch.model, returned_model: null, cli_version: launch.version, cli_agent: launch.agent,
+      configured_model: launch.model, returned_model: null, ...(launch.nativeTools?{tool_policy:'native'}:{}), cli_version: launch.version, cli_agent: launch.agent,
       ...(pair ? { executor_settings: pair, settings_ref: previous?.settings_ref ?? previous?.task_id ?? taskId } : {}),
       ...(autoReused ? { session_reused: true } : {}),
       requested_session_id: workerTask.sessionId ?? null, session_id: null, answer: null, usage: null, cumulative_usage: null,

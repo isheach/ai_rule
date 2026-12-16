@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {writePrivateJson} from '../runtime/store.mjs';
 
 export const sha=value=>createHash('sha256').update(value).digest('hex');
-export const roles={advice:'建议',prompt:'提示词',design:'独立设计',source:'绘图源码',svg:'矢量原稿',bitmap:'原生位图',
+export const roles={advice:'建议',prompt:'提示词',design:'独立设计',source:'绘图源码',svg:'矢量原稿',bitmap:'工具生图',
   render:'渲染导出',modify:'修改',review:'审阅',vision:'看图',implementation:'实施',code:'代码',document:'文档',research:'调研',test:'测试',device:'实机验收',discussion:'讨论'};
 export const labels={gemini:'Gemini','antigravity-claude':'反重力 Claude',claude:'Claude Code',dsh:'OpenCode Go DSF','workbuddy-dsf':'WorkBuddy DSF',hy4:'HY4',terra:'Terra',sol:'Sol',host:'Codex'};
 export const roleField={type:'string',enum:Object.keys(roles),description:'Actual assignment. A suggestion never proves implementation, execution or drawing.'};
@@ -16,8 +16,9 @@ export function evidence(receipt={},assignment={}){
   const selected=short(receipt.selected_model??receipt.configured_model??receipt.executor_settings?.model??assignment.model);
   const role=assignment.role??(receipt.purpose==='image_generation'?'bitmap':receipt.attachments?'vision':'discussion');
   const sent=receipt.dispatched===true;
-  const img=done&&sent&&receipt.generated_image?.sha256&&provider==='gemini';
-  const text=done&&receipt.dispatched!==false&&typeof receipt.answer==='string'&&!!receipt.answer.trim();
+  const img=done&&sent&&receipt.generated_image?.sha256&&['gemini','antigravity-claude'].includes(provider);
+  const answer=receipt.answer??receipt.receipt?.answer;
+  const text=done&&receipt.dispatched!==false&&typeof answer==='string'&&!!answer.trim();
   const seen=sent&&receipt.attachments>0&&text;
   const steps=[];
   if(img)steps.push(actor+' 调用 Google generate_image 生成位图');

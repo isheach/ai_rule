@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import { loadPoolConfig } from '../pool/service.mjs';
 import { loadSolConfig } from '../sol/config.mjs';
 import { issueContext } from '../pool/context.mjs';
-import { isGeminiGeneration, validateImageRequest } from './image-admission.mjs';
+import { isDsfAttachment, isAntigravityGeneration, validateImageRequest } from './image-admission.mjs';
 
 const abort=()=>{throw Error('invalid');};
 async function run() {
@@ -24,14 +24,14 @@ async function run() {
     for await (const chunk of process.stdin) {s+=chunk;if(Buffer.byteLength(s)>128000)abort();}
     const args=JSON.parse(s.replace(/^\uFEFF/,''));
     if(!args||Array.isArray(args)||typeof args!=='object'||Object.hasOwn(args,'context'))abort();
-    if(['start','run'].includes(action) && !validateImageRequest(args))abort();
+    if(['start','run'].includes(action) && !(pool && isDsfAttachment(args)) && !validateImageRequest(args))abort();
     return args;
   })();
   req.context=issueContext({config:cfg,purpose:pool?'dsh-root-pool':'sol-coordinator'}).context_ref;
   const name=action==='status'?'get_image_review_status':action+(pool?'_pool_task':'_sol_coordination');
   const server=fileURLToPath(new URL('../'+entry+'/server.mjs',import.meta.url));
   // Only a dedicated image-generation request uses the inherited workspace grant.
-  const render=pool && ['start','run'].includes(action) && isGeminiGeneration(req);
+  const render=pool && ['start','run'].includes(action) && (isAntigravityGeneration(req) || (isDsfAttachment(req) && req.permissionMode==='workspace-write'));
   const child=spawn(process.execPath,[server,'--config',filename,...(pool&&!render?['--read-only']:[])],{windowsHide:true,stdio:['pipe','pipe','ignore']});
   const closed=once(child,'close').catch(()=>{});child.stdin.on('error',()=>{});
   let pending,seq=0;
@@ -51,7 +51,7 @@ async function run() {
     const code=result.structuredContent?.error?.code??result.structuredContent?.error_code;
     if(result.isError&&code&&!result.structuredContent?.task_id){console.log(JSON.stringify({error_code:/^[A-Z0-9_]{1,80}$/.test(code)?code:'IMAGE_FAILED'}));process.exitCode=1;return;}
     const item=JSON.parse(result.content[0].text);
-    if(action!=='status' && !(typeof item.attachments==='number'&&Object.hasOwn(item,'dispatched')))abort();
+    if(action!=='status' && !(pool && item.dsf_id && item.task_id) && !(typeof item.attachments==='number'&&Object.hasOwn(item,'dispatched')))abort();
     console.log(JSON.stringify(item));
     if(item.error_code)process.exitCode=1;
   }finally{child.stdin.end();const kill=setTimeout(()=>child.kill(),3000);await closed;clearTimeout(kill);}

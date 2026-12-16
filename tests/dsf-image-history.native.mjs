@@ -46,7 +46,7 @@ server.listen(0,'127.0.0.1');
 await once(server,'listening');
 async function turn(session) {
   const patchPath=path.join(sandbox,phase+'.yml');
-  fs.writeFileSync(patchPath,session?patch:patch.replace('readImage: false','readImage: true'));
+  fs.writeFileSync(patchPath,session?patch:patch);
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>/^(Path|SystemRoot|TEMP|TMP|WINDIR|PATHEXT|COMSPEC)$/i.test(key)));
   Object.assign(env,{DSH_HOME:home,HOME:sandbox,USERPROFILE:sandbox,DSH_TELEMETRY_DISABLED:'1',OPENCODE_GO_API_KEY:'local-placeholder',
     AI_RULE_DSH_PROXY_URL:'http://127.0.0.1:'+server.address().port+'/inference/v1',AI_RULE_DSH_PROXY_CAPABILITY:'local-placeholder'});
@@ -62,13 +62,13 @@ async function turn(session) {
 }
 try{
   await turn();
-  assert.ok(events[0]?.hasTool && events[1]?.rawImages===4);
+  assert.ok(events[0]?.hasTool && events[1]?.rawImages===4 && events[1].omitted===0 && events[1].projectedBytesPresent);
   const id=fs.readdirSync(path.join(home,'sessions'),{recursive:true}).map(f=>path.basename(f)).find(n=>/^session-[a-f0-9-]+$/.test(n));
   assert.ok(id);
   phase='restored';
   await turn(id);
   const last=events.at(-1);
-  assert.ok(events.length===3 && !last.hasTool && last.omitted===4 && !last.projectedBytesPresent && !last.blocked);
+  assert.ok(events.length===3 && last.hasTool && last.omitted===4 && !last.projectedBytesPresent && !last.blocked);
 } finally {
   server.close();server.closeAllConnections();
   if(path.dirname(sandbox)===os.tmpdir()&&path.basename(sandbox).startsWith('dsh-offline-image-'))fs.rmSync(sandbox,{recursive:true,force:true});

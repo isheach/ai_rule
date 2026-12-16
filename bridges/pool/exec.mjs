@@ -76,7 +76,10 @@ try {
         'model', 'reasoningEffort', 'settingsRef', 'newSession']) {
         if (input[key] !== undefined) task[key] = input[key];
       }
-      if (input.imageAttachments !== undefined || input.acceptImageAttachments !== undefined) fail('Use the dedicated MCP image route for explicitly approved images.');
+      if (input.imageAttachments !== undefined || input.acceptImageAttachments !== undefined) {
+        task.imageAttachments=input.imageAttachments;
+        task.acceptImageAttachments=input.acceptImageAttachments;
+      }
       if(input.backend&&input.scheduleMode!==undefined)task.calendarRequested=true;
       else if(input.backend)task.requestedBackend='dsh';
       result = await runtime.call('submit', actor, task);
@@ -104,6 +107,7 @@ try {
     ...(result.next_action ? { next_action: result.next_action, attempt_number: result.attempt_number, max_attempts: result.max_attempts } : {}),
     ...(result.counts_toward_attempt_limit === false ? { counts_toward_attempt_limit:false, failure_origin:result.failure_origin,
       dispatch_number:result.dispatch_number, executor_failures:result.executor_failures } : {}),
+    ...(result.image_transport ? {image_transport:result.image_transport,attachments:result.attachments,dispatched:result.dispatched}:{}),
     ...(result.image_projection ? { image_projection: result.image_projection } : {}),
     ...(result.quota_wait ? { quota_wait: result.quota_wait } : {}),
     ...(result.quota_recovery ? { quota_recovery: result.quota_recovery } : {}),

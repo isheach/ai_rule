@@ -251,20 +251,22 @@ export function resolveDispatch(input = {}) {
   const choice = dispatchPath(local ? {...input,stopAt:input.stopAt==='sol'||input.entryStructure==='sol'?'sol':'astra'} : input);
   const hostSelf=local && choice.stopAt==='astra';
   const usesExecutor = choice.stopAt === 'executor';
-  const geminiArt = usesExecutor && purpose === Purpose.IMAGE_GENERATION && source === DispatchSource.SUBSCRIPTION;
-  const render = geminiArt && explicitBackend === Backend.GEMINI;
-  const directProvider=LOCAL_PROVIDERS.includes(explicitBackend);
-  if (purpose===Purpose.IMAGE_GENERATION && explicitBackend===Backend.ANTIGRAVITY_CLAUDE)
-    throw new DispatchPolicyError('NATIVE_BITMAP_UNAVAILABLE','This Antigravity Claude entry can author SVG or Canvas through studio, not native bitmap generation. No substitute was invoked.');
-  if(purpose===Purpose.IMAGE_GENERATION && directProvider && !render)
-    throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT','The requested entry does not expose native bitmap generation.');
-  const specialist = usesExecutor && SPECIALIST_PURPOSES.has(purpose) && !directProvider && !render;
+  const googleArt = usesExecutor && purpose === Purpose.IMAGE_GENERATION && source === DispatchSource.SUBSCRIPTION;
+  const googleBackends=[Backend.GEMINI,Backend.ANTIGRAVITY_CLAUDE];
+  const render = googleArt && googleBackends.includes(explicitBackend);
+  if(purpose===Purpose.IMAGE_GENERATION && !render && googleBackends.includes(explicitBackend))
+    throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT','Use the authorized subscription entry for the Google image tool.');
+  // A named harness owns its tools. Specialist purpose labels must not route a
+  // request to another executor. Only an actual artifact proves generation.
+  const native=GENERAL_BACKENDS.includes(explicitBackend);
+  const specialist = usesExecutor && SPECIALIST_PURPOSES.has(purpose) && !native;
+
   if (!usesExecutor && explicitBackend) assertAgentAllowed(choice, explicitBackend);
 
   let backend;
   if (explicitBackend === null) backend = null;
   else if (specialist && explicitBackend !== Backend.TERRA) {
-    const supported = geminiArt ? [Backend.TERRA, Backend.GEMINI] : [Backend.TERRA];
+    const supported = googleArt ? [Backend.TERRA, ...googleBackends] : [Backend.TERRA];
     throw new DispatchPolicyError('DISPATCH_BACKEND_PURPOSE_CONFLICT',
       `${purpose} supports ${supported.join(' or ')}. The requested backend ${explicitBackend} is not supported.`,
       { purpose, requested_backend: explicitBackend, supported });
@@ -304,13 +306,13 @@ export function resolveDispatch(input = {}) {
       transport: render ? 'agy-acp-generate-image' : specialist
         ? (source === DispatchSource.API ? 'protected-terra-actions' : 'native-host')
         : usesExecutor ? 'executor-native' : 'host-self',
-      media: render ? 'optional-reference-images' : 'excluded-by-default',
+      media: render ? 'optional-reference-images' : native ? 'executor-native' : 'excluded-by-default',
       keyword_matching: 'disabled'
     }),
     choices: Object.freeze({
       sources: SOURCES,
       purposes: PURPOSES,
-      backends: geminiArt ? Object.freeze([Backend.TERRA, Backend.GEMINI]) : specialist ? Object.freeze([Backend.TERRA]) : GENERAL_BACKENDS
+      backends: googleArt ? Object.freeze([Backend.TERRA, ...googleBackends]) : specialist ? Object.freeze([Backend.TERRA]) : GENERAL_BACKENDS
     })
   });
 }

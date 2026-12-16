@@ -10,7 +10,7 @@ export function infrastructureFailure(task) {
   if (task.status === 'not_accepted' && task.error_code === 'DSH_PREFLIGHT_FAILED') return 'worker_preflight';
   if (task.status !== 'failed') return null;
   if (task.quota_check && task.error_code?.startsWith('OPENCODE_GO_')) return 'quota_gate';
-  if (task.error_code === 'DSH_IMAGE_REVIEW_REQUIRED' && task.inference_error_code === task.error_code) return 'image_route';
+  if (/^(?:DSH_IMAGE_|PROVIDER_IMAGE_)/.test(task.error_code) && task.inference_error_code === task.error_code) return 'image_route';
   // A finished worker with an explicit transport failure never received this
   // inference. The remote outcome/bill is still unknown. No automatic replay.
   if (task.error_code === task.inference_error_code &&

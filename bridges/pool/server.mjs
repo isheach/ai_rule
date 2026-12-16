@@ -16,7 +16,7 @@ import { callPathTool, PATH_TOOL_FIELDS } from '../dispatch/path-store.mjs';
 import { RuntimeClient, identityFor } from '../runtime/client.mjs';
 import { executorSettingTools, taskSettingFields, withExecutorSettings } from '../model-settings.mjs';
 import { LIVE, PENDING } from '../runtime/runtime.mjs';
-import { imageToolFields, startImageReview, validateImageRequest } from '../provider/image-admission.mjs';
+import { imageToolFields, startImageReview, isDsfAttachment, validateImageRequest } from '../provider/image-admission.mjs';
 
 const FAILURE = new Set([...WORKBUDDY_FAILURE, 'schedule_stopped', 'unknown', 'unknown_after_disconnect', 'not_accepted', 'blocked']);
 const safeText = value => redact(value).replace(/[A-Za-z]:\\[^\s"']+/g, '<local-path>');
@@ -81,7 +81,7 @@ const taskProperties = {
     }
   },
   commands: { type: 'array', maxItems: 32, uniqueItems: true, items: { type: 'string' } },
-  purpose: { type: 'string', enum: PURPOSES, description: 'Explicit Gemini + image_generation generates one new PNG/JPEG via Google. Use workspace-write, optionally one writes entry (mode create) and 1-4 reference images. Read generated_image in the receipt. Omitted means general.' },
+  purpose: { type: 'string', enum: PURPOSES, description: 'Gemini or Antigravity Claude + image_generation calls the Google image tool. DSF supports inline images and native file tools. Use workspace-write, optionally one writes entry (mode create) and 1-4 reference images. Read generated_image in the receipt. Omitted means general.' },
   backend: { type: 'string', enum: BACKEND_NAMES, description: 'Explicit backend for this task. Omit to stay in this chat unless the user saved a persistent selection.' },
   coordinatorMode: { type: 'string', enum: ['subscription'], description: 'Use native subscription for this task only when the user explicitly selected it. The saved preference is unchanged.' },
   model: { type: 'string', description: 'Downstream model ID or supported Gemini family.' }, ...taskSettingFields,
@@ -289,7 +289,7 @@ export async function startPoolServer({
       }, context);
     }
     if (name === 'start_pool_task' || name === 'run_pool_task') {
-      const paths = validateImageRequest(args);
+      const paths = isDsfAttachment(args) ? null : validateImageRequest(args);
       if (paths && args.newSession !== undefined && args.purpose!=='image_generation') throw Error('Image reviews already use fresh sessions. Omit newSession.');
       if (paths && isolatedImageHost) return isolatedImageHost.submit(context, args, paths, name === 'run_pool_task');
       if (paths) return startImageReview(runtime,identity,args,name==='run_pool_task',hook=>inFlight.set(requestId,hook));

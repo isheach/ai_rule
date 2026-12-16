@@ -48,7 +48,7 @@ function read(file) {
     if (state.schema !== 1 || !PROVIDER_SESSION_ID.test(state.id) || !hex.test(state.fingerprint) || !hex.test(state.owner) ||
         !['pool', 'sol'].includes(state.entry) || !['gemini', 'antigravity-claude'].includes(state.backend) ||
         !['accepted', 'not_accepted', 'unknown'].includes(state.admission) || !statuses.has(state.status) || typeof state.sent !== 'boolean' ||
-        (state.generate!==undefined && (state.generate!==true || state.backend!=='gemini' || state.entry!=='pool')) ||
+        (state.generate!==undefined && (state.generate!==true || !['gemini','antigravity-claude'].includes(state.backend) || state.entry!=='pool')) ||
         (state.generate && state.status==='completed' && !state.safe?.generated_image) ||
         !Number.isSafeInteger(state.count) || state.count < (state.generate||state.sourceJob===true?0:1) || state.count > 4) throw unavailable();
     if (state.safe) for (const [key, value] of Object.entries(state.safe)) {

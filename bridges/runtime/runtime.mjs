@@ -8,6 +8,7 @@ import { prepareDsfChat, boundDsfHistory } from './dsf-chat.mjs';
 import { redact } from '../dsh/core.mjs';
 import { ScheduleMode, managedScheduleSnapshot, schedulePolicySnapshot } from '../dsh/schedule.mjs';
 import { forwardsTextModel, normalizeProviderTask, providerError, providerPermissions, textReplyOnly, usesAntigravity, validateProviderAdmission } from '../provider/config.mjs';
+import { dsfAttachmentPaths } from '../provider/image-admission.mjs';
 import { preparePoolTask } from '../pool/service.mjs';
 import { DSH_TIMEOUT_MS, WAIT_MS, validateWaitMs } from '../task-lifecycle.mjs';
 import { QUOTA_HOLD_MS, QuotaCollector, credentialKey } from './quota.mjs';
@@ -726,6 +727,8 @@ export class DshRuntime extends EventEmitter {
     const quotaCheck = task.quota_check ? { quota_check: task.quota_check } : {};
     const stage = task.preflight_stage ? { preflight_stage: task.preflight_stage } : {};
     return { status, ...attemptReceipt(managedAttempt(task, this.state.tasks)), backend: task.backend, coordinator_mode: task.coordinator_mode ?? null,
+      ...(task.image_transport || task.image_paths ? {attachments:task.image_transport?.count??0,
+        dispatched:task.image_transport?.accepted??false, image_transport:task.image_transport??null} : {}),
       ...(task.image_projection ? { image_projection: task.image_projection } : {}),
       ...(this.controls.get(task.id)?.quotaWait ? { quota_wait:this.controls.get(task.id).quotaWait } : {}),
       ...(task.quota_recovery ? { quota_recovery:task.quota_recovery } : {}),
@@ -825,6 +828,15 @@ export class DshRuntime extends EventEmitter {
     }
     if (input.workBuddyContinuationKey !== undefined) throw conflict('CONTINUATION_UNAVAILABLE', 'Use the stable managed WorkBuddy DSF identifier and controller epoch.');
     const id = dsfId ?? sessionId;
+    let imagePaths;
+    if (Object.hasOwn(input,'imageAttachments') || Object.hasOwn(input,'acceptImageAttachments')) {
+      const target=id && own(this.state.dsfs,id);
+      if(requestedBackend!=='dsh' && !(target?.backend==='dsh' && target.scope===identity.scope))
+        throw conflict('PROVIDER_IMAGE_SCOPE_UNSUPPORTED','Select the OpenCode Go executor explicitly.');
+      imagePaths=dsfAttachmentPaths(input);
+      delete input.imageAttachments;
+      delete input.acceptImageAttachments;
+    }
     const selectedMode = frozenSchedule ?? scheduleMode ?? (requestedBackend==='dsh' && !id ? 1 : this.effectiveMode(identity.scope));
     if (acceptAntigravityUsage !== undefined && typeof acceptAntigravityUsage !== 'boolean') {
       throw providerError('PROVIDER_INVALID_PARAMS', 'acceptAntigravityUsage must be a boolean.');
@@ -860,7 +872,7 @@ export class DshRuntime extends EventEmitter {
     if (newSession === true && (dsfId !== undefined || sessionId !== undefined || controllerEpoch !== undefined)) {
       throw conflict('SESSION_SELECTION_CONFLICT', 'newSession cannot be combined with an explicit DSF or session identifier.');
     }
-    const requestHash = digest([id ?? null, requestedBackend ?? prior?.requested_backend ?? null, prepared.requestHash, ...(explicit ? [selection] : []),
+    const requestHash = digest([id ?? null, requestedBackend ?? prior?.requested_backend ?? null, prepared.requestHash, ...(imagePaths?[{imagePaths}]:[]), ...(explicit ? [selection] : []),
       ...(newSession === true ? [{ newSession: true }] : [])]);
     if (prior) {
       if (prior.request_hash !== requestHash) throw conflict('TASK_KEY_CONFLICT', 'This task key belongs to a different request.');
@@ -899,7 +911,7 @@ export class DshRuntime extends EventEmitter {
     const window = mode === ScheduleMode.GEMINI_AT_PEAK ? schedulePolicySnapshot(this.calendar, mode, admissionTime) : null;
     const task = { id: randomUUID(), dsf_id: dsf.id, scope: identity.scope, request_hash: requestHash,
       ...(id ? continuationAttempt(managedAttempt(own(this.state.tasks, dsf.checkpoint?.task_id), this.state.tasks)) : {}),
-      idempotency_key: prepared.key, input: prepared.task, capability: prepared.options.taskCapability, status: 'queued', coordinator_mode: identity.source,
+      idempotency_key: prepared.key, input: prepared.task, ...(imagePaths?{image_paths:imagePaths}:{}), capability: prepared.options.taskCapability, status: 'queued', coordinator_mode: identity.source,
       ...(title ? { title } : {}),
       backend: dsf.backend ?? null, requested_backend: requestedBackend ?? null, controller_epoch: dsf.controller.epoch,
       ...(pinsDsfModel(model) ? { pinned_model: DEFAULT_SETTINGS.dsh.model } : {}),
@@ -909,6 +921,7 @@ export class DshRuntime extends EventEmitter {
       schedule_mode: mode, dispatch_path: choice, accepted_at: dates(admissionTime), started_at: null, usage: [],
       ...(window ? { schedule_phase: window.phase, schedule_timezone: window.timezone } : {}) };
     task.backend = this.backendFor(task, dsf, admissionTime);
+    if(imagePaths && task.backend!=='dsh')throw conflict('PROVIDER_IMAGE_SCOPE_UNSUPPORTED','Attachments cannot change provider.');
     if (!id && task.backend === 'dsh') {
       const scope = autoReuseScope(prepared.task, prepared.options.taskCapability, grant.root);
       if (newSession === true) {
@@ -925,6 +938,7 @@ export class DshRuntime extends EventEmitter {
           task.controller_epoch = dsf.controller.epoch;
           task.cwd = dsf.cwd;
           task.backend = this.backendFor(task, dsf, admissionTime);
+    if(imagePaths && task.backend!=='dsh')throw conflict('PROVIDER_IMAGE_SCOPE_UNSUPPORTED','Attachments cannot change provider.');
           task.session_reuse = { mode: 'automatic', reused: true, reason: 'matching_idle_dsf' };
         } else {
           dsf.auto_reuse_scope = scope;
@@ -991,7 +1005,7 @@ export class DshRuntime extends EventEmitter {
     assertAgentAllowed(route.dispatch_path, backend);
     const grant = this.taskWorkspace(rawIdentity, input.cwd);
     if (plan.executor?.transport==='agy-acp-generate-image') {
-      if (!this.images?.preflight) throw conflict('PROVIDER_IMAGE_PROFILE_UNVERIFIED','The dedicated Gemini generator is not installed.');
+      if (!this.images?.preflight) throw conflict('PROVIDER_IMAGE_PROFILE_UNVERIFIED','The dedicated Google generator is not installed.');
       return {...this.images.preflight(rawIdentity,input,grant),backend_source:route.source,schedule_at_admission:null,
         host_grant:{source:grant.grant.source,workspace_write:grant.grant.write,note_authority:grant.grant.note_authority}};
     }
@@ -1123,7 +1137,7 @@ export class DshRuntime extends EventEmitter {
     this.assertAvailableKey(identity.scope, request.idempotencyKey, request.backend);
     const options = { workspaceRoot: grant.root, allowWrite: grant.allowWrite,
       ...(this.workspacePolicy && usesAntigravity(request.backend) ? { textWorkspace: this.workspaceRoot } : {}),
-      ...(this.workspacePolicy ? { checkWorkspaceGrant: task => executionScope(grant.grant, task), hostWriteRules: workspaceHookRules(grant.grant) } : {}) };
+      ...(this.workspacePolicy ? { checkWorkspaceGrant: task => executionScope(grant.grant, task, this.providers.config?.[task.backend]), hostWriteRules: workspaceHookRules(grant.grant) } : {}) };
     if (scheduleAtAdmission) options.scheduleAtAdmission = scheduleAtAdmission;
     if (rawIdentity.hostContext && ['subscription', 'api'].includes(coordinationSource)) {
       options.sessionReuse = { source: coordinationSource, controllerSessionId: identity.session_id, workspaceRoot: grant.root,
@@ -1410,9 +1424,21 @@ export class DshRuntime extends EventEmitter {
     const inboundSignal = signal ? AbortSignal.any([signal, control.abort.signal]) : control.abort.signal;
     control.requests++;
     let response;
-    let inferenceStarted;
+    let inferenceStarted, sentImages=0;
     try {
-      const prepared = prepareDsfChat(body);
+      if(task.image_paths && !control.attachments){
+        try {
+          if(!this.images?.readAttachments) throw providerError('PROVIDER_IMAGE_READER_UNAVAILABLE','Missing reader.');
+          this.workspacePolicy?.recheck(task.workspace_root,task.cwd);
+          const files=await this.images.readAttachments({root:task.cwd,linkRoot:task.workspace_root,paths:task.image_paths,signal:inboundSignal});
+          control.attachments=files.map(f=>({type:'image_url',image_url:{url:'data:'+f.mimeType+';base64,'+f.bytes.toString('base64')}}));
+        }catch(error){
+          const code=/^PROVIDER_IMAGE_[A-Z_]+$/.test(error.code)?error.code:'PROVIDER_IMAGE_READ_REFUSED';
+          this.commit(next=>{next.tasks[task.id].inference_error_code=code;});
+          return {status:400,code};
+        }
+      }
+      const prepared = prepareDsfChat(body,control.attachments);
       if (prepared.code) {
         this.commit(next => { next.tasks[task.id].inference_error_code = prepared.code; });
         return { status: 400, code: prepared.code };
@@ -1422,6 +1448,7 @@ export class DshRuntime extends EventEmitter {
         row.image_projection = { source:'tool_history', max_omitted_per_request:Math.max(prepared.omitted, row.image_projection?.max_omitted_per_request ?? 0),
           projected_requests:(row.image_projection?.projected_requests ?? 0)+1, pixels_forwarded:false };
       });
+      sentImages=prepared.images;
       const prior=own(this.state.tasks,dsf.checkpoint?.task_id);
       const recover=task.session_reuse?.mode==='explicit' && prior?.dsf_id===task.dsf_id &&
         ((infrastructureFailure(prior)==='inference_unconfirmed' && prior.history_projection?.sent_bytes>192*1024) ||
@@ -1479,6 +1506,11 @@ export class DshRuntime extends EventEmitter {
     }
     if (usage?.billing_source === 'balance') control.quotaStop = { status: 403, code: 'OPENCODE_GO_BALANCE_BLOCKED' };
     if (this.controls.get(task.id) === control) this.commit(next => {
+      if(sentImages){
+        const t=next.tasks[task.id], prior=t.image_transport;
+        t.image_transport={via:'openai-chat-completions',count:Math.max(prior?.count??0,sentImages),
+          accepted:!!(prior?.accepted||response.ok),requests:(prior?.requests??0)+1};
+      }
       next.tasks[task.id].usage.push(usage);
       next.tasks[task.id].last_inference_ms=Math.max(0,this.clock()-inferenceStarted);
       const stableCode = /^(?:BROKER_POLICY_DENIED|BROKER_PROTOCOL|BROKER_INPUT_LIMIT|OPENCODE_GO_[A-Z_]{1,42})$/;

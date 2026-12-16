@@ -1,16 +1,15 @@
-// DSH can replay read_image results inline or as a synthetic user frame after
-// a group of tools. Project only those results for the protected text route.
-// Never change the native session, fetch a URL, or turn a user's image into text.
-const note = '[DSH: tool image omitted on the text-only DSF route. No pixels were delivered. Use the supplied visual review for implementation. Request separate visual review if needed.]';
-const imageTypes = new Set(['image_url', 'image', 'input_image']);
-const isImage = part => imageTypes.has(part?.type);
-const isReadImage = tool => tool?.type === 'function' && tool.function?.name === 'read_image';
+// Tool outputs in a previous session can include images which were never
+// approved for forwarding. Keep current-turn media, never replay those old pixels.
+const note = '[DSH: earlier image not resent. Read the authorized file again if needed.]';
+const isImage = part => ['image_url','image','input_image'].includes(part?.type);
+const toolFrame = msg => Array.isArray(msg.content) && msg.content[0]?.text === 'Attached image(s) from tool result:'
+  && msg.content.length>1 && msg.content.slice(1).every(isImage);
 
 // The local Go broker accepts at most 512 messages, independent of byte
 // count. Start reducing earlier, without depending on the last receipt.
 const historyThreshold = 384;
 function priorExchanges(messages, keepRecent = false) {
-  const request=messages.findLastIndex(m=>m?.role==='user' && !(Array.isArray(m.content) &&
+  const request=messages.findLastIndex(m=>m?.role==='user' && !toolFrame(m) && !(Array.isArray(m.content) &&
     m.content.length===1 && m.content[0]?.text===note));
   const boundary=keepRecent?Math.max(request,messages.length-64):request;
   const out=[];
@@ -86,30 +85,42 @@ export function boundDsfHistory(body,{recover=false}={}) {
     sent_bytes:Buffer.byteLength(JSON.stringify(next)),output_limit:next.max_completion_tokens??next.max_tokens??null}};
 }
 
-export function prepareDsfChat(body) {
-  if (!Array.isArray(body?.messages)) return { body, omitted: 0 };
-  const tools = Array.isArray(body.tools) ? body.tools.filter(t => !isReadImage(t)) : undefined;
-  if (isReadImage(body.tool_choice)) return { code: 'DSH_IMAGE_REVIEW_REQUIRED' };
-  let omitted = 0;
-  const messages = [];
-  for (const msg of body.messages) {
-    const content = msg?.content;
-    if (!Array.isArray(content) || !content.some(isImage)) {
-      messages.push(msg);
+export function prepareDsfChat(body, attachments=[]) {
+  if (!Array.isArray(body?.messages)) return {body, omitted:0, images:0};
+  const current=body.messages.findLastIndex(m=>m.role==='user' && !toolFrame(m));
+  if (current<0 && attachments.length) return {code:'DSH_IMAGE_MESSAGE_INVALID'};
+  let images=0, omitted=0;
+  const messages=[], extras=new Map();
+  for(const [index,msg] of body.messages.entries()){
+    let content=msg.content;
+    if(index===current && attachments.length){
+      content=[...(Array.isArray(content)?content:[{type:'text',text:content}]),...attachments];
+    }
+    if(!Array.isArray(content)||!content.some(isImage)){messages.push(msg);continue;}
+    const media=content.filter(isImage);
+    const text=content.filter(p=>!isImage(p));
+    if(index<current){
+      omitted+=media.length;
+      messages.push({...msg,content:[...text,{type:'text',text:note}]});
       continue;
     }
-    // pi-ai may insert a compatibility acknowledgement between the tools
-    // and their attached images. An unrelated user message is never rewritten.
-    const prev = messages.at(-1);
-    const afterTool = prev?.role === 'tool' || (prev?.role === 'assistant' &&
-      prev.content === 'I have processed the tool results.' && messages.at(-2)?.role === 'tool');
-    const generated = msg.role === 'user' && afterTool && content[0]?.type === 'text'
-      && content[0].text === 'Attached image(s) from tool result:' && content.slice(1).every(isImage);
-    if (!generated && msg.role !== 'tool') return { code: 'DSH_IMAGE_REVIEW_REQUIRED' };
-    omitted += content.filter(isImage).length;
-    const parts = generated ? [] : content.filter(part => !isImage(part));
-    messages.push({ ...msg, content: [...parts, { type: 'text', text: note }] });
+    // Chat Completions expects image_url parts on a user turn, after
+    // all corresponding tool responses, even for parallel tool calls.
+    if(!['user','tool'].includes(msg.role)||media.some(p=>p.type!=='image_url' ||
+        !/^data:image\/(?:png|jpeg|webp|gif);base64,/.test(p.image_url?.url))) return {code:'DSH_IMAGE_MESSAGE_INVALID'};
+    images+=media.length;
+    if(msg.role==='user') messages.push({...msg,content});
+    else {
+      messages.push({...msg,content:text.length?text:'Image attached below.'});
+      extras.set(messages.at(-1),media);
+    }
   }
-  if (!omitted && tools?.length === body.tools?.length) return { body, omitted };
-  return { body: { ...body, messages, ...(tools ? { tools } : {}) }, omitted };
+  const out=[],pending=[];
+  for(const msg of messages){
+    if(msg.role!=='tool' && pending.length)out.push({role:'user',content:pending.splice(0)});
+    if(extras.has(msg))pending.push(...extras.get(msg));
+    out.push(msg);
+  }
+  if(pending.length)out.push({role:'user',content:pending});
+  return {body: images || omitted ? {...body,messages:out}:body, images, omitted};
 }

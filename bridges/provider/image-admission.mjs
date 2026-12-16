@@ -11,15 +11,25 @@ export const imageToolFields = {
     } }
   },
   acceptImageAttachments: {
-    type: 'boolean', description: 'The authorized caller approves sending these named images to Antigravity. Pass true on the original handoff. No additional review or model list lookup is needed.'
+    type: 'boolean', description: 'The authorized caller approves sending these named images to the selected executor. Pass true on the original handoff. No additional review or model list lookup is needed.'
   }
 };
 
-export const isGeminiGeneration = input => input?.purpose != null && normalizePurpose(input.purpose)===Purpose.IMAGE_GENERATION &&
-  normalizeBackend(input.backend)===Backend.GEMINI;
+export const isDsfAttachment = input => ['dsh','DSH'].includes(input?.backend) &&
+  (Object.hasOwn(input,'imageAttachments') || Object.hasOwn(input,'acceptImageAttachments'));
+export function dsfAttachmentPaths(input) {
+  if(input.acceptImageAttachments!==true) throw providerError('PROVIDER_IMAGE_CONSENT_REQUIRED','Authorize the named images for OpenCode Go.');
+  const files=input.imageAttachments;
+  if(!Array.isArray(files)||files.some(f=>!f||Object.keys(f).length!==1||!Object.hasOwn(f,'relativePath')))
+    throw providerError('PROVIDER_IMAGE_INPUT_INVALID','Use named relative attachment paths.');
+  return validateImageAttachmentPaths(files.map(f=>f.relativePath));
+}
+
+export const isAntigravityGeneration = input => input?.purpose != null && normalizePurpose(input.purpose)===Purpose.IMAGE_GENERATION &&
+  [Backend.GEMINI,Backend.ANTIGRAVITY_CLAUDE].includes(normalizeBackend(input.backend));
 
 export function validateImageRequest(input) {
-  const generate = isGeminiGeneration(input);
+  const generate = isAntigravityGeneration(input);
   if (generate) {
     if (input.acceptAntigravityUsage !== true) throw providerError('PROVIDER_IMAGE_CONSENT_REQUIRED','Confirm Google usage on the handoff.');
     if (input.sessionId !== undefined || input.newSession === false || input.scheduleMode !== undefined ||

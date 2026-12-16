@@ -131,11 +131,9 @@ test('explicit backend: WorkBuddy selectable, omitted stays in this chat, incomp
   assert.equal(keyword.executor, null);
   assert.equal(keyword.layer, 'entry');
 
-  assert.throws(() => resolveDispatch({ purpose: 'writing', backend: 'DSH' }), error => {
-    assert.ok(error instanceof DispatchPolicyError);
-    assert.equal(error.code, 'DISPATCH_BACKEND_PURPOSE_CONFLICT');
-    return true;
-  });
+  for(const purpose of ['writing','image_recognition','image_generation']) {
+    assert.equal(resolveDispatch({ purpose, backend: 'DSH' }).executor.backend,'dsh');
+  }
   assert.throws(() => resolveDispatch({ purpose: 'general', backend: 'Terra' }), /only for explicitly specialized/);
   assert.throws(() => resolveDispatch({ purpose: 'not-a-purpose' }), error => error.code === 'DISPATCH_PURPOSE_INVALID');
   assert.throws(() => resolveDispatch({ backend: 'not-a-backend' }), error => error.code === 'DISPATCH_BACKEND_INVALID');
@@ -526,6 +524,6 @@ test('public resolver CLI is read-only and rejects unsupported choices', () => {
   assert.equal(bad.status, 2);
   assert.equal(JSON.parse(bad.stderr).code, 'DISPATCH_PURPOSE_INVALID');
   const conflict = spawnSync(process.execPath, [cli, 'resolve', '--purpose', 'writing', '--backend', 'DSH'], { encoding: 'utf8' });
-  assert.equal(conflict.status, 2);
-  assert.equal(JSON.parse(conflict.stderr).code, 'DISPATCH_BACKEND_PURPOSE_CONFLICT');
+  assert.equal(conflict.status, 0);
+  assert.equal(JSON.parse(conflict.stdout).executor.backend, 'dsh');
 });

@@ -196,7 +196,7 @@ try {
         if ($newRoutes) {
             foreach ($route in @(@('gemini', $GeminiModel), @('antigravity-claude', $ClaudeModel))) {
                 $settings = @{ enabled = $true; executable = $agy.FullName; model = $route[1]; models = @($route[1]);
-                    version = '1.5.25'; strictTextOnly = $true; requireUsageConsent = $true;
+                    version = '1.5.25'; nativeTools = $true; strictTextOnly = $true; requireUsageConsent = $true;
                     capabilities = @{ readOnly = $false; workspaceWrite = $false; commands = $false } }
                 if ($Proxy) { $settings.proxy = $Proxy }
                 $providers | Add-Member -NotePropertyName $route[0] -NotePropertyValue $settings

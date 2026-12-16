@@ -9,8 +9,8 @@ const author=a=>fields(a,['backend','model','format'])&&['Gemini','Antigravity C
   typeof a.model==='string'&&new RegExp('^'+(a.backend==='Gemini'?'gemini':'claude')+'-[a-zA-Z0-9_.:-]{1,112}$').test(a.model);
 export const capabilities=images=>({
   entry:'dsh-framework/studio_task',default_execution:'current-chat',transport:'agy-acp',available:!!images,
-  browser:!!browser(),authors:{'Antigravity Claude':['svg','html','canvas'],Gemini:['svg','html','canvas',...(images?.capabilities().image_generation?['bitmap']:[])]},
-  native_bitmap:images?.capabilities().image_generation?['Gemini']:[],local_renderer:'Chrome/Edge headless',max_authors:4,max_rounds:3,
+  browser:!!browser(),authors:{'Antigravity Claude':['svg','html','canvas',...(images?.capabilities().image_generation?['bitmap']:[])],Gemini:['svg','html','canvas',...(images?.capabilities().image_generation?['bitmap']:[])]},
+  native_bitmap:[],bitmap_tool:images?.capabilities().image_generation?['Gemini','Antigravity Claude']:[],local_renderer:'Chrome/Edge headless',max_authors:4,max_rounds:3,
   tools:['offline_render','screenshot','interaction','authorized_gemini_texture'],fresh_sessions:true,
   limits:'No author shell or workspace. Each new model call consumes one unit from maxCalls. Model availability is known only on dispatch.'
 });
@@ -31,7 +31,7 @@ export function plan(input){
     ![i.selector,i.expectText].every(s=>typeof s==='string'&&s.length&&s.length<=128)))bad();
   for(const a of authors){
     if(!author(a)||!['svg','html','canvas','bitmap'].includes(a.format))bad();
-    if(a.format==='bitmap'&&a.backend!=='Gemini')fail('NATIVE_BITMAP_UNAVAILABLE');
+    // Bitmap work is an explicit request for the provider's generate_image tool.
     if(a.format==='bitmap'&&(interactions.length||fonts.length||input.sizes))fail('STUDIO_NATIVE_SIZE_UNSUPPORTED');
   }
   if(textureTool!==undefined&&(!fields(textureTool,['backend','model','authorized'])||textureTool.authorized!==true||

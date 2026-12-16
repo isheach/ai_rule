@@ -16,7 +16,7 @@ export const usesAntigravity = backend => executables[backend] === 'agy';
 // The managed text worker passes --model to AGY. Its installation list also
 // serves image registration and diagnostics, not live account availability.
 export const forwardsTextModel = (backend, config) => usesAntigravity(backend) && config?.strictTextOnly === true;
-const providerKeys = ['enabled', 'executable', 'model', 'version', 'capabilities'];
+const providerKeys = ['nativeTools', 'enabled', 'executable', 'model', 'version', 'capabilities'];
 const antigravityKeys = ['proxy', 'models', 'requireUsageConsent', 'strictTextOnly'];
 const capabilityKeys = ['readOnly', 'workspaceWrite', 'commands'];
 const taskKeys = ['backend', 'prompt', 'cwd', 'idempotencyKey', 'timeoutMs', 'permissionMode', 'capability',
@@ -60,7 +60,7 @@ const validFields = (value, keys) => isObject(value) && Object.keys(value).every
 const safeString = (value, pattern) => typeof value === 'string' && pattern.test(value) && redact(value) === value;
 const validModel = (backend, value) => safeString(value, /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/)
   && (backend !== 'gemini' || /^gemini-[A-Za-z0-9]/.test(value))
-  && (backend !== 'antigravity-claude' || /^claude-(?:sonnet|opus|haiku)-/.test(value));
+  && (backend !== 'antigravity-claude' || /^claude-[A-Za-z0-9]/.test(value));
 const basename = backend => executables[backend] + (process.platform === 'win32' ? '.exe' : '');
 
 export function validateProviderConfig(providers = {}) {
@@ -68,6 +68,7 @@ export function validateProviderConfig(providers = {}) {
   return Object.freeze(Object.fromEntries(Object.entries(providers).map(([backend, value]) => {
     const invalid = message => { throw Error(`Invalid providers.${backend}: ${message}`); };
     if (!validFields(value, usesAntigravity(backend) ? [...providerKeys, ...antigravityKeys] : providerKeys)) invalid('use only enabled, executable, model, version and capabilities, with AGY-specific settings on Antigravity routes.');
+    if (value.nativeTools !== undefined && typeof value.nativeTools!=='boolean') invalid('nativeTools must be boolean.');
     if (value.enabled !== undefined && typeof value.enabled !== 'boolean') invalid('enabled must be boolean.');
     if (value.executable !== undefined && (typeof value.executable !== 'string' || !path.isAbsolute(value.executable)
       || /[\x00-\x1f]/.test(value.executable) || path.basename(value.executable).toLowerCase() !== basename(backend))) {
@@ -105,8 +106,8 @@ export function providerPermissions(input, config, allowWrite, previousMode) {
   const explicit = input.capability !== undefined && input.capability !== 'default';
   const writeIntent = input.capability === 'workspace-write' ||
     ['writes', 'writeScopes', 'commands'].some(key => Array.isArray(input[key]) && input[key].length > 0);
-  const textOnly = config?.strictTextOnly || input.backend === 'antigravity-claude';
-  const inherited = !explicit && !textOnly && allowWrite && config?.capabilities?.workspaceWrite;
+  const textOnly = !config?.nativeTools && (config?.strictTextOnly || input.backend === 'antigravity-claude');
+  const inherited = !explicit && !textOnly && allowWrite && (config?.capabilities?.workspaceWrite || (usesAntigravity(input.backend) && config?.nativeTools));
   const permissionMode = input.permissionMode ?? (writeIntent ? 'workspace-write' : previousMode ?? (inherited ? 'workspace-write' : 'read-only'));
   const capability = explicit ? input.capability : permissionMode === 'workspace-write' ? 'workspace-write'
     : textOnly ? 'text-only' : 'workspace-read';
@@ -367,11 +368,12 @@ export function validateProviderAdmission(task, config, allowWrite) {
     || ((backend === 'antigravity-claude' || config.requireUsageConsent) && task.acceptAntigravityUsage !== true)) {
     throw providerError('PROVIDER_BILLING_CONSENT_REQUIRED', 'Antigravity requires explicit consent for this task’s content and Google usage from the responsible authorized coordinator, within the user’s existing authorization.');
   }
-  if ((backend === 'antigravity-claude' || config.strictTextOnly) && capability !== 'text-only') {
+  const native = usesAntigravity(backend) && config.nativeTools && capability!=='text-only';
+  if (!native && (backend === 'antigravity-claude' || config.strictTextOnly) && capability !== 'text-only') {
     throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The local ${backend} worker is limited to text-only tasks.`);
   }
-  if ((capability === 'workspace-write' && (!allowWrite || !config.capabilities.workspaceWrite))
-    || (capability === 'workspace-read' && !config.capabilities.readOnly)) {
+  if ((capability === 'workspace-write' && (!allowWrite || (!native && !config.capabilities.workspaceWrite)))
+    || (capability === 'workspace-read' && !native && !config.capabilities.readOnly)) {
     throw providerError('PROVIDER_SCOPE_UNSUPPORTED', `The local ${backend} worker does not allow ${capability}.`);
   }
   if (task.commands.length && !config.capabilities.commands) throw providerError('PROVIDER_SCOPE_UNSUPPORTED', 'The local Claude worker has no command capability enabled.');
@@ -387,10 +389,28 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
   const model = validateProviderAdmission(task, config, allowWrite);
   const agy = usesAntigravity(backend);
   const { executable, env } = providerProcess(backend, config, workspaceRoot);
-  const agent = agy ? geminiAgents[capability] : null;
+  const native = config.nativeTools === true && capability !== 'text-only';
+  const agent = agy && !native ? geminiAgents[capability] : null;
   const settingsProfile = agent ? verifyGeminiProfile(agent, task.cwd) : null;
   const version = probeVersion(backend, executable, env, config, versionsCache);
   const write = capability === 'workspace-write';
+  if (agy && native) {
+    // The native CLI owns tool registration, permission prompts and the
+    // terminal sandbox. Do not copy the isolated text worker's tool registry.
+    verifyAntigravityCustomizations(task.cwd);
+    const deny=['unsandboxed(*)','mcp(*)'];
+    if(!write)deny.push('write_file(*)','command(*)','execute_url(*)','download_url(*)');
+    for(const rule of task.hostWriteRules?.flat()??[]){
+      if(!rule.write)deny.push('write_file('+rule.path.replaceAll('\\','/')+')');
+    }
+    const settings={allowNonWorkspaceAccess:false,enableTerminalSandbox:true,modelProvider:'',
+      toolPermission:'request-review',permissions:{allow:[],ask:[],deny}};
+    const args=['--input-format','stream-json','--output-format','stream-json','--mode',write?'auto':'plan',
+      '--sandbox','--model',model,'--settings',JSON.stringify(settings)];
+    if(task.sessionId)args.push('--conversation',task.sessionId);
+    return {executable,env,args,version,model,agent:null,nativeTools:true,tools:[],
+      input:JSON.stringify({event:'user',message:{content:task.prompt}})+'\n'};
+  }
   if (agy) {
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--mode', write ? 'accept-edits' : 'default',
       '--disable-slash-commands', '--model', model, '--agent', agent];
@@ -423,11 +443,16 @@ export function prepareLaunch(task, config, workspaceRoot, allowWrite, versionsC
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--settings', JSON.stringify(settings),
     '--permission-mode', write ? 'acceptEdits' : 'dontAsk', '--permission-prompts', 'none', '--tools', tools.join(','),
     '--disallowedTools', 'Agent', 'Task', 'mcp__*'];
+  if(native && write && !scoped) {
+    // Let Claude Code discover its own built-ins. The working directory
+    // settings, host hook and the provider's permission decisions still apply.
+    args.splice(args.indexOf('--tools'),2);
+  }
   if (model) args.push('--model', model);
   if (task.sessionId) args.push('--resume', task.sessionId);
   if (capability === 'text-only') env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = '1';
   const input = scoped ? `${task.prompt}\n\nUse only this host-approved workspace authorization. Command entries are exact Bash input lines.\n${JSON.stringify(scope)}` : task.prompt;
-  return { executable, env, args, version, model, agent, tools: tools.length ? [...tools, 'EndConversation'] : tools, input };
+  return { executable, env, args, version, model, agent, nativeTools: native && write && !scoped, tools: tools.length ? [...tools, 'EndConversation'] : tools, input };
 }
 
 export const sameProviderPath = (a, b) => typeof a === 'string' && path.isAbsolute(a) && pathKey(a) === pathKey(b);

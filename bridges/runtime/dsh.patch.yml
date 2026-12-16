@@ -28,11 +28,10 @@
     reasoningEffort: max
 - id: credentials
   disabled: true
-# The protected OpenCode Go chat endpoint accepts text and tool calls only.
-# Image review is a separate attachment task on the selected visual backend.
+# Let the installed harness expose images within its normal workspace permissions.
 - id: tool-fs
   config:
-    readImage: false
+    readImage: true
 - id: llm-deepseek
   disabled: true
 - id: llm-deepseek-account

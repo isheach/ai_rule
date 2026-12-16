@@ -270,8 +270,8 @@ function providerTextPreflight(backend, providerConfig) {
 // Validate one exact request against one grant. `permissionMode` is the native
 // DSH permission; `capability` is the dispatch-level capability. The return
 // value is safe to persist as receipt metadata.
-export function executionScope(grant, request = {}) {
-  return checkedScope(grant, request, false);
+export function executionScope(grant, request = {}, providerConfig) {
+  return checkedScope(grant, request, false, providerConfig);
 }
 
 // The host publishes a single new file. This is not a write grant to AGY.
@@ -283,11 +283,11 @@ export function imageOutputScope(grant, request) {
       ![undefined,'default','workspace-write'].includes(request.capability)) {
     fail('EXECUTION_SCOPE_INVALID', 'Specify one new PNG/JPEG in the workspace, with no commands or directory grants.');
   }
-  return checkedScope(grant, {backend:'gemini', permissionMode:'workspace-write', capability:'workspace-write',
+  return checkedScope(grant, {backend:request.backend??'gemini', permissionMode:'workspace-write', capability:'workspace-write',
     writes:[file], authorizationNote:request.authorizationNote}, true);
 }
 
-function checkedScope(grant, request, imageOutput) {
+function checkedScope(grant, request, imageOutput, providerConfig) {
   assertGrant(grant);
   const backend = normalizeBackendName(request.backend);
   const permissionMode = request.permissionMode ?? 'read-only';
@@ -298,7 +298,8 @@ function checkedScope(grant, request, imageOutput) {
   if (!['default', 'text-only', 'workspace-read', 'workspace-write'].includes(capability)) {
     fail('EXECUTION_PERMISSION_INVALID', 'capability must be default, text-only, workspace-read or workspace-write.');
   }
-  if (!imageOutput) assertBackendPermission(backend, capability);
+  const native=AGY_BACKENDS.includes(backend) && providerConfig?.enabled && providerConfig.nativeTools===true && capability!=='text-only';
+  if (!imageOutput && !native) assertBackendPermission(backend, capability);
   const wantsWrite = permissionMode === 'workspace-write' || capability === 'workspace-write';
   if (wantsWrite && grant.write !== true) {
     fail('EXECUTION_PERMISSION_REFUSED',
@@ -323,6 +324,8 @@ function checkedScope(grant, request, imageOutput) {
   if (grant[hostPolicy] && [...scope.writes, ...scope.writeScopes].some(target => !hostAllowsWrite(grant[hostPolicy], target.path))) {
     fail('EXECUTION_PERMISSION_REFUSED', 'A requested write target is read-only under the active host permission profile.', { backend });
   }
+  if(native && (scope.commands.length||scope.writes.length||scope.writeScopes.length))
+    fail('PROVIDER_SCOPE_UNSUPPORTED','The native Antigravity workspace does not implement exact per-command or per-file grants.');
   const agy = AGY_BACKENDS.includes(backend);
   const exact = backend === 'claude';
   return Object.freeze({
@@ -335,11 +338,11 @@ function checkedScope(grant, request, imageOutput) {
     authorization_evidence: Object.freeze({ ...grant.evidence }),
     audit_note_provided: typeof request.authorizationNote === 'string' && request.authorizationNote.trim().length > 0,
     note_authority: 'audit_only',
-    scope_handling: imageOutput ? 'image_output_only' : exact ? 'exact_hook_scope' : agy ? 'strict_text_only' : 'task_instructions',
+    scope_handling: native ? 'native_workspace' : imageOutput ? 'image_output_only' : exact ? 'exact_hook_scope' : agy ? 'strict_text_only' : 'task_instructions',
     enforcement: Object.freeze({
-      files: imageOutput ? 'host_create_image' : exact ? 'claude_pretooluse_hook' : wantsWrite ? 'native_dsh_workspace_preset' : 'read_only',
+      files: native ? 'antigravity_workspace' : imageOutput ? 'host_create_image' : exact ? 'claude_pretooluse_hook' : wantsWrite ? 'native_dsh_workspace_preset' : 'read_only',
       exact_files: imageOutput || exact,
-      commands: exact ? 'claude_pretooluse_hook' : false,
+      commands: native && wantsWrite ? 'native_sandbox' : exact ? 'claude_pretooluse_hook' : false,
       prompt_is_isolation: false
     }),
     writes: scope.writes,
@@ -355,7 +358,7 @@ export function preflightExecution({ grant, providerConfig = null, backend = 'ds
   capability = 'default', writes, writeScopes, commands, authorizationNote, purpose = 'general' } = {}) {
   const normalized = normalizeBackendName(backend);
   if (AGY_BACKENDS.includes(normalized)) providerTextPreflight(normalized, providerConfig);
-  const scope = executionScope(grant, { backend: normalized, permissionMode, capability, writes, writeScopes, commands, authorizationNote });
+  const scope = executionScope(grant, { backend: normalized, permissionMode, capability, writes, writeScopes, commands, authorizationNote }, providerConfig);
   return Object.freeze({
     ok: true,
     schema: EXECUTION_GRANT_SCHEMA,

@@ -52,7 +52,7 @@ test('fresh, legacy and restarted roots require an explicit backend for every pu
   const explode=()=>{throw Error('implicit delegation');};
   const r=await dispatchLayeredTask({prompt:'Compare Gemini and Claude'}, {coordinator:{coordinate:explode},dsh:{submit:explode}});
   assert.equal(r.dispatched,false);
-  assert.throws(()=>resolveDispatch({purpose:'image_generation',backend:'Antigravity Claude'}),{code:'NATIVE_BITMAP_UNAVAILABLE'});
+  assert.equal(resolveDispatch({purpose:'image_generation',backend:'Antigravity Claude'}).executor.transport,'agy-acp-generate-image');
 });
 test('evidence never promotes a claim, a text suggestion, a failed attachment or an unknown result',t=>{
   const {root}=fixture(t);
@@ -136,7 +136,7 @@ test('only an explicit failed child receipt permits one retry, preserving earlie
 
 test('no extra calls on cancellation, no paths, tools or extra usage without grant',async t=>{
   const {call,calls,spec,runtime}=fixture(t);
-  assert.throws(()=>plan({...spec,authors:[{...claude,format:'bitmap'}],peerReview:false}),{code:'NATIVE_BITMAP_UNAVAILABLE'});
+  assert.doesNotThrow(()=>plan({...spec,authors:[{...claude,format:'bitmap'}],peerReview:false}));
   assert.throws(()=>plan({...spec,referenceImages:['../a.png']}));
   assert.throws(()=>plan({...spec,acceptImageAttachments:false}));assert.throws(()=>plan({...spec,maxCalls:5}));
   assert.throws(()=>plan({...spec,textureTool:{backend:'Gemini',model:gemini.model}}));
